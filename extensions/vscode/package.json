@@ -1,4 +1,4 @@
-{
+﻿{
   "name": "hexdb",
   "displayName": "HexDB for VS Code",
   "description": "Browse HexDB lattices, run SQL and GraphQL, and edit stored functions.",
@@ -6,7 +6,7 @@
   "publisher": "dreaminhex",
   "license": "Apache-2.0",
   "icon": "media/icon.png",
-  "homepage": "https://hexdb.app",
+  "homepage": "https://hexdb.app/vscode",
   "repository": {
     "type": "git",
     "url": "https://github.com/dreaminhex/hexdb.git",
