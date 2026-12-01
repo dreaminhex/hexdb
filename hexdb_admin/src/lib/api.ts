@@ -1164,10 +1164,13 @@ export interface ContinuousBackups {
   retention_days?: number
   last_pass?: number | null
   oldest_restorable?: number | null
+  /** The latest moment a restore can prove it holds. */
+  latest_restorable?: number | null
   last_base?: { sequence: number; created: number } | null
   last_error?: { at: number; message: string } | null
   failing_since?: number | null
-  this_hex_ships?: boolean
+  /** Why this hex doesn't ship right now (null: it ships). */
+  waiting?: string | null
 }
 
 export interface NewUser {

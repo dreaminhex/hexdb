@@ -417,7 +417,7 @@ function ContinuousCard() {
   const allowed = has(me, "maintenance")
   const state = usePoll(() => (allowed ? api.continuousBackups() : Promise.resolve(null)), 15_000, [allowed])
   const c = state.data
-  if (!c || !c.enabled || !c.this_hex_ships) return null
+  if (!c || !c.enabled) return null
   const when = (ms?: number | null) => (ms ? new Date(ms).toLocaleString() : "not yet")
   const failing = !!c.failing_since
   return (
@@ -430,7 +430,9 @@ function ContinuousCard() {
           Shipped to {c.bucket}/{c.prefix} at {c.endpoint}; a restore can go back {c.retention_days} day{c.retention_days === 1 ? "" : "s"}.
         </CardDescription>
         <CardAction>
-          {failing ? (
+          {c.waiting ? (
+            <Badge variant="outline">Not shipping here</Badge>
+          ) : failing ? (
             <Badge variant="outline" className="gap-1">
               <IconAlertTriangle className="text-status-warning size-3.5" /> Failing
             </Badge>
@@ -442,6 +444,7 @@ function ContinuousCard() {
         </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-2 text-sm">
+        {c.waiting && <p className="text-muted-foreground">{c.waiting}</p>}
         {c.last_error && (
           <p className="flex items-start gap-2 text-amber-600 dark:text-amber-400">
             <IconAlertTriangle className="mt-0.5 size-4 shrink-0" /> Failing since {when(c.failing_since)}: {c.last_error.message}
@@ -450,6 +453,7 @@ function ContinuousCard() {
         <div className="text-muted-foreground flex flex-wrap gap-x-8 gap-y-1">
           <span>Last shipped: {when(c.last_pass)}</span>
           <span>Oldest restorable moment: {when(c.oldest_restorable)}</span>
+          <span>Latest restorable moment: {when(c.latest_restorable)}</span>
           <span>Last base: {when(c.last_base?.created)}</span>
         </div>
       </CardContent>
