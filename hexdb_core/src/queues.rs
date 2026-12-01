@@ -676,6 +676,7 @@ impl HexDBEngine {
     /// Acknowledge (delete) messages; returns how many receipts were current.
     pub async fn ack_messages(&self, name: &str, receipts: &[String]) -> Result<usize> {
         self.ensure_writable()?;
+        check_receipts(receipts)?;
         self.queue_or_404(name).await?;
         let state = self.queues.state(name);
         let mut state = state.lock().await;
@@ -683,7 +684,7 @@ impl HexDBEngine {
         // One commit deleting every message whose receipt is current (a receipt given twice counts once).
         let tess = messages_tessellation(name);
         let mut acked = Vec::new();
-        for receipt in receipts.iter().take(MAX_BATCH) {
+        for receipt in receipts.iter() {
             if let Some((id, _)) = self.leased(name, receipt).await? {
                 if !acked.contains(&id) {
                     acked.push(id);
@@ -705,6 +706,7 @@ impl HexDBEngine {
     /// `extend`, keep the lease for `seconds` more. Returns how many receipts were current.
     pub async fn release_messages(&self, name: &str, receipts: &[String], seconds: u64, extend: bool) -> Result<usize> {
         self.ensure_writable()?;
+        check_receipts(receipts)?;
         let config = self.queue_or_404(name).await?;
         if seconds > 43_200 {
             bail!(invalid("At most 43200 seconds (12 hours)."));
@@ -716,7 +718,7 @@ impl HexDBEngine {
         // One commit for every message whose receipt is current (a receipt given twice counts once).
         let ready_at = now_ms() + seconds as i64 * 1000;
         let (mut docs, mut changed) = (Vec::new(), Vec::new());
-        for receipt in receipts.iter().take(MAX_BATCH) {
+        for receipt in receipts.iter() {
             if let Some((id, mut stored)) = self.leased(name, receipt).await? {
                 if changed.iter().any(|(seen, _)| *seen == id) {
                     continue;
@@ -806,9 +808,26 @@ impl HexDBEngine {
     }
 }
 
+/// Ack, release and extend take at most `MAX_BATCH` receipts: more is refused before
+/// anything changes, rather than acting on the first ones and dropping the rest.
+fn check_receipts(receipts: &[String]) -> Result<()> {
+    if receipts.len() > MAX_BATCH {
+        bail!(invalid(format!("Send at most {} receipts at a time ({} sent).", MAX_BATCH, receipts.len())));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn more_receipts_than_a_batch_are_refused() {
+        let receipts = vec![String::new(); MAX_BATCH];
+        assert!(check_receipts(&receipts).is_ok());
+        let receipts = vec![String::new(); MAX_BATCH + 1];
+        assert!(check_receipts(&receipts).unwrap_err().to_string().contains("at most 100"));
+    }
 
     #[test]
     fn receipts_parse_and_configs_validate() {
