@@ -55,6 +55,10 @@ pub struct HexConfig {
     #[serde(default)]
     pub updates: UpdatesConfig,
 
+    /// Where client addresses are (see `crate::geoip`).
+    #[serde(default)]
+    pub geoip: GeoipConfig,
+
     /// The config file this configuration was loaded from, if any.
     #[serde(skip)]
     pub source: Option<PathBuf>,
@@ -622,6 +626,28 @@ pub struct CompressionConfig {
     pub compression_level: i32,
 }
 
+/// IP to location (see `crate::geoip`): DB-IP's free databases, read on this hex.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct GeoipConfig {
+    /// Download DB-IP's free City Lite and ASN Lite databases into the data directory,
+    /// and again each month. Off: only the files below are used.
+    #[serde(default = "default_true")]
+    pub update: bool,
+    /// A city database file (`.mmdb`: DB-IP City Lite, or MaxMind GeoLite2 City) to use
+    /// instead of downloading one.
+    #[serde(default)]
+    pub city_database: String,
+    /// An ASN database file (`.mmdb`: DB-IP ASN Lite, or MaxMind GeoLite2 ASN).
+    #[serde(default)]
+    pub asn_database: String,
+}
+
+impl Default for GeoipConfig {
+    fn default() -> Self {
+        GeoipConfig { update: true, city_database: String::new(), asn_database: String::new() }
+    }
+}
+
 /// Checking for new HexDB releases (see `crate::updates`).
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct UpdatesConfig {
@@ -836,6 +862,7 @@ impl Default for HexConfig {
             ai: Default::default(),
             functions: Default::default(),
             updates: UpdatesConfig::default(),
+            geoip: GeoipConfig::default(),
             source: None,
         }
     }

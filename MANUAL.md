@@ -2278,6 +2278,18 @@ Each event holds the actor, the action, the target, the outcome, the client addr
 - **Status.** `GET /audit/archive` (administrators). Shipping that fails for 10 minutes is recorded as `audit.archive_failing`, emailed to administrators and sent to every alert channel; `audit.archive_recovered` when it works again. On a split lattice each hex ships its own events under `<prefix>/hex-<name>`.
 - **HexDB Enterprise.** The archive is chosen when the lattice is created on hexdb.app (AWS S3 is preselected; None needs a confirmation), and the hosting service sets it with `POST /lattice/control/audit-archive` (its control token), which checks the bucket before saving. Change it later on the Configuration page.
 
+**Where clients come from.** Each hex looks up client addresses in two local databases: a city database (country, region, city, and coordinates rounded to 0.1 degree, about 10 km) and an ASN database (the network: an ISP, a cloud provider, a VPN). Lookups never leave the hex, so no outside service sees the addresses. Audit events record the client's country (`country`: an ISO code such as `US`, or `local` for private and loopback addresses).
+- **The databases.** By default each hex downloads DB-IP's free IP to City Lite and IP to ASN Lite databases (about 125 MB and 10 MB, in `<data>/geoip/`) at start, and again when they're a month old. They're memory-mapped, so they use the page cache rather than the hex's memory budget.
+- **Without internet access**, or to use other files, set them in `hexdb.toml` (MaxMind GeoLite2 files work too):
+  ```toml
+  [geoip]
+  update = false                                # don't download
+  city_database = "/var/lib/hexdb/geo/city.mmdb"
+  asn_database = "/var/lib/hexdb/geo/asn.mmdb"
+  ```
+  With `update = false` and no files, locations aren't looked up.
+- IP geolocation by [DB-IP](https://db-ip.com), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
 `access.denied` is recorded for signed-in callers refused with 403, up to 30 per user per minute. The 30th says the rest of that minute's denials aren't recorded (they're still in the request log at warn), so a caller can't fill the disk with refused requests.
 
 ```bash

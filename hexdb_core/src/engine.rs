@@ -274,6 +274,8 @@ pub struct HexDBEngine {
     pub(crate) audit_chain: crate::audit_chain::Runtime,
     /// The audit trail's write-once archive (see `crate::audit_archive`).
     pub(crate) audit_archive: crate::audit_archive::Runtime,
+    /// IP to location (see `crate::geoip`).
+    pub geoip: crate::geoip::GeoIp,
     flush_needed: Notify,
     /// Sequence numbers below this are no longer in the WAL.
     wal_floor: AtomicU64,
@@ -603,6 +605,7 @@ impl HexDBEngine {
             continuous: Default::default(),
             audit_chain: Default::default(),
             audit_archive: Default::default(),
+            geoip: Default::default(),
             flush_needed: Notify::new(),
             wal_floor: AtomicU64::new(wal_floor),
             ram_budget,

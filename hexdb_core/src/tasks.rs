@@ -315,6 +315,27 @@ pub fn spawn_audit_archive_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Re
     });
 }
 
+/// IP to location: load the databases at start, download them if missing, and fetch new
+/// ones monthly (checked daily; see `crate::geoip`).
+pub fn spawn_geoip_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {
+    let dir = engine.config.storage_dir();
+    engine.geoip.load(&engine.config.geoip, &dir);
+    supervise_background("IP to location", shutdown_rx.clone(), move || {
+        let (engine, dir, mut shutdown_rx) = (engine.clone(), dir.clone(), shutdown_rx.clone());
+        async move {
+            loop {
+                if let Err(e) = engine.geoip.update(&engine.config.geoip, &dir).await {
+                    warn!("⚠️ IP to location: couldn't download the databases: {:#}", e);
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(crate::geoip::CHECK_EVERY) => {}
+                }
+            }
+        }
+    });
+}
+
 /// Extract metadata from uploaded files (see `crate::extract`), and copy file
 /// content from other hexes.
 pub fn spawn_extraction_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {

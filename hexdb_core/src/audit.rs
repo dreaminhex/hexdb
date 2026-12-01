@@ -69,6 +69,9 @@ pub struct AuditEvent {
     /// The hex that recorded it.
     #[serde(default)]
     pub hex: String,
+    /// The client's country (ISO code, or `local`), when its address is known (2.7.2).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub country: String,
     #[serde(default)]
     pub details: Value,
 }
@@ -83,6 +86,7 @@ impl AuditEvent {
             outcome: "ok".into(),
             client: String::new(),
             hex: String::new(),
+            country: String::new(),
             details: json!({}),
         }
     }
@@ -135,6 +139,9 @@ impl HexDBEngine {
     /// Never fails the caller; problems are logged.
     pub async fn record_audit(&self, mut event: AuditEvent) {
         event.hex = self.name.clone();
+        if event.country.is_empty() && !event.client.is_empty() {
+            event.country = self.geoip.lookup(&event.client).map(|l| l.country).unwrap_or_default();
+        }
         info!(
             target: "hexdb::audit",
             actor = %event.actor,

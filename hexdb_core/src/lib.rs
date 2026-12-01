@@ -31,6 +31,7 @@ pub mod jws;
 pub mod audit;
 pub mod audit_archive;
 pub mod audit_chain;
+pub mod geoip;
 pub mod mfa;
 pub mod settings;
 pub mod lattice_config;

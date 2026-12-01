@@ -478,6 +478,7 @@ mod tests {
             outcome: outcome.into(),
             client: client.into(),
             hex: "h".into(),
+            country: String::new(),
             details: Value::Null,
         }
     }
