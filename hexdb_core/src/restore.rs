@@ -3,16 +3,26 @@
 // The other half of `engine::continuous` (see design/point-in-time-restore.md):
 // rebuild a data directory as the lattice was at a moment, from the newest
 // base shipped at or before it, the WAL segments shipped after that base (the
-// last one cut at the moment), and every pack file shipped in that history.
-// The folder then starts as a hex, as a restored backup does: recovery replays
-// the WAL on top of the base's SSTables.
+// last one cut at the moment), the newest catalog journal entry since the
+// base's catalog, and every pack file shipped in that history. The folder then
+// starts as a hex, as a restored backup does: recovery replays the WAL on top
+// of the base's SSTables.
+//
+// Nothing the store lists is trusted as it is. A 2.7.1 base comes with a sealed
+// index of every file (length and SHA-256); the segments form a chain from the
+// base to the newest, each name carrying its predecessor and length; every
+// pack's length is in the sealed state; and the target can't be later than the
+// moment the history proves it holds. Everything is written into a staging
+// folder beside the target, under checked names, and renamed into place only
+// when all of it checked out. Histories shipped by 2.7.0 still restore, with the
+// checks they allow.
 
 use crate::crypt::KeyRing;
-use crate::engine::continuous::{ShipState, STATE_AAD};
+use crate::engine::continuous::{parse_journal_name, parse_segment_name, BaseIndex, ShipState, BASE_INDEX, BASE_INDEX_AAD, STATE_AAD};
 use crate::objstore::{ObjectStore, StoreConfig};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What a restore rebuilt.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -21,121 +31,366 @@ pub struct RestoreReport {
     pub base_sequence: u64,
     pub base_created: i64,
     pub segments: usize,
-    /// True if the last segment was cut at `until` (later commits left out).
+    /// True if the last segment was cut at the target (later commits left out).
     pub cut: bool,
     pub packs: usize,
+    /// The moment restored to (epoch milliseconds); None for a 2.7.0 history restored to its newest.
+    pub target: Option<i64>,
+    /// True when everything was checked against the sealed index, the segment chain and the
+    /// state (2.7.1); false for a base shipped by 2.7.0.
+    pub verified: bool,
+    /// When the catalog journal entry applied was saved, if one was.
+    pub catalog_from: Option<i64>,
 }
 
-/// A pack's objects in the store: the whole sealed pack, or the pieces of an open one by offset.
-type PackObjects = (Option<String>, Vec<(u64, String)>);
+/// A segment in the store: its first sequence number, its predecessor and length (chained
+/// names), its object and its size in the listing.
+type ListedSegment = (u64, Option<(u64, u64)>, String, u64);
 
-/// Rebuild `to` (an empty folder) as the lattice was at `until` (epoch milliseconds;
-/// None: the newest moment shipped), from `prefix` in the store.
+fn when(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms).map(|t| t.to_string()).unwrap_or_else(|_| ms.to_string())
+}
+
+/// Rebuild `to` (an empty or missing folder) as the lattice was at `until` (epoch
+/// milliseconds; None: the latest moment shipped and proven), from `prefix` in the store.
 pub async fn restore(store: StoreConfig, prefix: &str, until: Option<i64>, to: &Path, keys: &KeyRing) -> Result<RestoreReport> {
     if to.exists() && std::fs::read_dir(to)?.next().is_some() {
         bail!("{} isn't empty: restore into a new folder", to.display());
     }
     let prefix = prefix.trim_matches('/');
     let store = ObjectStore::new(store)?;
-    let until = until.unwrap_or(i64::MAX);
 
-    // Every history's shipped state, and the newest base at or before `until` across them.
-    let mut best: Option<(String, u64, i64)> = None;
-    let mut oldest: Option<i64> = None;
+    // Every history's shipped state.
+    let mut states: Vec<ShipState> = Vec::new();
     for object in store.list(&format!("{}/history/", prefix)).await? {
         let Some(rest) = object.key.strip_prefix(&format!("{}/history/", prefix)) else { continue };
         let Some((history, "state.hxe")) = rest.split_once('/') else { continue };
+        if history.is_empty() || !history.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
         let Some(sealed) = store.get(&object.key).await? else { continue };
         let plain = keys.decrypt_any(&sealed, STATE_AAD).context("the shipped state can't be read: is this the lattice's storage key?")?;
         let state: ShipState = serde_json::from_slice(&plain)?;
-        for base in &state.bases {
-            oldest = Some(oldest.map_or(base.created, |o| o.min(base.created)));
-            if base.created <= until && best.as_ref().is_none_or(|(_, _, created)| base.created > *created) {
-                best = Some((history.to_string(), base.sequence, base.created));
+        if state.history != history {
+            bail!("the state under history {} names history {}", history, state.history);
+        }
+        states.push(state);
+    }
+    if states.iter().all(|s| s.bases.is_empty()) {
+        bail!("there's nothing shipped under {}", prefix);
+    }
+
+    // The target: an explicit moment, or the latest one a history proves.
+    let proving = |s: &ShipState| s.bases.iter().any(|b| b.indexed) && s.proven_until > 0;
+    let (target, chosen): (i64, Option<usize>) = match until {
+        Some(t) => (t, None),
+        None => match states.iter().enumerate().filter(|(_, s)| proving(s)).max_by_key(|(_, s)| s.proven_until) {
+            Some((i, s)) => (s.proven_until, Some(i)),
+            None => (i64::MAX, None),
+        },
+    };
+    // The newest base at or before the target (in the chosen history, for the latest moment).
+    let mut best: Option<(usize, usize)> = None;
+    for (si, state) in states.iter().enumerate() {
+        if chosen.is_some_and(|c| c != si) {
+            continue;
+        }
+        for (bi, base) in state.bases.iter().enumerate() {
+            if base.created <= target && best.is_none_or(|(s, b)| base.created > states[s].bases[b].created) {
+                best = Some((si, bi));
             }
         }
     }
-    let Some((history, base_sequence, base_created)) = best else {
-        return Err(match oldest {
-            Some(o) => anyhow!("nothing shipped is old enough: the oldest base is from {} (epoch ms)", o),
-            None => anyhow!("there's nothing shipped under {}", prefix),
-        });
+    let Some((si, bi)) = best else {
+        let oldest = states.iter().flat_map(|s| s.bases.iter().map(|b| b.created)).min().unwrap_or_default();
+        bail!("nothing shipped is old enough: the oldest base is from {}", when(oldest));
     };
-    let root = format!("{}/history/{}", prefix, history);
-    std::fs::create_dir_all(to)?;
+    let state = states[si].clone();
+    let base = state.bases[bi].clone();
+    if base.indexed && target > state.proven_until {
+        let latest = states.iter().filter(|s| proving(s)).map(|s| s.proven_until).max().unwrap_or(state.proven_until);
+        bail!(
+            "{} is later than this history can prove it holds ({}): shipping may have been behind or stopped. The latest moment that can be restored is {}; leave out --until for it.",
+            when(target),
+            when(state.proven_until),
+            when(latest)
+        );
+    }
+    let root = format!("{}/history/{}", prefix, state.history);
+
+    // Everything goes into a staging folder beside the target, renamed into place at the end.
+    let name = to.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("{} isn't a folder name", to.display()))?;
+    let staging = to.with_file_name(format!("{}.restoring-{}", name, ulid::Ulid::generate().to_string().to_ascii_lowercase()));
+    std::fs::create_dir_all(&staging).with_context(|| format!("can't create {}", staging.display()))?;
+    let result = rebuild(&store, &root, &state, bi, target, until.is_some(), &staging, keys).await;
+    let report = match result {
+        Ok(report) => report,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    if to.exists() {
+        std::fs::remove_dir(to).with_context(|| format!("can't replace the empty folder {}", to.display()))?;
+    }
+    std::fs::rename(&staging, to).with_context(|| format!("can't move the restored data into {}", to.display()))?;
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rebuild(store: &ObjectStore, root: &str, state: &ShipState, bi: usize, target: i64, explicit: bool, to: &Path, keys: &KeyRing) -> Result<RestoreReport> {
+    let base = &state.bases[bi];
+    let base_prefix = format!("{}/base/{:020}/", root, base.sequence);
 
     // The base.
-    let base_prefix = format!("{}/base/{:020}/", root, base_sequence);
-    let mut manifest = false;
-    for object in store.list(&base_prefix).await? {
-        let rel = object.key.trim_start_matches(&base_prefix);
-        manifest |= rel == crate::engine::backup::BACKUP_MANIFEST;
-        write(&to.join(rel), store.get(&object.key).await?.ok_or_else(|| anyhow!("{} vanished", object.key))?)?;
-    }
-    if !manifest {
-        bail!("the base at sequence {} is incomplete (no manifest)", base_sequence);
+    if base.indexed {
+        let sealed = store.get(&format!("{}{}", base_prefix, BASE_INDEX)).await?.ok_or_else(|| anyhow!("the base at sequence {} has no index", base.sequence))?;
+        let index: BaseIndex = serde_json::from_slice(&keys.decrypt_any(&sealed, BASE_INDEX_AAD).context("the base's index can't be read")?)?;
+        if index.sequence != base.sequence {
+            bail!("the base at sequence {} has the index of sequence {}", base.sequence, index.sequence);
+        }
+        for file in &index.files {
+            if file.object.is_empty() || !file.object.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("the base's index names an unexpected object '{}'", file.object);
+            }
+            let bytes = store.get(&format!("{}{}", base_prefix, file.object)).await?.ok_or_else(|| anyhow!("the base is missing {} ({})", file.path, file.object))?;
+            if bytes.len() as u64 != file.len || sha256_hex(&bytes) != file.sha256 {
+                bail!("the base's copy of {} doesn't match its index", file.path);
+            }
+            write_new(&to.join(confined(&file.path)?), &bytes)?;
+        }
+    } else {
+        // A 2.7.0 base: its files under their own names, the manifest last.
+        let mut manifest = false;
+        for object in store.list(&base_prefix).await? {
+            let rel = object.key.trim_start_matches(&base_prefix);
+            manifest |= rel == crate::engine::backup::BACKUP_MANIFEST;
+            let bytes = store.get(&object.key).await?.ok_or_else(|| anyhow!("{} vanished", object.key))?;
+            write_new(&to.join(confined(rel)?), &bytes)?;
+        }
+        if !manifest {
+            bail!("the base at sequence {} is incomplete (no manifest)", base.sequence);
+        }
     }
 
-    // Segments after it, in order; the one holding `until` is cut there, later ones aren't needed.
-    let mut segments: Vec<(u64, String)> = store
+    // The segments after the base, in order; the one holding the target is cut there.
+    let listed: Vec<ListedSegment> = store
         .list(&format!("{}/wal/", root))
         .await?
         .into_iter()
-        .filter_map(|o| o.key.rsplit('/').next()?.strip_suffix(".wal")?.parse::<u64>().ok().map(|s| (s, o.key)))
-        .filter(|(s, _)| *s > base_sequence)
+        .filter_map(|o| {
+            let (first, chain) = parse_segment_name(o.key.rsplit('/').next()?)?;
+            Some((first, chain, o.key, o.size))
+        })
         .collect();
-    segments.sort();
+    let segments: Vec<(u64, String, Option<u64>)> = if base.indexed {
+        segment_chain(&listed, state.wal_head, base.sequence)?
+    } else {
+        let mut list: Vec<(u64, String, Option<u64>)> = listed.into_iter().filter(|(f, ..)| *f > base.sequence).map(|(f, _, k, _)| (f, k, None)).collect();
+        list.sort();
+        list
+    };
     let (mut count, mut cut) = (0, false);
-    for (seq, key) in segments {
-        let path = to.join("wal").join(format!("{:020}.wal", seq));
-        write(&path, store.get(&key).await?.ok_or_else(|| anyhow!("{} vanished", key))?)?;
+    for (first, key, len) in segments {
+        let bytes = store.get(&key).await?.ok_or_else(|| anyhow!("{} vanished", key))?;
+        if len.is_some_and(|l| l != bytes.len() as u64) {
+            bail!("the WAL segment starting at sequence {} changed while it was read", first);
+        }
+        let path = to.join("wal").join(format!("{:020}.wal", first));
+        write_new(&path, &bytes)?;
         count += 1;
-        if crate::wal::cut_after_time(&path, keys, until)? {
+        if crate::wal::cut_after_time(&path, keys, target, base.indexed)? {
             cut = true;
             break;
         }
     }
 
-    // Every pack of the history: sealed ones whole, open ones from their pieces.
-    let packs_prefix = format!("{}/packs/", root);
-    let mut pieces: BTreeMap<String, PackObjects> = BTreeMap::new();
-    for object in store.list(&packs_prefix).await? {
-        let rel = object.key.trim_start_matches(&packs_prefix).to_string();
-        match rel.rsplit_once('.').and_then(|(name, off)| (off.len() == 12).then(|| off.parse::<u64>().ok().map(|o| (name.to_string(), o))).flatten()) {
-            Some((name, offset)) => pieces.entry(name).or_default().1.push((offset, object.key)),
-            None => pieces.entry(rel).or_default().0 = Some(object.key),
-        }
+    // The catalog as of the target: the newest journal entry since the base took its catalog.
+    let mut catalog_from = None;
+    let mut entries: Vec<(i64, String)> = store
+        .list(&format!("{}/catalog/", root))
+        .await?
+        .into_iter()
+        .filter_map(|o| parse_journal_name(o.key.rsplit('/').next()?).map(|t| (t, o.key)))
+        .filter(|(t, _)| *t >= base.catalog_at && *t <= target)
+        .collect();
+    entries.sort();
+    if let Some((at, key)) = entries.pop() {
+        let bytes = store.get(&key).await?.ok_or_else(|| anyhow!("{} vanished", key))?;
+        let path = crate::catalog::Catalog::path(to);
+        std::fs::remove_file(&path).ok();
+        write_new(&path, &bytes)?;
+        catalog_from = Some(at);
     }
-    let packs = pieces.len();
-    for (name, (whole, mut parts)) in pieces {
-        let bytes = match whole {
-            Some(key) => store.get(&key).await?.ok_or_else(|| anyhow!("{} vanished", key))?,
-            None => {
-                parts.sort();
-                let mut bytes = Vec::new();
-                for (offset, key) in parts {
-                    if offset != bytes.len() as u64 {
-                        bail!("pack {} is missing bytes {}..{} in the store", name, bytes.len(), offset);
-                    }
-                    bytes.extend(store.get(&key).await?.ok_or_else(|| anyhow!("{} vanished", key))?);
+
+    // Every pack the history shipped, checked against the state's lengths.
+    let packs_prefix = format!("{}/packs/", root);
+    for (name, shipped) in &state.packs {
+        let rel = pack_name(name)?;
+        let object = format!("{}{}", packs_prefix, name);
+        let bytes = if shipped.sealed {
+            store.get(&object).await?.ok_or_else(|| anyhow!("pack {} is missing from the store", name))?
+        } else {
+            let mut pieces = shipped.pieces.clone();
+            pieces.sort();
+            let mut bytes = Vec::new();
+            for offset in pieces {
+                if offset != bytes.len() as u64 {
+                    bail!("pack {} is missing bytes {}..{} in the store", name, bytes.len(), offset);
                 }
-                bytes
+                bytes.extend(store.get(&format!("{}.{:012}", object, offset)).await?.ok_or_else(|| anyhow!("a piece of pack {} is missing from the store", name))?);
             }
+            bytes
         };
-        write(&to.join("blobs").join(&name), bytes)?;
+        if bytes.len() as u64 != shipped.len {
+            bail!("pack {} is {} bytes in the store, not {}", name, bytes.len(), shipped.len);
+        }
+        write_new(&to.join("blobs").join(rel), &bytes)?;
     }
 
     // A history of its own, so replicas and plugins don't take it for the original's.
-    if let Some(mut catalog) = crate::catalog::Catalog::load(to, keys)? {
-        catalog.history_id = ulid::Ulid::generate().to_string();
-        catalog.save(to, keys)?;
-    }
-    Ok(RestoreReport { history, base_sequence, base_created, segments: count, cut, packs })
+    let mut catalog = crate::catalog::Catalog::load(to, keys)?.ok_or_else(|| anyhow!("the restored data has no catalog"))?;
+    catalog.history_id = ulid::Ulid::generate().to_string();
+    catalog.save(to, keys)?;
+    Ok(RestoreReport {
+        history: state.history.clone(),
+        base_sequence: base.sequence,
+        base_created: base.created,
+        segments: count,
+        cut,
+        packs: state.packs.len(),
+        target: (explicit || base.indexed).then_some(target),
+        verified: base.indexed,
+        catalog_from,
+    })
 }
 
-fn write(path: &Path, bytes: Vec<u8>) -> Result<()> {
+/// The chained segments from the one after the base up to `head`, oldest first, walked from
+/// `head` back: a missing segment, a wrong length or a gap after the base is an error.
+fn segment_chain(listed: &[ListedSegment], head: u64, base: u64) -> Result<Vec<(u64, String, Option<u64>)>> {
+    let by_first: BTreeMap<u64, (u64, u64, String, u64)> = listed.iter().filter_map(|(f, c, k, size)| c.map(|(prev, len)| (*f, (prev, len, k.clone(), *size)))).collect();
+    let mut chain = Vec::new();
+    let mut at = head;
+    while at > base {
+        let (prev, len, key, size) = by_first.get(&at).cloned().ok_or_else(|| anyhow!("the WAL segment starting at sequence {} is missing from the store", at))?;
+        if size != len {
+            bail!("the WAL segment starting at sequence {} is {} bytes in the store, not {}", at, size, len);
+        }
+        chain.push((at, key, Some(len)));
+        if prev == 0 {
+            break;
+        }
+        at = prev;
+    }
+    if let Some((first, ..)) = chain.last() {
+        if *first > base + 1 && by_first.get(first).is_some_and(|(prev, ..)| *prev == 0) {
+            bail!("the WAL segments shipped start at sequence {}, after the base's {}: some are missing", first, base);
+        }
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// A relative path from the store, as a path under the restore folder: '/' separated
+/// components, none empty, `.`, `..`, or holding a separator, drive or NUL.
+fn confined(rel: &str) -> Result<PathBuf> {
+    let bad = || anyhow!("refusing an unexpected file name from the store: '{}'", rel);
+    let parts: Vec<&str> = rel.split('/').collect();
+    if rel.is_empty() || parts.len() > 8 {
+        return Err(bad());
+    }
+    let mut path = PathBuf::new();
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || part.len() > 255 || part.chars().any(|c| matches!(c, '\\' | ':' | '\0') || c.is_control()) {
+            return Err(bad());
+        }
+        path.push(part);
+    }
+    Ok(path)
+}
+
+/// A pack's name in the state, `vertex-<n>/<file>`, as a path under `blobs/`.
+fn pack_name(name: &str) -> Result<PathBuf> {
+    let bad = || anyhow!("refusing an unexpected pack name: '{}'", name);
+    let (vertex, file) = name.split_once('/').ok_or_else(bad)?;
+    let n = vertex.strip_prefix("vertex-").ok_or_else(bad)?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || file.is_empty() || file.starts_with('.') || !file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        return Err(bad());
+    }
+    confined(name)
+}
+
+/// Create a new file (never through an existing one) and write it durably.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, bytes).with_context(|| format!("couldn't write {}", path.display()))
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).with_context(|| format!("couldn't create {}", path.display()))?;
+    file.write_all(bytes).with_context(|| format!("couldn't write {}", path.display()))?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_from_the_store_stay_inside_the_restore() {
+        for good in ["catalog.hxe", "orders/000001.sst", "indexes/orders/by_n.idx", "wal/00000000000000000012.wal"] {
+            assert!(confined(good).is_ok(), "{}", good);
+        }
+        for bad in ["", "../x", "a/../../x", "/etc/passwd", "a//b", "C:\\x", "c:/x", "a/./b", "a\\..\\b", "x\0y"] {
+            assert!(confined(bad).is_err(), "{:?}", bad);
+        }
+        assert!(pack_name("vertex-3/pack-000012.hxp").is_ok());
+        for bad in ["vertex-3/../x", "vertex-x/p", "vertex-1/.hidden", "packs/p", "vertex-1/a/b"] {
+            assert!(pack_name(bad).is_err(), "{}", bad);
+        }
+    }
+
+    fn seg(first: u64, prev: u64, len: u64, size: u64) -> ListedSegment {
+        (first, Some((prev, len)), format!("wal/{}", first), size)
+    }
+
+    #[test]
+    fn the_segment_chain_is_complete_or_refused() {
+        // Base at 10; segments 11, 21, 31 chained, plus one before the base.
+        let listed = vec![seg(1, 0, 5, 5), seg(11, 1, 7, 7), seg(21, 11, 8, 8), seg(31, 21, 9, 9)];
+        let firsts: Vec<u64> = segment_chain(&listed, 31, 10).unwrap().iter().map(|s| s.0).collect();
+        assert_eq!(firsts, vec![11, 21, 31], "oldest first, nothing from before the base");
+        assert!(segment_chain(&listed, 10, 10).unwrap().is_empty(), "nothing after the base");
+
+        // A segment missing from the middle.
+        let gap = vec![seg(11, 1, 7, 7), seg(31, 21, 9, 9)];
+        assert!(segment_chain(&gap, 31, 10).unwrap_err().to_string().contains("21 is missing"));
+
+        // A segment whose size in the store isn't its chained length.
+        let short = vec![seg(11, 1, 7, 7), seg(21, 11, 8, 3)];
+        assert!(segment_chain(&short, 21, 10).unwrap_err().to_string().contains("3 bytes"));
+
+        // The chain starts after the base: the segments in between were never shipped.
+        let late = vec![seg(21, 0, 8, 8), seg(31, 21, 9, 9)];
+        assert!(segment_chain(&late, 31, 10).unwrap_err().to_string().contains("some are missing"));
+
+        // The head itself missing, and 2.7.0 (unchained) names don't count.
+        let unchained = vec![(11, None, "wal/11".to_string(), 7)];
+        assert!(segment_chain(&unchained, 11, 10).is_err());
+    }
+
+    #[test]
+    fn written_files_are_new() {
+        let dir = std::env::temp_dir().join(format!("hexdb-restore-{}", ulid::Ulid::generate()));
+        let path = dir.join("a/b.bin");
+        write_new(&path, b"one").unwrap();
+        assert!(write_new(&path, b"two").is_err(), "an existing file isn't written through");
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

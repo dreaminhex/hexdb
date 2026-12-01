@@ -571,15 +571,24 @@ pub fn replay(dir: &Path, keys: &crate::crypt::KeyRing, mut apply: impl FnMut(Wa
 /// Cut a segment after its last record committed at or before `until` (epoch
 /// milliseconds), for a point-in-time restore. A record is one commit, so a
 /// transaction is kept whole or dropped whole. Returns true if anything was cut
-/// (a later record was found); the segment is then the restore's last.
-pub fn cut_after_time(path: &Path, keys: &crate::crypt::KeyRing, until: i64) -> Result<bool> {
+/// (a later record was found); the segment is then the restore's last. With
+/// `strict` (a shipped, closed segment), bytes that don't frame a whole record are
+/// an error rather than the end of the segment.
+pub fn cut_after_time(path: &Path, keys: &crate::crypt::KeyRing, until: i64, strict: bool) -> Result<bool> {
     let bytes = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let mut offset = 0usize;
-    while offset + 4 <= bytes.len() {
-        let len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap_or_default()) as usize;
-        if !(NONCE_LEN + 16..=MAX_RECORD_LEN).contains(&len) || offset + 4 + len > bytes.len() {
+    while offset < bytes.len() {
+        let framed = offset + 4 <= bytes.len() && {
+            let len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap_or_default()) as usize;
+            (NONCE_LEN + 16..=MAX_RECORD_LEN).contains(&len) && offset + 4 + len <= bytes.len()
+        };
+        if !framed {
+            if strict {
+                bail!("{} is cut short or damaged at byte {} of {}", path.display(), offset, bytes.len());
+            }
             break;
         }
+        let len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap_or_default()) as usize;
         let record = decode_record(keys, &bytes[offset + 4..offset + 4 + len]).with_context(|| format!("unreadable record in {}", path.display()))?;
         if record.time > until {
             let file = OpenOptions::new().write(true).open(path)?;

@@ -841,7 +841,7 @@ impl HexDBEngine {
             return Ok(());
         }
         catalog.content_key = hex::encode(key);
-        catalog.save(&self.storage_dir, &self.keys)?;
+        self.save_catalog(&catalog)?;
         drop(catalog);
         self.blobs.set_content_key(key);
         info!("🔑 Adopted the lattice's content key for file chunks.");
@@ -852,7 +852,7 @@ impl HexDBEngine {
     pub(crate) fn update_catalog(&self, change: impl FnOnce(&mut crate::catalog::Catalog)) -> Result<()> {
         let mut catalog = self.catalog.lock().unwrap();
         change(&mut catalog);
-        catalog.save(&self.storage_dir, &self.keys)
+        self.save_catalog(&catalog)
     }
 
     /// Give a replicated tessellation the Overseer's kind (e.g. "files").
@@ -861,7 +861,7 @@ impl HexDBEngine {
         if let Some(info) = catalog.tessellations.get_mut(name) {
             if info.kind != kind {
                 info.kind = kind.to_string();
-                catalog.save(&self.storage_dir, &self.keys)?;
+                self.save_catalog(&catalog)?;
             }
         }
         Ok(())
@@ -1611,6 +1611,12 @@ impl HexDBEngine {
     /// Remove chunks no file document (current, earlier version or trashed) references.
     pub async fn collect_file_garbage(&self) -> Result<SweepReport> {
         let _gc = self.file_gc_lock.lock().await;
+        // While a sealed pack isn't shipped for point-in-time restore yet, its chunks may be
+        // needed by a restore to an earlier moment: the next pass ships it, then this runs.
+        if self.packs_unshipped() {
+            debug!("🧹 Files: garbage collection waits until every sealed pack is shipped for point-in-time restore.");
+            return Ok(SweepReport::default());
+        }
         let mark = self.blobs.begin_mark();
         let (manifests, thumbnails) = self.file_references().await?;
         let mut live: HashSet<ChunkId> = thumbnails;

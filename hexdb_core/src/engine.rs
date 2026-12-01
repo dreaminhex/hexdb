@@ -995,7 +995,7 @@ impl HexDBEngine {
                 name.to_string(),
                 TessellationInfo { kind: "system".into(), created: jiff::Timestamp::now().as_millisecond(), indexes: Vec::new(), schemas: Vec::new(), pending_schema: None, quota: None },
             );
-            catalog.save(&self.storage_dir, &self.keys)?;
+            self.save_catalog(&catalog)?;
         }
         Ok(())
     }
@@ -1033,7 +1033,7 @@ impl HexDBEngine {
             name.to_string(),
             TessellationInfo { kind: kind.to_string(), created: jiff::Timestamp::now().as_millisecond(), indexes: Vec::new(), schemas: Vec::new(), pending_schema: None, quota: None },
         );
-        catalog.save(&self.storage_dir, &self.keys)?;
+        self.save_catalog(&catalog)?;
         info!("🧩 Created tessellation '{}' ({}).", name, kind);
         Ok(true)
     }
@@ -1079,7 +1079,7 @@ impl HexDBEngine {
                 let mut catalog = self.catalog.lock().unwrap();
                 catalog.tessellations.remove(name);
                 catalog.dropped.insert(name.to_string(), drop_seq);
-                catalog.save(&self.storage_dir, &self.keys)
+                self.save_catalog(&catalog)
             };
             // The sequence number is used either way; the feed must not stall on it.
             let change = crate::changes::Change {

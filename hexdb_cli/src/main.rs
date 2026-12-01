@@ -833,15 +833,20 @@ async fn run() -> Result<()> {
             };
             let store = hexdb_core::objstore::StoreConfig { endpoint, bucket, region, access_key_id, secret_access_key };
             let report = hexdb_core::restore::restore(store, &prefix, until, &to, &keys).await?;
+            let when = |ms: i64| jiff::Timestamp::from_millisecond(ms).map(|t| t.to_string()).unwrap_or_default();
             println!(
-                "Restored from base {} (shipped {}) and {} WAL segment(s){} into {}, with {} pack file(s).",
+                "Restored{} from base {} (shipped {}) and {} WAL segment(s){} into {}, with {} pack file(s).",
+                report.target.map(|t| format!(" to {}", when(t))).unwrap_or_default(),
                 report.base_sequence,
-                jiff::Timestamp::from_millisecond(report.base_created).map(|t| t.to_string()).unwrap_or_default(),
+                when(report.base_created),
                 report.segments,
-                if report.cut { ", the last cut at --until" } else { "" },
+                if report.cut { ", the last cut at the target" } else { "" },
                 to.display(),
                 report.packs
             );
+            if !report.verified {
+                println!("That base was shipped by HexDB 2.7.0: its files and segments weren't checked against an index, and catalog changes made after it (indexes, schemas, drops) aren't restored.");
+            }
             println!("To start it: point storage.path at that folder (with the same storage key) and start the hex.");
             Ok(())
         }

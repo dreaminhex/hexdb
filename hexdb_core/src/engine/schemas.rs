@@ -128,7 +128,7 @@ impl HexDBEngine {
             saved_by_login: by.login.clone(),
         };
         info.pending_schema = Some(pending.clone());
-        catalog.save(&self.storage_dir, &self.keys)?;
+        self.save_catalog(&catalog)?;
         info!("📐 Schema version {} saved for '{}', to apply later.", version, tess);
         Ok((pending, version))
     }
@@ -155,7 +155,7 @@ impl HexDBEngine {
         if info.pending_schema.take().is_none() {
             return Ok(false);
         }
-        catalog.save(&self.storage_dir, &self.keys)?;
+        self.save_catalog(&catalog)?;
         Ok(true)
     }
 
@@ -174,7 +174,7 @@ impl HexDBEngine {
             version.created_by_login = by.login.clone();
             version.restores = restores;
             info.schemas.push(version.clone());
-            catalog.save(&self.storage_dir, &self.keys)?;
+            self.save_catalog(&catalog)?;
             version
         };
         info!("📐 Schema version {} registered for '{}'.", version.version, tess);
@@ -193,7 +193,7 @@ impl HexDBEngine {
         }
         info.schemas.clear();
         info.pending_schema = None;
-        catalog.save(&self.storage_dir, &self.keys)?;
+        self.save_catalog(&catalog)?;
         self.schema_jobs.lock().unwrap().remove(tess);
         Ok(true)
     }
@@ -206,7 +206,7 @@ impl HexDBEngine {
             if info.schemas != schemas || info.pending_schema.as_ref() != pending {
                 info.schemas = schemas.to_vec();
                 info.pending_schema = pending.cloned();
-                catalog.save(&self.storage_dir, &self.keys)?;
+                self.save_catalog(&catalog)?;
             }
         }
         Ok(())

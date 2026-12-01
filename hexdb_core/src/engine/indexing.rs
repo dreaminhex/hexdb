@@ -99,7 +99,7 @@ impl HexDBEngine {
                 info.indexes.retain(|d| d.name != def.name);
                 info.indexes.push(def.clone());
             }
-            if let Err(e) = catalog.save(&self.storage_dir, &self.keys) {
+            if let Err(e) = self.save_catalog(&catalog) {
                 drop(catalog);
                 self.remove_index_entry(tess, &def.name);
                 return Err(e);
@@ -128,7 +128,7 @@ impl HexDBEngine {
         if let Some(info) = catalog.tessellations.get_mut(tess) {
             info.indexes.retain(|d| d.name != name);
         }
-        catalog.save(&self.storage_dir, &self.keys)?;
+        self.save_catalog(&catalog)?;
         info!("🗑️ Dropped index '{}' on '{}'.", name, tess);
         Ok(true)
     }

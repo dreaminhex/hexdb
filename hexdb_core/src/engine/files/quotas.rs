@@ -245,7 +245,7 @@ impl HexDBEngine {
         if let Some(info) = catalog.tessellations.get_mut(tess) {
             if info.quota != quota {
                 info.quota = quota;
-                catalog.save(&self.storage_dir, &self.keys)?;
+                self.save_catalog(&catalog)?;
             }
         }
         Ok(())

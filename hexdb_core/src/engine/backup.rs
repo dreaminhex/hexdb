@@ -93,6 +93,10 @@ pub struct BackupInfo {
     /// Chunks the backed-up file documents reference that weren't on this hex
     /// (always 0 in a lattice backup; it refuses to run otherwise).
     pub missing_file_chunks: usize,
+    /// When the backup took its catalog (epoch milliseconds): point-in-time restore applies
+    /// catalog changes from then on (see `continuous`).
+    #[serde(skip)]
+    pub catalog_at: i64,
 }
 
 #[derive(Default)]
@@ -262,11 +266,11 @@ impl HexDBEngine {
         let _gc = self.file_gc_lock.lock().await;
 
         // Fix the backup's position: rotate the WAL and capture the catalog.
-        let (sequence, rotation, mut catalog) = {
+        let (sequence, rotation, mut catalog, catalog_at) = {
             let state = self.state.lock().await;
             let rotation = self.wal.rotate(state.next_seq).await?;
             let catalog: Catalog = self.catalog.lock().unwrap().clone();
-            (state.next_seq.saturating_sub(1), rotation, catalog)
+            (state.next_seq.saturating_sub(1), rotation, catalog, jiff::Timestamp::now().as_millisecond())
         };
         // What the backup covers, at that position.
         let role = self.role();
@@ -359,6 +363,7 @@ impl HexDBEngine {
                 complete,
                 scope: scope.as_str().to_string(),
                 missing_file_chunks,
+                catalog_at,
             });
 
         match result {
