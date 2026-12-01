@@ -292,6 +292,7 @@ pub fn app_router(
         .layer(middleware::from_fn_with_state(engine.clone(), log_request))
         .layer(middleware::from_fn_with_state((proxies, engine.clone()), crate::client::resolve_client))
         .layer(middleware::from_fn_with_state(engine.clone(), crate::auth::security_headers))
+        .layer(middleware::from_fn(key_fence))
         // Outermost: it sees whether anything inside read the request's body.
         .layer(middleware::from_fn(crate::server::drain_unread))
         .layer(Extension(shutdown_handle))
@@ -309,6 +310,15 @@ pub struct AuditUser(pub String);
 /// Log every API request once it completes. Writes are logged at INFO so they
 /// show up on the Logs page by default; reads (including the UI's own polling)
 /// are logged at DEBUG.
+/// Once the key service refused the storage key, every request is refused while the hex stops.
+async fn key_fence(request: Request, next: Next) -> Response {
+    use axum::response::IntoResponse;
+    if hexdb_core::kms::key_refused() {
+        return crate::handlers::ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "key_refused", "The storage key was refused by the key service; this hex is stopping.").into_response();
+    }
+    next.run(request).await
+}
+
 async fn log_request(axum::extract::State(engine): axum::extract::State<Arc<HexDBEngine>>, request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();

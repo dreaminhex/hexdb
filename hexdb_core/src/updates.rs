@@ -188,7 +188,8 @@ pub const HAND_OVER_LIMIT: Duration = Duration::from_secs(20);
 /// and the replicas keep full copies, hand the role over (see `step_down`).
 /// Gives up after `limit` and stops anyway.
 pub async fn hand_over_before_stopping(engine: &HexDBEngine, limit: Duration) {
-    if !engine.is_writable() || stepping_down() {
+    // A refused storage key: nothing more is served, not even through another Overseer.
+    if !engine.is_writable() || stepping_down() || crate::kms::key_refused() {
         return;
     }
     let (candidates, replicas) = {

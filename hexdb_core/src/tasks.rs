@@ -254,10 +254,19 @@ pub fn spawn_key_check_task(engine: Arc<HexDBEngine>, stop_tx: Arc<watch::Sender
                     Err(crate::kms::KmsError::Unreachable(m)) => warn!("⚠️ The key service can't be reached to check the storage key (the hex keeps running): {}", m),
                     Err(crate::kms::KmsError::Refused(m)) => {
                         let provider = key.provider().map(|p| p.label()).unwrap_or("The key service");
+                        // Fence first: no request is served from here on, whatever the audit and alerts take.
+                        crate::kms::refuse_key();
                         error!("❌ {} refused to unwrap the storage key: {}. Stopping: the hex won't start until the key is usable again.", provider, m);
-                        engine.audit("system", "storage.key_revoked", &engine.name, serde_json::json!({ "provider": key.provider, "key_id": key.key_id, "error": m })).await;
                         let alert = crate::alerts::Alert::key_revoked(&engine, provider, &key.key_id, &m);
-                        engine.send_alert(&alert, None).await;
+                        let record = async {
+                            tokio::join!(
+                                engine.audit("system", "storage.key_revoked", &engine.name, serde_json::json!({ "provider": key.provider, "key_id": key.key_id, "error": m })),
+                                engine.send_alert(&alert, None)
+                            )
+                        };
+                        if tokio::time::timeout(Duration::from_secs(15), record).await.is_err() {
+                            warn!("⚠️ The audit entry or alert for the refused key took over 15 seconds; stopping without waiting.");
+                        }
                         let _ = stop_tx.send(());
                         break;
                     }

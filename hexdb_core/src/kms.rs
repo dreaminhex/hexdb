@@ -90,6 +90,19 @@ impl Provider {
     }
 }
 
+/// Set once the key service refused the storage key: the hex serves nothing more and stops.
+static KEY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once the key service refused the storage key.
+pub fn key_refused() -> bool {
+    KEY_REFUSED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Fence this hex: from now on every request is refused (see the API's router).
+pub fn refuse_key() {
+    KEY_REFUSED.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// Why the key service didn't unwrap (or wrap).
 #[derive(Debug)]
 pub enum KmsError {
