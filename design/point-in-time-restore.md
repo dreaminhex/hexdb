@@ -55,6 +55,28 @@ The Overseer deletes bases older than the retention window, except the newest on
 
 While shipping is on, the Overseer keeps every WAL segment it hasn't shipped: retired segments go to the archive even with `storage.change_history_hours = 0`, and the archive's age and size limits never remove one that isn't in the store yet.
 
+## 2.7.1: what the 2.7.0 review changed
+
+The 2.7.0 engineering review (2026-12-01) showed that a restore could succeed and still be wrong: catalog changes after the base were lost, a changed destination advertised a base it didn't hold, a new base could skip segments an older base needed, a file's bytes could ship after its metadata, and the restore trusted whatever the store listed. 2.7.1 makes every shipped range provable and every restore check it.
+
+**One boundary per pass.** A pass now runs in this order: (1) rotate the WAL if records wait (or note that the open segment is empty), which fixes the pass's boundary `B`, the time up to which every commit is in a closed segment; (2) snapshot the packs and ship them, so every chunk a closed segment refers to is off the host (a chunk is durable before its commit); (3) ship the catalog journal; (4) ship the closed segments; (5) take a base if one is due; (6) prune, every 15 minutes or after a base, not every pass. Only after (1)-(4) succeed does the state's `proven_until` become `B`. A base no longer moves the segment cursor past segments that aren't shipped yet: an older base still needs them (only the first base of a destination may skip what came before it). Packs aren't swept on the shipping hex until they're shipped.
+
+**The catalog journal.** Index definitions, schemas, quotas, kinds and drops live in the catalog, not the WAL. While a hex ships, every catalog save also writes a sealed copy to `catalog-journal/<time>-<n>.hxe` in the data folder; a pass ships those to `.../catalog/` and deletes the local copies. A base records when it captured its catalog (`catalog_at`). A restore to `T` replaces the base's catalog with the newest journal entry at or after `catalog_at` and at or before `T`, so a drop removes the tessellation (its SSTables are purged and its earlier WAL records skipped as after a crash), and an index or files tessellation created after the base is there. (Catalog changes stay out of the WAL: a record takes a sequence number, which replication and the change feed count on.)
+
+**Chained segments.** A segment is shipped as `wal/<first seq>.<previous first seq>.<bytes>.wal`. The state names the newest (`wal_head`). A restore walks the chain from the head back to the base: a missing segment, one of the wrong length or one that doesn't parse to its end is an error, not a shorter restore. (Sequence numbers can't prove contiguity: a drop takes one without a record.)
+
+**Proven coverage.** `proven_until` is the time through which the history is complete, idle periods included (an empty open segment proves "nothing more up to now"). `GET /backups/continuous` reports it. `hexdb restore` without `--until` restores to it; an explicit `--until` later than the chosen history's `proven_until` is refused, naming the latest moment that can be restored.
+
+**The destination owns its state.** The state is cached per (endpoint, bucket, prefix, history). A pass to a destination it has no state for loads that destination's state and checks it against a listing (bases without their index, packs without their objects are dropped and shipped again); with none, it starts fresh: a full base and every pack. The status shows a destination's range only after a pass to it succeeded.
+
+**Sealed base index.** Base files go up as `base/<seq>/<n>` (opaque), then `base/<seq>/index.hxe`, sealed, listing each file's relative path, object, length and SHA-256 (the backup manifest is one of them). The store no longer sees tessellation names or the manifest's hex ID and role.
+
+**Restore.** Builds in `<to>.restoring-<id>` beside the target: every name is checked (relative, no `..`, no root or drive, only the expected shapes: index paths, `vertex-<n>/<pack>`), every file is created new, every length and hash checked against the index or the state; the folder is renamed to `<to>` only when everything checked out. Histories shipped by 2.7.0 (no index, no chain, no journal) still restore, with the old checks and a warning that catalog changes after their base aren't recoverable.
+
+**Split lattices.** Each partition's Overseer ships its partition under `<prefix>/partition-<n>`, with `scope=hex` bases (refused while file chunks are missing). The status says why shipping waits (a replica, rebuilding, chunks missing).
+
+**Replicas.** Only the shipping hex keeps unshipped segments in its archive; replicas prune by their own limits.
+
 ## Testing
 
 - SigV4 against AWS's published test vectors.
