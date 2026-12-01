@@ -2119,6 +2119,48 @@ pub async fn audit_verify(State(engine): Engine, Auth(principal): Auth) -> ApiRe
     Ok(Json(json!(report)).into_response())
 }
 
+/// The audit archive: configured or not, and how shipping goes (administrators).
+pub async fn audit_archive_status(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    principal.require_admin()?;
+    Ok(Json(engine.audit_archive_status()).into_response())
+}
+
+/// Check the configured archive bucket now: Object Lock in compliance mode, long enough,
+/// and a test write. Then ship what's new (administrators; the Configuration page calls
+/// it after saving).
+pub async fn audit_archive_check(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    principal.require_admin()?;
+    match engine.check_audit_archive().await {
+        Ok(summary) => {
+            engine.audit(&principal.login, "audit.archive_checked", &engine.name, json!({ "object_lock": summary })).await;
+            let shipping = engine.clone();
+            tokio::spawn(async move { shipping.ship_audit_archive().await });
+            Ok(Json(json!({ "ok": true, "object_lock": summary })).into_response())
+        }
+        Err(e) => Err(ApiError::invalid(format!("The audit archive's bucket isn't ready: {:#}", e))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveReadCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+/// Check the trail against the archive, read with credentials given now and not kept
+/// (administrators). A problem is raised like a broken chain.
+pub async fn audit_archive_verify(State(engine): Engine, Auth(principal): Auth, body: Result<Json<ArchiveReadCredentials>, JsonRejection>) -> ApiResult {
+    principal.require_admin()?;
+    let Json(credentials) = body?;
+    let report = engine.verify_against_archive(&credentials.access_key_id, &credentials.secret_access_key).await.map_err(|e| ApiError::invalid(format!("{:#}", e)))?;
+    engine.audit(&principal.login, "audit.archive_verified", &engine.name, json!({ "archived": report.archived, "problems": report.problems.len() })).await;
+    if !report.problems.is_empty() {
+        engine.raise_audit_problems(&report.problems).await;
+    }
+    Ok(Json(json!(report)).into_response())
+}
+
 /// List roles, and the permissions a role can hold.
 pub async fn list_roles(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_admin()?;

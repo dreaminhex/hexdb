@@ -298,6 +298,23 @@ pub fn spawn_audit_verify_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Rec
     });
 }
 
+/// Ship new audit events to the write-once archive every 5 minutes, when it's configured
+/// (see `crate::audit_archive`).
+pub fn spawn_audit_archive_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {
+    supervise_background("audit archive", shutdown_rx.clone(), move || {
+        let (engine, mut shutdown_rx) = (engine.clone(), shutdown_rx.clone());
+        async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(crate::audit_archive::SHIP_EVERY) => {}
+                }
+                engine.ship_audit_archive().await;
+            }
+        }
+    });
+}
+
 /// Extract metadata from uploaded files (see `crate::extract`), and copy file
 /// content from other hexes.
 pub fn spawn_extraction_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {

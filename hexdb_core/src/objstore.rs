@@ -94,7 +94,13 @@ impl ObjectStore {
         let authorization = authorization(&self.config, method.as_str(), path, query, &headers, &payload_hash, &now);
         let query_string = canonical_query(query);
         let url = if query_string.is_empty() { format!("{}{}", self.base, path) } else { format!("{}{}?{}", self.base, path, query_string) };
-        let mut request = self.client.request(method, &url).header("x-amz-content-sha256", payload_hash).header("x-amz-date", now).header("authorization", authorization);
+        let mut request = self.client.request(method.clone(), &url).header("x-amz-content-sha256", payload_hash).header("x-amz-date", now).header("authorization", authorization);
+        if method == reqwest::Method::PUT && !body.is_empty() {
+            // Required by buckets with Object Lock, accepted by every store.
+            use base64::Engine as _;
+            use md5::Digest as _;
+            request = request.header("content-md5", base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body)));
+        }
         if !body.is_empty() {
             request = request.body(body);
         }
@@ -135,6 +141,22 @@ impl ObjectStore {
             return Ok(());
         }
         check(response, "deleting", key).await.map(|_| ())
+    }
+
+    /// The bucket's Object Lock configuration (GetObjectLockConfiguration). A bucket without
+    /// Object Lock answers an error, reported as `enabled: false`.
+    pub async fn object_lock(&self) -> Result<ObjectLock> {
+        let path = if self.virtual_host { "/".to_string() } else { format!("/{}", uri_encode(&self.config.bucket)) };
+        let response = self.send(reqwest::Method::GET, &path, &[("object-lock", String::new())], Vec::new()).await?;
+        let status = response.status();
+        let body = response.bytes().await?;
+        if status == reqwest::StatusCode::NOT_FOUND || (status.is_client_error() && String::from_utf8_lossy(&body).contains("ObjectLockConfigurationNotFound")) {
+            return Ok(ObjectLock::default());
+        }
+        if !status.is_success() {
+            bail!("reading the bucket's Object Lock configuration: {} {}", status, String::from_utf8_lossy(&body).chars().take(300).collect::<String>());
+        }
+        parse_object_lock(&body)
     }
 
     /// Every object whose key starts with `prefix`, in key order.
@@ -182,6 +204,26 @@ fn find<'a>(node: &'a crate::extract::xml::Node, name: &str) -> Option<&'a crate
 }
 
 /// One ListObjectsV2 page: its objects, and the token for the next page.
+/// A bucket's Object Lock configuration.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ObjectLock {
+    pub enabled: bool,
+    /// `COMPLIANCE` or `GOVERNANCE` (empty: no default retention).
+    pub mode: String,
+    /// The default retention, in days (years counted as 365).
+    pub days: u64,
+}
+
+fn parse_object_lock(body: &[u8]) -> Result<ObjectLock> {
+    let root = crate::extract::xml::parse(body).ok_or_else(|| anyhow!("the Object Lock configuration isn't XML"))?;
+    let config = find(&root, "ObjectLockConfiguration").ok_or_else(|| anyhow!("no ObjectLockConfiguration in the answer"))?;
+    let enabled = find(config, "ObjectLockEnabled").is_some_and(|n| n.text.trim() == "Enabled");
+    let retention = find(config, "DefaultRetention");
+    let field = |name: &str| retention.and_then(|r| find(r, name)).map(|n| n.text.trim().to_string()).unwrap_or_default();
+    let days = field("Days").parse::<u64>().unwrap_or(0).max(field("Years").parse::<u64>().unwrap_or(0) * 365);
+    Ok(ObjectLock { enabled, mode: field("Mode").to_ascii_uppercase(), days })
+}
+
 fn parse_listing(body: &[u8]) -> Result<(Vec<ObjectInfo>, Option<String>)> {
     let root = crate::extract::xml::parse(body).ok_or_else(|| anyhow!("the object store's listing isn't XML"))?;
     let result = find(&root, "ListBucketResult").ok_or_else(|| anyhow!("the object store's listing has no ListBucketResult"))?;
@@ -204,6 +246,16 @@ fn authorization(config: &StoreConfig, method: &str, path: &str, query: &[(&str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_lock_configurations_are_read() {
+        let compliance = br#"<?xml version="1.0" encoding="UTF-8"?><ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>1</Years></DefaultRetention></Rule></ObjectLockConfiguration>"#;
+        assert_eq!(parse_object_lock(compliance).unwrap(), ObjectLock { enabled: true, mode: "COMPLIANCE".into(), days: 365 });
+        let no_rule = br#"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"#;
+        assert_eq!(parse_object_lock(no_rule).unwrap(), ObjectLock { enabled: true, mode: String::new(), days: 0 });
+        let governance = br#"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>90</Days></DefaultRetention></Rule></ObjectLockConfiguration>"#;
+        assert_eq!(parse_object_lock(governance).unwrap().mode, "GOVERNANCE");
+    }
 
     fn example() -> StoreConfig {
         // AWS's documented example credentials (Signature Version 4, "Examples of the complete Version 4 signing process").

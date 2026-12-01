@@ -139,6 +139,25 @@ Someone may have removed or edited audit events to hide what they did. Check who
         }
     }
 
+    /// Shipping the audit archive has been failing: new events have no copy outside the lattice.
+    pub fn audit_archive_failing(engine: &HexDBEngine, since: i64, error: &str) -> Alert {
+        Alert {
+            key: format!("hexdb-audit-archive-{}-{}", engine.config.network.lattice_name, since),
+            severity: "high".into(),
+            title: format!("HexDB '{}': the audit archive isn't receiving events", engine.config.network.lattice_name),
+            text: format!(
+                "Hex {} hasn't been able to ship audit events to the write-once archive since {}: {}. Until it works again, new events have no copy outside the lattice. Check the bucket, its Object Lock and the credentials (security.audit_archive.*).",
+                engine.name,
+                crate::clock::from_millis(since).map(|t| crate::clock::format(t, "%Y-%m-%d %H:%M UTC")).unwrap_or_default(),
+                error
+            ),
+            link: None,
+            lattice: engine.config.network.lattice_name.clone(),
+            hex: engine.name.clone(),
+            review: json!({ "audit_archive": { "failing_since": since, "error": error } }),
+        }
+    }
+
     /// Someone lowered how long audit events are kept.
     pub fn audit_retention_lowered(engine: &HexDBEngine, by: &str, from: &str, to: &str) -> Alert {
         Alert {

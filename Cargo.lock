@@ -2352,6 +2352,7 @@ dependencies = [
  "libc",
  "lofty",
  "lopdf",
+ "md-5",
  "mime_guess",
  "nom-exif",
  "openh264",

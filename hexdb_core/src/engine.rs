@@ -272,6 +272,8 @@ pub struct HexDBEngine {
     pub(crate) continuous: continuous::Runtime,
     /// The audit trail's hash chain (see `crate::audit_chain`).
     pub(crate) audit_chain: crate::audit_chain::Runtime,
+    /// The audit trail's write-once archive (see `crate::audit_archive`).
+    pub(crate) audit_archive: crate::audit_archive::Runtime,
     flush_needed: Notify,
     /// Sequence numbers below this are no longer in the WAL.
     wal_floor: AtomicU64,
@@ -600,6 +602,7 @@ impl HexDBEngine {
             file_gc_lock: Mutex::new(()),
             continuous: Default::default(),
             audit_chain: Default::default(),
+            audit_archive: Default::default(),
             flush_needed: Notify::new(),
             wal_floor: AtomicU64::new(wal_floor),
             ram_budget,

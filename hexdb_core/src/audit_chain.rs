@@ -323,22 +323,29 @@ impl HexDBEngine {
         Ok(head.map(|d| json!({ "chain": chain, "seq": d["seq"], "hash": d["hash"] })).unwrap_or(Value::Null))
     }
 
-    /// Verify the whole trail on this hex.
-    pub async fn verify_audit(&self) -> Result<Report> {
+    /// Every event of the trail on this hex, as stored.
+    pub(crate) async fn audit_documents(&self) -> Result<Vec<Value>> {
         let mut docs = Vec::new();
-        if self.tessellation_exists(AUDIT_TESSELLATION) {
-            let mut after = None;
-            loop {
-                let page = self
-                    .query_documents(AUDIT_TESSELLATION, &DocumentQuery { filter: Filter::parse(&json!({}))?, sort: Vec::new(), offset: 0, limit: 1000, after, with_total: false })
-                    .await?;
-                docs.extend(page.documents.iter().map(|d| d.data_json()));
-                match page.next {
-                    Some(next) => after = Some(next),
-                    None => break,
-                }
+        if !self.tessellation_exists(AUDIT_TESSELLATION) {
+            return Ok(docs);
+        }
+        let mut after = None;
+        loop {
+            let page = self
+                .query_documents(AUDIT_TESSELLATION, &DocumentQuery { filter: Filter::parse(&json!({}))?, sort: Vec::new(), offset: 0, limit: 1000, after, with_total: false })
+                .await?;
+            docs.extend(page.documents.iter().map(|d| d.data_json()));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
             }
         }
+        Ok(docs)
+    }
+
+    /// Verify the whole trail on this hex.
+    pub async fn verify_audit(&self) -> Result<Report> {
+        let docs = self.audit_documents().await?;
         let head = {
             let guard = self.audit_chain.head.lock().await;
             guard.as_ref().map(|h| (h.chain.clone(), h.seq))
@@ -362,18 +369,23 @@ impl HexDBEngine {
             let mut alerted = self.audit_chain.alerted.lock().unwrap();
             report.problems.iter().filter(|p| alerted.insert(p.key())).cloned().collect()
         };
+        self.raise_audit_problems(&fresh).await;
+        Ok(report)
+    }
+
+    /// Raise problems with the trail: audited, emailed to administrators, sent to every
+    /// alert channel (the caller passes only ones not raised before).
+    pub async fn raise_audit_problems(&self, fresh: &[Problem]) {
         if fresh.is_empty() {
-            return Ok(report);
+            return;
         }
         tracing::error!("❌ The audit trail was tampered with or lost events: {} problem(s).", fresh.len());
         self.audit("system", "audit.tampered", &self.name, json!({ "problems": fresh })).await;
-        let alert = crate::alerts::Alert::audit_tampered(self, &fresh);
-        let (deliveries, emailed) = tokio::join!(self.send_alert(&alert, None), self.email_administrators(&alert.title, &alert.text));
+        let alert = crate::alerts::Alert::audit_tampered(self, fresh);
+        let (_, emailed) = tokio::join!(self.send_alert(&alert, None), self.email_administrators(&alert.title, &alert.text));
         if let Err(e) = emailed {
             tracing::warn!("⚠️ Couldn't email administrators about the audit trail: {:#}", e);
         }
-        drop(deliveries);
-        Ok(report)
     }
 }
 

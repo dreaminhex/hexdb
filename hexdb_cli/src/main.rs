@@ -149,6 +149,11 @@ enum Commands {
     },
     /// Verify the audit trail's hash chain on the running server (needs an administrator's token)
     AuditVerify {
+        /// Also check the trail against the write-once archive, read with the credentials in
+        /// HEXDB_ARCHIVE_ACCESS_KEY_ID and HEXDB_ARCHIVE_SECRET_ACCESS_KEY (read-only ones;
+        /// the server doesn't keep them)
+        #[arg(long)]
+        archive: bool,
         /// Server address, e.g. 127.0.0.1:7700. Defaults to network.api_endpoint from the config.
         #[arg(short, long)]
         url: Option<String>,
@@ -856,7 +861,7 @@ async fn run() -> Result<()> {
             println!("To start it: point storage.path at that folder (with the same storage key) and start the hex.");
             Ok(())
         }
-        Commands::AuditVerify { url } => {
+        Commands::AuditVerify { url, archive } => {
             let (base, config) = base_url(config_path, url)?;
             if token.is_none() {
                 bail!("`hexdb audit-verify` needs credentials: set HEXDB_TOKEN (or pass --token) to an administrator's API key.");
@@ -868,6 +873,18 @@ async fn run() -> Result<()> {
                 bail!("the audit trail has {} problem(s): events were changed or removed", problems);
             }
             println!("The audit trail is whole: {} chained event(s) in {} chain(s).", report["events"], report["chains"].as_array().map(Vec::len).unwrap_or(0));
+            if archive {
+                let var = |name: &str| std::env::var(name).map_err(|_| anyhow::anyhow!("--archive needs {} (read-only credentials for the archive bucket)", name));
+                let body = serde_json::json!({ "access_key_id": var("HEXDB_ARCHIVE_ACCESS_KEY_ID")?, "secret_access_key": var("HEXDB_ARCHIVE_SECRET_ACCESS_KEY")? });
+                let text = request_text(&config, &base, reqwest::Method::POST, "/audit/archive/verify", token, Some(&body)).await?;
+                let report: serde_json::Value = serde_json::from_str(&text)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                let problems = report["problems"].as_array().map(Vec::len).unwrap_or(0);
+                if problems > 0 {
+                    bail!("{} archived event(s) were removed from the trail or changed", problems);
+                }
+                println!("Every archived event is in the trail unchanged ({} of {}; {} expired).", report["matched"], report["archived"], report["expired"]);
+            }
             Ok(())
         }
         Commands::Backup { name, list, hex, url } => {
