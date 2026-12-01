@@ -139,6 +139,23 @@ Someone may have removed or edited audit events to hide what they did. Check who
         }
     }
 
+    /// Someone lowered how long audit events are kept.
+    pub fn audit_retention_lowered(engine: &HexDBEngine, by: &str, from: &str, to: &str) -> Alert {
+        Alert {
+            key: format!("hexdb-audit-retention-{}-{}-{}", engine.config.network.lattice_name, engine.name, crate::clock::now_ms()),
+            severity: "high".into(),
+            title: format!("HexDB '{}': audit retention lowered to {} on hex {}", engine.config.network.lattice_name, to, engine.name),
+            text: format!(
+                "'{}' changed security.audit_retention_days on hex {} from {} to {}. Audit events stored from now on expire sooner. If you didn't expect this, check what this login did recently: it's how someone would make their tracks expire.",
+                by, engine.name, from, to
+            ),
+            link: None,
+            lattice: engine.config.network.lattice_name.clone(),
+            hex: engine.name.clone(),
+            review: json!({ "audit_retention": { "by": by, "from": from, "to": to } }),
+        }
+    }
+
     /// Shipping for point-in-time restore has been failing for a while: acknowledged writes
     /// are piling up on the lattice and aren't off it.
     pub fn continuous_failing(engine: &HexDBEngine, since: i64, error: &str) -> Alert {

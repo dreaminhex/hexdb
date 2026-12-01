@@ -61,7 +61,7 @@ pub const SETTINGS: &[SettingDef] = &[
     int("security.session_hours", 1, 720, true, "h", "How long a sign-in lasts."),
     int("security.max_failed_logins", 1, 1_000, false, "", "Failed sign-ins (per login and per client address) before sign-in is paused."),
     int("security.lockout_minutes", 1, 10_080, false, "min", "How long sign-in stays paused after too many failures."),
-    int("security.audit_retention_days", 0, 36_500, true, "days", "How long audit events are kept (0 keeps them forever)."),
+    int("security.audit_retention_days", 0, 36_500, true, "days", "How long audit events are kept: at least 30 days, or 0 to keep them forever. Lowering it alerts administrators."),
     int("storage.change_history_hours", 0, 87_600, true, "h", "Change history kept on disk so replicas, plugins and /changes clients can resume (0 keeps none)."),
     int("storage.change_history_mb", 1, 1 << 30, true, "MB", "Most disk space the change history may use."),
     int("storage.compaction_frequency", 1, 86_400 * 7, false, "s", "Seconds between SSTable compactions."),
@@ -102,7 +102,7 @@ impl LiveSettings {
             max_document_kb: config.limits.max_document_kb,
             disk_mb: config.storage.disk_mb,
             session_hours: config.security.session_hours,
-            audit_retention_days: config.security.audit_retention_days,
+            audit_retention_days: crate::audit::effective_retention_days(config.security.audit_retention_days),
             change_history_hours: config.storage.change_history_hours,
             change_history_mb: config.storage.change_history_mb,
             min_acks: config.replication.min_acks,
@@ -126,6 +126,9 @@ pub fn validate(key: &str, value: &Value) -> Result<Value> {
             let n = value.as_i64().ok_or_else(|| anyhow!("{} must be a whole number.", key))?;
             if n < def.min || n > def.max {
                 bail!("{} must be between {} and {}.", key, def.min, def.max);
+            }
+            if key == "security.audit_retention_days" && n != 0 && (n as u64) < crate::audit::MIN_AUDIT_RETENTION_DAYS {
+                bail!("{} must be 0 (keep events forever) or at least {} days.", key, crate::audit::MIN_AUDIT_RETENTION_DAYS);
             }
             Ok(Value::from(n))
         }

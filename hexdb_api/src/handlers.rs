@@ -2090,7 +2090,13 @@ pub async fn put_settings(State(engine): Engine, Auth(principal): Auth, body: Re
         }
     }
     settings::save_overrides(&dir, &engine.keys(), &overrides)?;
-    engine.set_live(settings::LiveSettings::from_config(&config));
+    let old_retention = engine.live().audit_retention_days;
+    let live = settings::LiveSettings::from_config(&config);
+    let new_retention = live.audit_retention_days;
+    engine.set_live(live);
+    if hexdb_core::audit::retention_lowered(old_retention, new_retention) {
+        engine.audit_retention_lowered(&principal.login, old_retention, new_retention).await;
+    }
     engine.audit(&principal.login, "settings.update", &engine.name, json!({ "changes": changes })).await;
     info!("⚙️ '{}' changed settings: {}", principal.login, changes.keys().cloned().collect::<Vec<_>>().join(", "));
     Ok(Json(settings_json(&engine)?).into_response())

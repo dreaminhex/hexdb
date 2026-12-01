@@ -28,6 +28,25 @@ use tracing::{info, warn};
 /// System tessellation holding the audit trail.
 pub const AUDIT_TESSELLATION: &str = "_audit";
 
+/// The shortest audit retention, in days (0, keeping events forever, is allowed too), so
+/// someone with administrator rights can't make what they do next expire quickly.
+pub const MIN_AUDIT_RETENTION_DAYS: u64 = 30;
+
+/// The retention in effect for a configured value: 0 (forever), or at least the minimum.
+pub fn effective_retention_days(days: u64) -> u64 {
+    if days == 0 {
+        0
+    } else {
+        days.max(MIN_AUDIT_RETENTION_DAYS)
+    }
+}
+
+/// True when `new` keeps events for less time than `old` (0 is forever).
+pub fn retention_lowered(old: u64, new: u64) -> bool {
+    let span = |d: u64| if d == 0 { u64::MAX } else { d };
+    span(effective_retention_days(new)) < span(effective_retention_days(old))
+}
+
 /// How long a replica waits for the Overseer to take an event.
 const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -159,8 +178,25 @@ impl HexDBEngine {
         Ok(())
     }
 
+    /// The audit retention was lowered: audited, emailed to administrators and sent to
+    /// every alert channel, since it's how someone would make their tracks expire.
+    pub async fn audit_retention_lowered(&self, by: &str, old: u64, new: u64) {
+        let days = |d: u64| if d == 0 { "forever".to_string() } else { format!("{} days", effective_retention_days(d)) };
+        warn!("⚠️ '{}' lowered the audit retention from {} to {}.", by, days(old), days(new));
+        self.audit(by, "audit.retention_lowered", &self.name, json!({ "from": old, "to": new })).await;
+        let alert = crate::alerts::Alert::audit_retention_lowered(self, by, &days(old), &days(new));
+        let (_, emailed) = tokio::join!(self.send_alert(&alert, None), self.email_administrators(&alert.title, &alert.text));
+        if let Err(e) = emailed {
+            warn!("⚠️ Couldn't email administrators about the audit retention: {:#}", e);
+        }
+    }
+
     /// Make sure the audit trail's time index exists (at startup on the Overseer).
     pub(crate) async fn prepare_audit(&self) -> Result<()> {
+        let configured = self.config.security.audit_retention_days;
+        if effective_retention_days(configured) != configured {
+            warn!("⚠️ security.audit_retention_days is {}, below the minimum: audit events are kept {} days.", configured, MIN_AUDIT_RETENTION_DAYS);
+        }
         if self.is_writable() && self.tessellation_exists(AUDIT_TESSELLATION) {
             self.ensure_internal_index(AUDIT_TESSELLATION, time_index()).await?;
         }
@@ -216,5 +252,23 @@ impl HexDBEngine {
             .await?;
         let events = page.documents.iter().filter_map(|d| serde_json::from_value(d.data_json()).ok()).collect();
         Ok((events, page.total.unwrap_or(0)))
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    #[test]
+    fn retention_has_a_floor_and_lowering_is_noticed() {
+        assert_eq!((effective_retention_days(0), effective_retention_days(1), effective_retention_days(90)), (0, 30, 90));
+        assert!(crate::settings::validate("security.audit_retention_days", &json!(7)).is_err());
+        assert!(crate::settings::validate("security.audit_retention_days", &json!(0)).is_ok());
+        assert!(crate::settings::validate("security.audit_retention_days", &json!(30)).is_ok());
+        assert!(retention_lowered(90, 30));
+        assert!(retention_lowered(0, 365), "forever to a year is lower");
+        assert!(!retention_lowered(30, 0));
+        assert!(!retention_lowered(30, 10), "both are 30 in effect");
+        assert!(!retention_lowered(30, 90));
     }
 }
