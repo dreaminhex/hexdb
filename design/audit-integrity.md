@@ -42,7 +42,19 @@ The bucket must have Object Lock in compliance mode with a default retention of 
 
 `hexdb audit verify --archive` checks the lattice's trail against the archive: every archived event must be in the lattice unchanged, or expired by retention. One that isn't was deleted or changed after it was shipped.
 
-Decided 2026-12-01: optional on self-hosted lattices, with a warning on the dashboard while it's off; on by default for HexDB Enterprise lattices. Enterprise lattices ship to one Object Lock bucket the hosting service owns, each under its own prefix with its own write-only credentials (they can put objects under their prefix, never list, read or delete), so a lattice's administrators can't reach their own archive. A customer may name their own bucket instead (the same check for Object Lock applies).
+Decided 2026-12-01: optional on self-hosted lattices, with a warning on the dashboard while it's off; on by default for HexDB Enterprise lattices. The customer always brings the bucket: HexDB and the hosting service never create or manage one.
+
+**Choosing it.** The same picker in two places: the Enterprise setup on hexdb.app (a step of creating a lattice, before it's provisioned), and the admin UI's Configuration page (self-hosted, and to change it later). It offers:
+
+- **AWS S3** (the default, and recommended: Object Lock in compliance mode is its reference implementation, assessed for SEC 17a-4, in every region);
+- **Backblaze B2** (compliance-mode Object Lock, assessed the same way, cheaper);
+- **Wasabi** (compliance mode, no egress fees);
+- **Another S3-compatible store** (MinIO and others), for those who run their own;
+- **None.** Chosen only after a warning that says what it means: the audit trail still shows that entries were removed or changed (the hash chain), but someone who controls the lattice can delete the whole trail, chain included, and nothing outside the lattice keeps a copy. Enterprise setup asks for a second confirmation, and the dashboard keeps the warning while it's off.
+
+For the selected provider the picker shows a link to that provider's own guide to creating a bucket with Object Lock in compliance mode (the URLs are checked when this is built), and the minimal credentials to make: put objects and set their retention under the prefix, read the bucket's Object Lock configuration; no list, read or delete, so the lattice's own administrators can't reach the archive. The fields: bucket URL (or endpoint and bucket), region, access key ID and secret (write-only, like every secret in the configuration). Saving checks the bucket (Object Lock on, compliance mode, a default retention of at least the audit retention, a test object written) and says what's wrong if anything is.
+
+`hexdb audit verify --archive` reads the archive with read credentials the customer supplies at the time; the lattice never holds those.
 
 ## 3. Retention floor
 
