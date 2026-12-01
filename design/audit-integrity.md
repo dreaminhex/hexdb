@@ -42,7 +42,7 @@ The bucket must have Object Lock in compliance mode with a default retention of 
 
 `hexdb audit verify --archive` checks the lattice's trail against the archive: every archived event must be in the lattice unchanged, or expired by retention. One that isn't was deleted or changed after it was shipped.
 
-Open for the user: whether the archive is required (a lattice refuses to start without one) or optional. Proposed: optional on self-hosted lattices, with a warning on the dashboard while it's off; on by default for HexDB Enterprise lattices, in the hosting service's own Object Lock bucket.
+Decided 2026-12-01: optional on self-hosted lattices, with a warning on the dashboard while it's off; on by default for HexDB Enterprise lattices. Enterprise lattices ship to one Object Lock bucket the hosting service owns, each under its own prefix with its own write-only credentials (they can put objects under their prefix, never list, read or delete), so a lattice's administrators can't reach their own archive. A customer may name their own bucket instead (the same check for Object Lock applies).
 
 ## 3. Retention floor
 
