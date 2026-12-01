@@ -103,6 +103,26 @@ pub struct ArchiveReport {
     pub problems: Vec<Problem>,
 }
 
+/// The archive's settings as the hosting service sets them at setup (`POST
+/// /lattice/control/audit-archive`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveSettings {
+    pub provider: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub access_key_id: String,
+    #[serde(default)]
+    pub secret_access_key: String,
+}
+
 /// Check a bucket's Object Lock: on, compliance mode, a default retention of at least
 /// `min_days`. Returns a short description.
 pub async fn check_bucket(store: &ObjectStore, min_days: u64) -> Result<String> {
@@ -179,6 +199,46 @@ impl HexDBEngine {
         let summary = check_bucket(&store, self.archive_min_days()).await?;
         // A test write: the credentials can put objects (it stays, locked, like any other).
         store.put(&format!("{}/audit/.check/{}.json", config.prefix, ulid::Ulid::generate()), serde_json::to_vec(&json!({ "hex": self.name, "at": crate::clock::now_ms() }))?).await.context("writing a test object")?;
+        self.audit_archive.status.lock().unwrap().object_lock = Some(summary.clone());
+        Ok(summary)
+    }
+
+    /// Set the archive (the hosting service, at setup): the bucket is checked with the given
+    /// credentials first (Object Lock, a test write), and saved only if it passes. `none`
+    /// turns the archive off. On the Overseer.
+    pub async fn set_audit_archive(&self, actor: &str, settings: &ArchiveSettings) -> Result<String> {
+        let mut changes = serde_json::Map::new();
+        if settings.provider == "none" {
+            changes.insert("security.audit_archive.provider".into(), json!("none"));
+            self.update_lattice_config(actor, crate::lattice_config::ConfigChange { changes, comment: Some("Audit archive off (hosting setup)".into()), base_version: None }).await?;
+            return Ok("off".into());
+        }
+        if !PROVIDERS.contains(&settings.provider.as_str()) {
+            bail!("provider must be one of: none, {}", PROVIDERS.join(", "));
+        }
+        let region = if settings.region.trim().is_empty() { "us-east-1".to_string() } else { settings.region.trim().to_string() };
+        let prefix = if settings.prefix.trim().is_empty() { self.config.network.lattice_name.clone() } else { settings.prefix.trim().trim_matches('/').to_string() };
+        let store = ObjectStore::new(StoreConfig {
+            endpoint: settings.endpoint.trim().to_string(),
+            bucket: settings.bucket.trim().to_string(),
+            region: region.clone(),
+            access_key_id: settings.access_key_id.trim().to_string(),
+            secret_access_key: settings.secret_access_key.trim().to_string(),
+        })?;
+        let summary = check_bucket(&store, self.archive_min_days()).await?;
+        store.put(&format!("{}/audit/.check/{}.json", prefix, ulid::Ulid::generate()), serde_json::to_vec(&json!({ "hex": self.name, "at": crate::clock::now_ms() }))?).await.context("writing a test object")?;
+        for (key, value) in [
+            ("provider", settings.provider.clone()),
+            ("endpoint", settings.endpoint.trim().to_string()),
+            ("bucket", settings.bucket.trim().to_string()),
+            ("region", region),
+            ("prefix", if settings.prefix.trim().is_empty() { String::new() } else { prefix }),
+            ("access_key_id", settings.access_key_id.trim().to_string()),
+            ("secret_access_key", settings.secret_access_key.trim().to_string()),
+        ] {
+            changes.insert(format!("security.audit_archive.{}", key), json!(value));
+        }
+        self.update_lattice_config(actor, crate::lattice_config::ConfigChange { changes, comment: Some("Audit archive (hosting setup)".into()), base_version: None }).await?;
         self.audit_archive.status.lock().unwrap().object_lock = Some(summary.clone());
         Ok(summary)
     }

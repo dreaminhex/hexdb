@@ -166,6 +166,8 @@ pub fn app_router(
         .route("/lattice/retire", post(crate::lattice::retire))
         .route("/lattice/control/hexes", get(crate::lattice::control_hexes))
         .route("/lattice/control/retire", post(crate::lattice::control_retire))
+        .route("/lattice/control/audit-archive", post(crate::lattice::control_audit_archive))
+        .route("/lattice/audit-archive", post(crate::lattice::audit_archive))
         .route("/transactions", post(transaction).layer(DefaultBodyLimit::max(body_limit)))
         .route("/flush", post(flush))
         .route("/backup", post(backup))

@@ -555,6 +555,41 @@ pub async fn control_retire(headers: HeaderMap, axum::extract::State(engine): En
     Ok(StatusCode::ACCEPTED.into_response())
 }
 
+/// `POST /lattice/control/audit-archive`: the hosting service sets the write-once audit
+/// archive at setup ({provider, endpoint, bucket, region, prefix, access_key_id,
+/// secret_access_key}, or {provider: "none"}). The bucket is checked before it's saved;
+/// a replica passes the request on to the Overseer.
+pub async fn control_audit_archive(headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
+    control_authorized(&engine, &headers)?;
+    let settings: hexdb_core::audit_archive::ArchiveSettings = serde_json::from_slice(&body).map_err(|e| ApiError::invalid(e.to_string()))?;
+    if engine.is_writable() {
+        return apply_audit_archive(&engine, &settings).await;
+    }
+    let value = serde_json::to_value(&settings).map_err(|e| ApiError::invalid(e.to_string()))?;
+    let answer = hexdb_core::replication::post_to_overseer_for(&engine, "/lattice/audit-archive", &value, Duration::from_secs(60))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "archive_not_set", format!("{:#}", e)))?;
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap_or(serde_json::Value::Null);
+    Ok(Json(answer).into_response())
+}
+
+/// `POST /lattice/audit-archive`: the archive settings a replica passed on (signed; on the Overseer).
+pub async fn audit_archive(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
+    authorize(&engine, &headers, &method, &uri, &body)?;
+    let settings: hexdb_core::audit_archive::ArchiveSettings = serde_json::from_slice(&body).map_err(|e| ApiError::invalid(e.to_string()))?;
+    apply_audit_archive(&engine, &settings).await
+}
+
+async fn apply_audit_archive(engine: &HexDBEngine, settings: &hexdb_core::audit_archive::ArchiveSettings) -> ApiResult {
+    match engine.set_audit_archive("hosting", settings).await {
+        Ok(object_lock) => {
+            engine.audit("hosting", "audit.archive_set", &engine.name, serde_json::json!({ "provider": settings.provider, "bucket": settings.bucket, "object_lock": object_lock })).await;
+            Ok(Json(serde_json::json!({ "ok": true, "object_lock": object_lock })).into_response())
+        }
+        Err(e) => Err(ApiError::new(StatusCode::BAD_REQUEST, "archive_not_ready", format!("The audit archive's bucket isn't ready: {:#}", e))),
+    }
+}
+
 /// `POST /lattice/retire`: a retirement a replica passed on (signed; on the Overseer).
 pub async fn retire(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
     authorize(&engine, &headers, &method, &uri, &body)?;
