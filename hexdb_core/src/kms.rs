@@ -90,6 +90,10 @@ impl Provider {
     }
 }
 
+/// Sent with every sync request: the ID of the customer-managed key this hex keeps its data
+/// under (empty without one). `storage.require_managed_key` checks it.
+pub const MANAGED_KEY_HEADER: &str = "x-hexdb-managed-key";
+
 /// Set once the key service refused the storage key: the hex serves nothing more and stops.
 static KEY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -409,6 +413,9 @@ pub async fn resolve(config: &mut crate::config::HexConfig, patience: Duration) 
         }
     }
     let key = config.storage.key.clone();
+    if config.storage.require_managed_key && !key.is_set() {
+        return Err(anyhow!("storage.require_managed_key is on, but this hex has no customer-managed key ([storage.key])"));
+    }
     if !key.is_set() {
         return Ok(if previous > 0 { Some(Resolved { provider: None, key_id: String::new(), previous }) } else { None });
     }

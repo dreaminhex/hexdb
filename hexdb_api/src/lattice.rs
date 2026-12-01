@@ -88,6 +88,7 @@ fn still_overseer(engine: &HexDBEngine) -> Result<(), ApiError> {
 /// A signed request to an endpoint only the Overseer serves.
 pub(crate) fn authorize(engine: &HexDBEngine, headers: &HeaderMap, method: &Method, uri: &Uri, body: &[u8]) -> Result<(), ApiError> {
     verify_signature(engine, headers, method, uri, body)?;
+    same_managed_key(engine, headers)?;
     if !engine.is_writable() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -96,6 +97,25 @@ pub(crate) fn authorize(engine: &HexDBEngine, headers: &HeaderMap, method: &Meth
         ));
     }
     Ok(())
+}
+
+/// With `storage.require_managed_key`, data goes only to a hex that keeps it under this
+/// lattice's customer-managed key: one that says another key, or none, is refused.
+fn same_managed_key(engine: &HexDBEngine, headers: &HeaderMap) -> Result<(), ApiError> {
+    let storage = &engine.config.storage;
+    if !storage.require_managed_key {
+        return Ok(());
+    }
+    let theirs = headers.get(hexdb_core::kms::MANAGED_KEY_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    if storage.key.is_set() && theirs == storage.key.key_id {
+        return Ok(());
+    }
+    tracing::warn!("⚠️ Refused to send data to a hex without this lattice's customer-managed key (storage.require_managed_key).");
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "managed_key_required",
+        "This lattice keeps its data under a customer-managed key (storage.require_managed_key): give this hex the same [storage.key], as the join snippet does.",
+    ))
 }
 
 /// A file chunk this hex holds, sealed for the asking hex. Any hex answers,
@@ -107,6 +127,7 @@ pub async fn chunk(Path(id): Path<String>, method: Method, uri: Uri, headers: He
         tracing::warn!("🚫 Rejected a lattice request to {} without a valid signature.", uri.path());
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "A valid lattice signature is required."));
     }
+    same_managed_key(&engine, &headers)?;
     let missing = || ApiError::new(StatusCode::NOT_FOUND, "not_found", "This hex doesn't have that chunk.");
     let id = hexdb_core::blobs::parse_chunk_id(&id).ok_or_else(missing)?;
     if !engine.blobs().contains(&id) {

@@ -1893,7 +1893,15 @@ pub async fn join_info(
         "[network]\nlattice_name = \"{}\"\npeers = [{}]\n# This hex's own addresses; on another machine, bind 0.0.0.0 and set advertise_host.\napi_endpoint = \"0.0.0.0:7700\"\ndiscovery_endpoint = \"0.0.0.0:7702\"\n",
         config.network.lattice_name, peers
     );
-    let local_toml = if secret_key == "network.lattice_secret" {
+    let local_toml = if secret_key == "network.lattice_secret" && config.storage.key.is_set() {
+        // A customer-managed key: the new hex keeps its data under the same key, so revoking it covers every hex.
+        format!("[network]
+lattice_secret = \"{}\"
+
+# This lattice's data is under a customer-managed key: the new hex needs the same
+# wrapped key, and credentials for the key service in its environment.
+{}", secret_value, config.storage.key.toml())
+    } else if secret_key == "network.lattice_secret" {
         format!("[network]\nlattice_secret = \"{}\"\n\n[storage]\n# Its own key for data at rest; generate one with the CLI: hexdb secret\nencryption_key = \"\"\n", secret_value)
     } else if config.storage.key.is_set() {
         // A customer-managed key: hand out the wrapped key, never the unwrapped one.

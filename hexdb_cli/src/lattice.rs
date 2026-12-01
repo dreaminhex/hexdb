@@ -135,6 +135,12 @@ pub async fn spawn(config: &HexConfig, count: usize, role: &str, server: &Path) 
         let local_toml = if config.network.lattice_secret.trim().is_empty() && config.storage.key.is_set() {
             // A customer-managed key: the spawned hex unwraps the same wrapped key.
             config.storage.key.toml()
+        } else if config.storage.key.is_set() {
+            // A lattice secret and a customer-managed key: the same wrapped key, so revoking it covers every hex.
+            format!("[network]
+lattice_secret = {}
+
+{}", toml_string(&config.network.lattice_secret), config.storage.key.toml())
         } else if config.network.lattice_secret.trim().is_empty() {
             format!("[storage]\nencryption_key = {}\n", toml_string(&config.storage.encryption_key))
         } else {

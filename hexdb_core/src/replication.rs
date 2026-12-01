@@ -776,6 +776,7 @@ impl Follower {
                 .client
                 .get(url)
                 .header(LATTICE_SIGNATURE_HEADER, &signature)
+                .header(crate::kms::MANAGED_KEY_HEADER, self.engine.config.storage.key.key_id.as_str())
                 .send()
                 .await
                 .with_context(|| format!("GET {}", url))?;

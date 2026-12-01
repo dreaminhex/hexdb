@@ -951,6 +951,7 @@ impl HexDBEngine {
             let response = client
                 .get(url)
                 .header(crate::replication::LATTICE_SIGNATURE_HEADER, &signature)
+                .header(crate::kms::MANAGED_KEY_HEADER, self.config.storage.key.key_id.as_str())
                 .send()
                 .await
                 .map_err(|e| anyhow!("GET {}: {}", url, e))?;

@@ -132,6 +132,10 @@ pub struct StorageConfig {
     /// or Azure Key Vault, unwrapped at start (then `encryption_key` stays empty).
     #[serde(default)]
     pub key: crate::kms::ManagedKey,
+    /// With a customer-managed key: the Overseer sends data only to hexes that keep it
+    /// under the same key (they say which in every sync request), so revoking it covers them all.
+    #[serde(default)]
+    pub require_managed_key: bool,
     pub compaction_frequency: u64, // seconds
     pub wal_flush_check_frequency: u64, // seconds
     /// fsync the WAL before acknowledging writes. Disabling it is faster, but a
@@ -807,6 +811,7 @@ impl Default for HexConfig {
                 encryption_key: String::new(), // must be supplied by config or environment
                 previous_encryption_keys: Vec::new(),
                 key: Default::default(),
+                require_managed_key: false,
                 compaction_frequency: 1800, // 30 minutes
                 wal_flush_check_frequency: 60, // 1 minute
                 wal_sync: true,
