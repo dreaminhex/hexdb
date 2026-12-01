@@ -4,7 +4,7 @@ Each release scans its images on both architectures (`.github/workflows/release.
 
 Owner of every entry: the HexDB maintainers. Review by the date given, or at the next release whose report changes the picture, whichever is first. An entry whose packages get a fix is dropped: the release picks up fixed Debian packages itself (`apt-get upgrade` in the image).
 
-Last triaged: the 2.6.0 reports (Debian 13.8 base), 2026-11-23. Full image: 1 critical, 105 high, 206 medium, 223 low, 31 unknown (2.5.9: 1, 155, 239, 211, 39). Slim image: no critical, 52 high, 74 medium, 78 low, 16 unknown. Both architectures give the same findings. Changed since 2.5.9: OpenSSL's findings are now high (denial of service in QUIC, in both images); the krb5 libraries, GnuTLS, glibc's iconv and OpenJPEG no longer have high or unknown findings (they stay under the last row). Every finding is in a Debian package; none has a fixed version yet. None is in HexDB's own code or its Rust dependencies (those are checked by `cargo audit` in CI).
+Last triaged: the 2.7.0 reports (Debian 13.8 base), 2026-12-01. Full image: 1 critical, 105 high, 208 medium, 223 low, 33 unknown (2.6.0: 1, 105, 206, 223, 31). Slim image: no critical, 52 high, 76 medium, 78 low, 18 unknown (2.6.0: 0, 52, 74, 78, 16). Both architectures give the same findings (each report checked to be for its own architecture since 2.7.1). Changed since 2.6.0: unknown-severity findings in libseccomp2, libzstd1, dpkg, and shadow's passwd and login.defs (both images; rows below). The one critical finding is still libxml2's CVE-2026-6653, with no fixed Debian package. Every finding is in a Debian package; none has a fixed version yet. None is in HexDB's own code or its Rust dependencies (those are checked by `cargo audit` in CI).
 
 ## Where a server-only deployment doesn't need the package
 
@@ -24,6 +24,8 @@ Since 2.5.9 there is a slim image (`hexdb:<version>-slim`): the server, the CLI 
 | libssl3t64, openssl, openssl-provider-legacy (both images), libgnutls30t64 | high: denial of service in QUIC frame and stream handling (CVE-2026-107494, CVE-2026-124709); unknown: DANE and DTLS client crashes | HexDB uses rustls for TLS, not OpenSSL or GnuTLS, and nothing in either image speaks QUIC. In the full image the libraries are dependencies of curl and Python; in the slim one, of the base system. | 2027-01-31 |
 | libc6, libc-bin (iconv) | unknown: crafted input to a few legacy character-set conversions | HexDB doesn't call iconv; its text handling is Rust's UTF-8. | 2027-03-31 |
 | libopenjp2-7 | unknown: heap overflow decoding JPEG 2000 | Pulled in by Tesseract's image library and reached only from OCR (sandboxed, above). HexDB's own image previews are decoded in Rust. | 2027-01-31 |
+| libseccomp2 (both images) | unknown: filter generation bugs that can weaken or crash a seccomp filter | HexDB's sandboxes build their seccomp filters with the `seccompiler` crate (pure Rust), not libseccomp; the library is a dependency of the base system. | 2027-03-31 |
+| libzstd1, dpkg, passwd, login.defs (both images) | unknown: Zstandard information disclosure, dpkg source unpacking, newgidmap | HexDB's own compression is the `zstd` crate's statically built copy (covered by `cargo audit`), not the system library. The container doesn't unpack source packages or map user namespaces; HexDB runs as an unprivileged user. | 2027-03-31 |
 | Everything medium, low and unknown | | Same components as above; reviewed together with them. | 2027-03-31 |
 
 ## Process
