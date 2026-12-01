@@ -565,7 +565,7 @@
   },
   "devDependencies": {
     "@dreaminhex/hexdb": "file:../../drivers/node",
-    "@types/node": "^20.19.0",
+    "@types/node": "^26.6.11",
     "@types/vscode": "~1.100.0",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.1.1",
