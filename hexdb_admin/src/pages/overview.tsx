@@ -412,6 +412,32 @@ function VertexCard({ vertices }: { vertices: VertexStatus[] }) {
 }
 
 /** Point-in-time restore: when the Overseer last shipped, how far back a restore can go, and whether shipping is failing. */
+/** A warning while the audit trail has no write-once copy outside the lattice, or shipping it fails (administrators). */
+function AuditArchiveWarning() {
+  const { me } = useAuth()
+  const allowed = !!me?.is_admin
+  const state = usePoll(() => (allowed ? api.auditArchive() : Promise.resolve(null)), 60_000, [allowed])
+  const a = state.data
+  if (!a) return null
+  const failing = a.enabled && a.status?.failing_since
+  if (a.enabled && !failing) return null
+  return (
+    <Card className="border-amber-500/40">
+      <CardContent className="flex items-start gap-3 py-4 text-sm">
+        <IconAlertTriangle className="text-status-warning mt-0.5 size-5 shrink-0" />
+        <div className="flex flex-col gap-1">
+          <span className="font-medium">{failing ? "The audit archive isn't receiving events" : "The audit trail has no write-once archive"}</span>
+          <span className="text-muted-foreground">
+            {failing
+              ? `Shipping has failed since ${new Date(a.status?.failing_since ?? 0).toLocaleString()}: ${a.status?.last_error ?? ""}`
+              : "Someone who takes over the lattice could delete the audit trail and leave no trace. Set up an archive bucket with Object Lock on the Configuration page."}
+          </span>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
 function ContinuousCard() {
   const { me } = useAuth()
   const allowed = has(me, "maintenance")
@@ -1007,6 +1033,7 @@ export function OverviewPage() {
         <ScanCard status={status.data} />
       </div>
       <div className="px-4 lg:px-6 empty:hidden">
+        <AuditArchiveWarning />
         <ContinuousCard />
       </div>
       <div className="px-4 lg:px-6">

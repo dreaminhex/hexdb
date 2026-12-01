@@ -15,6 +15,7 @@ import { useAuth } from "@/lib/auth"
 import { api, errorMessage, type AiTestResult, type ConfigDef, type ConfigVersionSummary, type LatticeConfig, type SecretInfo } from "@/lib/api"
 import { formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
+import { AuditArchiveCard } from "@/components/audit-archive-card"
 
 const PROVIDER_LABELS: Record<string, string> = {
   none: "None (AI features off)",
@@ -596,6 +597,7 @@ export function ConfigurationPage() {
           "oauth.",
         )}
       </fieldset>
+      <AuditArchiveCard readOnly={readOnly} />
       <AiCard refreshKey={historyKey} readOnly={readOnly} />
       <AiEstimateCard refreshKey={historyKey} configured={!!data && data.lattice["ai.provider"] !== undefined && data.lattice["ai.provider"] !== "none"} readOnly={readOnly} />
       {data && <HexesCard config={data} />}

@@ -1156,6 +1156,17 @@ export interface RoleInput {
 }
 
 /** Point-in-time restore's shipping, as the Overseer reports it. */
+/** The audit trail's write-once archive (GET /audit/archive). */
+export interface AuditArchive {
+  enabled: boolean
+  provider?: string
+  endpoint?: string
+  bucket?: string
+  prefix?: string
+  this_hex_ships?: boolean
+  status?: { last_shipped?: number | null; last_error?: string | null; failing_since?: number | null; object_lock?: string | null }
+}
+
 export interface ContinuousBackups {
   enabled: boolean
   endpoint?: string
@@ -1310,6 +1321,10 @@ export const api = {
   flush: () => request<{ entries: number; tessellations: number }>("POST", "/flush"),
   /** Continuous shipping for point-in-time restore (GET /backups/continuous). */
   continuousBackups: () => request<ContinuousBackups>("GET", "/backups/continuous"),
+  /** The audit archive's configuration and shipping (administrators). */
+  auditArchive: () => request<AuditArchive>("GET", "/audit/archive"),
+  /** Check the archive bucket's Object Lock and write a test object (administrators). */
+  checkAuditArchive: () => request<{ ok: boolean; object_lock: string }>("POST", "/audit/archive/check", {}),
   backup: (name?: string) => request<{ name: string; path: string; sequence: number; files: number; linked: number; bytes: number; millis: number; role: string; slices: number; complete: boolean }>("POST", "/backup", name ? { name } : {}),
 
   tessellations: () => request<{ tessellations: Tessellation[] }>("GET", "/tessellations").then((r) => r.tessellations),
