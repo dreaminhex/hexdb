@@ -408,7 +408,8 @@ jobs:
             org.opencontainers.image.version=${{ steps.tags.outputs.version }}
       # Each architecture (arm64 emulated): its programs and script runtimes run, the server starts
       # and runs a script function in each runtime through the API, and there's no critical
-      # vulnerability with a fix available.
+      # vulnerability with a fix available. Scans read each architecture's own digest from the
+      # registry and check the report is for that architecture (docker/trivy_scan.sh).
       - name: Smoke test and scan both architectures
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/hexdb@${{ steps.push.outputs.digest }}
@@ -419,11 +420,11 @@ jobs:
             docker pull --quiet --platform "$platform" "$IMAGE"
             DOCKER_DEFAULT_PLATFORM="$platform" sh docker/smoke.sh "$IMAGE"
             python3 docker/smoke_server.py "$IMAGE" "$platform"
-            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.76.2 image --platform "$platform" --exit-code 1 --severity CRITICAL --ignore-unfixed --no-progress "$IMAGE"
+            sh docker/trivy_scan.sh "$IMAGE" "${platform#linux/}" gate.json --exit-code 1 --severity CRITICAL --ignore-unfixed
             # Slim: the server starts and answers; scripts are refused.
             docker pull --quiet --platform "$platform" "$SLIM"
             python3 docker/smoke_server.py "$SLIM" "$platform" --slim
-            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.76.2 image --platform "$platform" --exit-code 1 --severity CRITICAL --ignore-unfixed --no-progress "$SLIM"
+            sh docker/trivy_scan.sh "$SLIM" "${platform#linux/}" gate.json --exit-code 1 --severity CRITICAL --ignore-unfixed
           done
       # The gate above only stops fixable critical findings; the full scan of every image and
       # architecture is kept for triage (packaging/trivy-triage.md) and attached to the release
@@ -438,7 +439,7 @@ jobs:
           for arch in amd64 arm64; do
             for variant in full slim; do
               if [ "$variant" = full ]; then ref="$IMAGE"; else ref="$SLIM"; fi
-              docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/trivy:/out" aquasec/trivy:0.76.2 image --platform "linux/$arch" --format json --output "/out/trivy-$variant-$arch.json" --no-progress "$ref"
+              sh docker/trivy_scan.sh "$ref" "$arch" "trivy/trivy-$variant-$arch.json"
             done
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
