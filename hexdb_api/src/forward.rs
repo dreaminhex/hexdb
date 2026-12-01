@@ -821,32 +821,58 @@ async fn fan_out_read(engine: &Arc<HexDBEngine>, request: Request, next: &Next) 
         ),
         FanOut::Count { tess, query } => (if query.is_empty() { format!("/{}/count", tess) } else { format!("/{}/count?{}", tess, query) }, Method::GET, Bytes::new()),
     };
-    let mine = engine.my_partition();
-    let mut answers: Vec<serde_json::Value> = Vec::new();
-    for partition in map.partitions.iter().map(|p| p.id) {
-        let (status, body) = if Some(partition) == mine {
-            let mut local = parts.clone();
-            local.method = sub_method.clone();
-            local.uri = sub_path.parse().unwrap_or_default();
-            local.headers.insert(HeaderName::from_static(PARTITION_LOCAL_HEADER), HeaderValue::from_static("1"));
-            local.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            local.headers.remove(header::CONTENT_LENGTH);
-            let response = next.clone().run(Request::from_parts(local, Body::from(sub_body.clone()))).await;
-            let status = response.status();
-            (status, axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024).await.unwrap_or_default())
-        } else {
-            match ask_partition(engine, partition, &parts, &sub_method, &sub_path, &sub_body).await {
-                Ok(answer) => answer,
-                Err(response) => return Ok(*response),
+    // This hex answers for its own partition only as that partition's Overseer with its data
+    // whole; otherwise the partition's Overseer is asked, like any other partition's.
+    let mine = engine.my_partition().filter(|_| engine.is_writable() && engine.rebuilding().is_none());
+    let asks = map.partitions.iter().map(|p| p.id).map(|partition| {
+        let (parts, sub_method, sub_path, sub_body) = (&parts, &sub_method, &sub_path, &sub_body);
+        async move {
+            if Some(partition) == mine {
+                let mut local = parts.clone();
+                local.method = sub_method.clone();
+                local.uri = sub_path.parse().unwrap_or_default();
+                local.headers.insert(HeaderName::from_static(PARTITION_LOCAL_HEADER), HeaderValue::from_static("1"));
+                local.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                local.headers.remove(header::CONTENT_LENGTH);
+                let response = next.clone().run(Request::from_parts(local, Body::from(sub_body.clone()))).await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024).await.map_err(|_| bad_partition_answer(partition))?;
+                Ok((partition, status, body))
+            } else {
+                ask_partition(engine, partition, parts, sub_method, sub_path, sub_body).await.map(|(status, body)| (partition, status, body))
             }
+        }
+    });
+    let mut answers: Vec<serde_json::Value> = Vec::new();
+    for result in futures::future::join_all(asks).await {
+        let (partition, status, body) = match result {
+            Ok(answer) => answer,
+            Err(response) => return Ok(*response),
         };
         if !status.is_success() {
             // A partition's own refusal (permissions, a bad filter): the client sees it as is.
             return Ok((status, [(header::CONTENT_TYPE, "application/json")], body).into_response());
         }
-        answers.push(serde_json::from_slice(&body).unwrap_or_default());
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(answer) if answer_is_whole(&plan, &answer) => answers.push(answer),
+            _ => return Ok(*bad_partition_answer(partition)),
+        }
     }
     Ok(merge(plan, answers, map.partitions.len()))
+}
+
+/// True when a partition's answer has what the merge reads: a count, or the documents
+/// (and the total, when asked for).
+fn answer_is_whole(plan: &FanOut, answer: &serde_json::Value) -> bool {
+    match plan {
+        FanOut::Count { .. } => answer["count"].is_u64(),
+        FanOut::Query { total, .. } => answer["documents"].is_array() && (!total || answer["total"].is_u64()),
+    }
+}
+
+/// A partition's answer couldn't be read: the read fails rather than pass off a partial answer.
+fn bad_partition_answer(partition: u32) -> Box<Response> {
+    Box::new(crate::handlers::ApiError::new(StatusCode::BAD_GATEWAY, "partition_unavailable", format!("Partition {}'s answer couldn't be read, so the lattice can't answer this whole; try again shortly.", partition)).with_retry_after(2).into_response())
 }
 
 /// Sends one partition its part of a fan-out, through that partition's Overseer, signed as
@@ -879,7 +905,7 @@ async fn ask_partition(engine: &HexDBEngine, partition: u32, parts: &axum::http:
     let (status, _, answer) = checked_answer(engine, &overseer, &signature, response, None).await.map_err(|e| Box::new(e.into_response()))?;
     let body = match answer {
         Answer::Checked(body) => body,
-        Answer::Unchecked(response) => response.bytes().await.unwrap_or_default(),
+        Answer::Unchecked(response) => response.bytes().await.map_err(|_| bad_partition_answer(partition))?,
     };
     Ok((status, body))
 }
@@ -999,6 +1025,21 @@ async fn merged_changes(engine: &Arc<HexDBEngine>, parts: axum::http::request::P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partition_answer_missing_its_parts_fails_the_read() {
+        use serde_json::json;
+        let count = FanOut::Count { tess: "orders".into(), query: String::new() };
+        assert!(answer_is_whole(&count, &json!({ "count": 3 })));
+        assert!(!answer_is_whole(&count, &json!({})));
+        assert!(!answer_is_whole(&count, &json!({ "count": "3" })));
+        let query = |total| FanOut::Query { tess: "orders".into(), filter: json!({}), sort: vec![], limit: 10, offset: 0, fields: None, total };
+        assert!(answer_is_whole(&query(false), &json!({ "documents": [] })));
+        assert!(!answer_is_whole(&query(false), &json!({ "documents": null })));
+        assert!(!answer_is_whole(&query(false), &serde_json::Value::Null), "an unparsable body");
+        assert!(answer_is_whole(&query(true), &json!({ "documents": [], "total": 0 })));
+        assert!(!answer_is_whole(&query(true), &json!({ "documents": [] })), "a total was asked for");
+    }
 
     #[test]
     fn per_hex_requests_stay_on_this_hex() {
