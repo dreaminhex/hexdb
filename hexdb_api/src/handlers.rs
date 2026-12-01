@@ -2105,6 +2105,14 @@ pub async fn audit(params: Result<Query<hexdb_core::AuditQuery>, QueryRejection>
     Ok(Json(json!({ "events": events, "total": total })).into_response())
 }
 
+/// Verify the audit trail's hash chain on this hex (administrators). A problem found here
+/// is raised as well (audited, emailed, alerted), once.
+pub async fn audit_verify(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    principal.require_admin()?;
+    let report = engine.verify_audit_and_alert().await?;
+    Ok(Json(json!(report)).into_response())
+}
+
 /// List roles, and the permissions a role can hold.
 pub async fn list_roles(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_admin()?;

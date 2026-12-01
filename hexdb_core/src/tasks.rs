@@ -276,6 +276,28 @@ pub fn spawn_key_check_task(engine: Arc<HexDBEngine>, stop_tx: Arc<watch::Sender
     });
 }
 
+/// Verify the audit trail's hash chain every hour on the hex that stores events, and raise
+/// any new problem (see `crate::audit_chain`).
+pub fn spawn_audit_verify_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {
+    supervise_background("audit verification", shutdown_rx.clone(), move || {
+        let (engine, mut shutdown_rx) = (engine.clone(), shutdown_rx.clone());
+        async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(crate::audit_chain::VERIFY_EVERY) => {}
+                }
+                if !engine.is_writable() {
+                    continue;
+                }
+                if let Err(e) = engine.verify_audit_and_alert().await {
+                    warn!("⚠️ Couldn't verify the audit trail: {:#}", e);
+                }
+            }
+        }
+    });
+}
+
 /// Extract metadata from uploaded files (see `crate::extract`), and copy file
 /// content from other hexes.
 pub fn spawn_extraction_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {

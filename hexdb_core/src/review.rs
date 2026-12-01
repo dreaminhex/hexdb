@@ -261,6 +261,18 @@ impl HexDBEngine {
     }
 
     /// `security.review.recipients`, or every administrator with an email address.
+    /// Email administrators (the security review's recipients), when outbound email is set up.
+    pub(crate) async fn email_administrators(&self, subject: &str, text: &str) -> Result<()> {
+        if !crate::email::configured(self) {
+            return Ok(());
+        }
+        let to = self.review_recipients().await?;
+        if to.is_empty() {
+            return Ok(());
+        }
+        crate::email::send(self, &to, subject, text).await
+    }
+
     async fn review_recipients(&self) -> Result<Vec<String>> {
         let listed: Vec<String> = self
             .config_value("security.review.recipients")

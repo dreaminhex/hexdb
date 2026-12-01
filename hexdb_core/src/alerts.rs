@@ -112,6 +112,33 @@ impl Alert {
         }
     }
 
+    /// The audit trail's hash chain is broken: events were changed or removed.
+    pub fn audit_tampered(engine: &HexDBEngine, problems: &[crate::audit_chain::Problem]) -> Alert {
+        let lines: Vec<String> = problems.iter().take(10).map(|p| format!("- {} at event {} of chain {}: {}", p.kind, p.seq, p.chain, p.detail)).collect();
+        let more = problems.len().saturating_sub(10);
+        Alert {
+            key: format!("hexdb-audit-tampered-{}-{}", engine.config.network.lattice_name, problems.first().map(|p| p.chain.as_str()).unwrap_or_default()),
+            severity: "critical".into(),
+            title: format!("HexDB '{}': the audit trail was changed or lost events", engine.config.network.lattice_name),
+            text: format!(
+                "Verifying the audit trail on hex {} found {} problem(s):
+{}{}
+
+Someone may have removed or edited audit events to hide what they did. Check who has access to the hexes and their storage, and compare with the audit archive if one is set up.",
+                engine.name,
+                problems.len(),
+                lines.join("
+"),
+                if more > 0 { format!("
+- and {} more", more) } else { String::new() }
+            ),
+            link: None,
+            lattice: engine.config.network.lattice_name.clone(),
+            hex: engine.name.clone(),
+            review: json!({ "audit_problems": problems }),
+        }
+    }
+
     /// Shipping for point-in-time restore has been failing for a while: acknowledged writes
     /// are piling up on the lattice and aren't off it.
     pub fn continuous_failing(engine: &HexDBEngine, since: i64, error: &str) -> Alert {

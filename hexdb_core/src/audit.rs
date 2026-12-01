@@ -24,7 +24,6 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{info, warn};
-use ulid::Ulid;
 
 /// System tessellation holding the audit trail.
 pub const AUDIT_TESSELLATION: &str = "_audit";
@@ -153,7 +152,7 @@ impl HexDBEngine {
         let days = self.live().audit_retention_days;
         let ttl = (days > 0).then(|| event.time + days as i64 * 86_400_000);
         let first = !self.tessellation_exists(AUDIT_TESSELLATION);
-        self.put_system_document(AUDIT_TESSELLATION, Ulid::generate(), serde_json::to_value(event)?, ttl).await?;
+        self.store_chained(event, ttl).await?;
         if first {
             self.ensure_internal_index(AUDIT_TESSELLATION, time_index()).await?;
         }

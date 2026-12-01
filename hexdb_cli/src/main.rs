@@ -147,6 +147,12 @@ enum Commands {
         #[arg(short, long)]
         url: Option<String>,
     },
+    /// Verify the audit trail's hash chain on the running server (needs an administrator's token)
+    AuditVerify {
+        /// Server address, e.g. 127.0.0.1:7700. Defaults to network.api_endpoint from the config.
+        #[arg(short, long)]
+        url: Option<String>,
+    },
     /// Back up the running server's data (needs a token with the maintenance permission)
     Backup {
         /// Folder name for the backup (default: date, time and sequence number)
@@ -848,6 +854,20 @@ async fn run() -> Result<()> {
                 println!("That base was shipped by HexDB 2.7.0: its files and segments weren't checked against an index, and catalog changes made after it (indexes, schemas, drops) aren't restored.");
             }
             println!("To start it: point storage.path at that folder (with the same storage key) and start the hex.");
+            Ok(())
+        }
+        Commands::AuditVerify { url } => {
+            let (base, config) = base_url(config_path, url)?;
+            if token.is_none() {
+                bail!("`hexdb audit-verify` needs credentials: set HEXDB_TOKEN (or pass --token) to an administrator's API key.");
+            }
+            let report: serde_json::Value = serde_json::from_str(&get_text(&config, &base, "/audit/verify", token).await?)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            let problems = report["problems"].as_array().map(Vec::len).unwrap_or(0);
+            if problems > 0 {
+                bail!("the audit trail has {} problem(s): events were changed or removed", problems);
+            }
+            println!("The audit trail is whole: {} chained event(s) in {} chain(s).", report["events"], report["chains"].as_array().map(Vec::len).unwrap_or(0));
             Ok(())
         }
         Commands::Backup { name, list, hex, url } => {

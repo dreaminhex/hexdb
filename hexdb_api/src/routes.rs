@@ -64,6 +64,7 @@ pub fn app_router(
         .route("/status/history", get(status_history))
         .route("/logs", get(logs))
         .route("/audit", get(audit))
+        .route("/audit/verify", get(audit_verify))
         .route("/blocklist", get(crate::blocklist::list).post(crate::blocklist::add))
         .route("/blocklist/{id}", axum::routing::delete(crate::blocklist::remove))
         .route("/deletes", get(list_deletes))

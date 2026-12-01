@@ -270,6 +270,8 @@ pub struct HexDBEngine {
     file_gc_lock: Mutex<()>,
     /// Shipping for point-in-time restore (see `continuous`).
     pub(crate) continuous: continuous::Runtime,
+    /// The audit trail's hash chain (see `crate::audit_chain`).
+    pub(crate) audit_chain: crate::audit_chain::Runtime,
     flush_needed: Notify,
     /// Sequence numbers below this are no longer in the WAL.
     wal_floor: AtomicU64,
@@ -597,6 +599,7 @@ impl HexDBEngine {
             flush_lock: Mutex::new(()),
             file_gc_lock: Mutex::new(()),
             continuous: Default::default(),
+            audit_chain: Default::default(),
             flush_needed: Notify::new(),
             wal_floor: AtomicU64::new(wal_floor),
             ram_budget,
@@ -737,6 +740,10 @@ impl HexDBEngine {
 
     /// Change this hex's lattice role (after an election).
     pub fn set_role(&self, role: &str) {
+        // Another hex may have stored audit events while this one had another role.
+        if self.role() != role {
+            self.audit_chain.new_generation();
+        }
         // A sliced replica becoming the Overseer has only part of the data:
         // it takes no requests until it has collected the rest (see replication).
         if role == crate::network::discovery::ROLE_OVERSEER {

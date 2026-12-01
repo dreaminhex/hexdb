@@ -19,7 +19,7 @@ Why not a blockchain: its value is consensus among parties who don't trust each 
 
 Every stored event gets three fields, set by the hex that stores it (the Overseer, or on a split lattice each hex for its own events, since `_audit` is in `HEX_WRITTEN_TESSELLATIONS`):
 
-- `chain`: the chain ID (a ULID, new for each history: a new Overseer after a failover, a restore, a split);
+- `chain`: the chain ID (a ULID, new each time a hex starts storing events: at start, and after every role change, so after a failover, a restore or a split too);
 - `seq`: 1, 2, 3... within the chain;
 - `prev`: SHA-256 of the previous event's canonical bytes (sorted keys, no whitespace; the event without `hash`), and `hash` of its own.
 
@@ -29,7 +29,7 @@ A new Overseer starts a new chain whose first event, `audit.chain_started`, name
 
 Expiry removes events from the start of a chain. Verification starts at the oldest event still there; a checkpoint (section 2) records each chain's oldest kept seq, so expiry is told apart from deletion.
 
-**Verify.** `hexdb audit verify` (CLI, on a data folder or against a hex) and `GET /audit/verify` (administrators): walks every chain, recomputes each hash, and reports chains, events, the first break (a changed event, a missing seq, a link that doesn't match) and gaps between chains. The Overseer verifies the events since the last check every 15 minutes and the whole trail once a day.
+**Verify.** `hexdb audit verify` (CLI, on a data folder or against a hex) and `GET /audit/verify` (administrators): walks every chain, recomputes each hash, and reports chains, events, the first break (a changed event, a missing seq, a link that doesn't match) and gaps between chains. The hex that stores events verifies the whole trail every hour (built in 2.7.2 step 1; a check of only the newest events in between can come later if trails get large).
 
 ## 2. A write-once copy outside the lattice
 
