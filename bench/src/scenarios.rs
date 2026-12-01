@@ -211,14 +211,21 @@ pub fn queues(bin: &Path, out: &mut Samples) -> Result<()> {
     let http = Http::new(&server)?;
     note_version(&http, out);
     http.json(reqwest::Method::POST, "/queues", Some(&json!({ "name": "jobs", "visibility_seconds": 60, "max_receives": 5, "retention_hours": 1 })))?;
-    for (label, polled) in [("Queue receive (up to 10), no one watching", false), ("Queue receive (up to 10), counts polled 20/s", true)] {
+    for (label, ack_label, polled) in [
+        ("Queue receive (up to 10), no one watching", "Queue ack, no one watching", false),
+        ("Queue receive (up to 10), counts polled 20/s", "Queue ack, counts polled 20/s", true),
+    ] {
         for batch in 0..MESSAGES / 100 {
             let messages: Vec<Value> = (0..100).map(|i| json!({ "body": { "n": batch * 100 + i } })).collect();
             http.json(reqwest::Method::POST, "/queues/jobs/messages", Some(&json!({ "messages": messages })))?;
         }
         let errors = AtomicUsize::new(0);
         let draining = AtomicBool::new(true);
-        let taken = AtomicUsize::new(0);
+        // What the server says it acknowledged: each message is deleted once, so this counts
+        // unique messages, not receipts (a stale or refused one isn't counted).
+        let acked = AtomicUsize::new(0);
+        let stale = AtomicUsize::new(0);
+        let ack_latencies = std::sync::Mutex::new(Vec::new());
         let started = Instant::now();
         let latencies = std::thread::scope(|scope| -> Result<Vec<Duration>> {
             let poller = scope.spawn(|| {
@@ -230,7 +237,7 @@ pub fn queues(bin: &Path, out: &mut Samples) -> Result<()> {
                 }
             });
             let latencies = concurrent(CONSUMERS, |_, lat| {
-                while taken.load(Ordering::Relaxed) < MESSAGES {
+                while acked.load(Ordering::Relaxed) < MESSAGES {
                     let started = Instant::now();
                     let Ok((200, body)) = http.send(reqwest::Method::POST, "/queues/jobs/receive", Some(br#"{"max":10}"#.to_vec())) else {
                         errors.fetch_add(1, Ordering::Relaxed);
@@ -242,10 +249,18 @@ pub fn queues(bin: &Path, out: &mut Samples) -> Result<()> {
                     if receipts.is_empty() {
                         continue;
                     }
-                    if !matches!(http.send(reqwest::Method::POST, "/queues/jobs/ack", Some(serde_json::to_vec(&json!({ "receipts": receipts }))?)), Ok((200, _))) {
-                        errors.fetch_add(1, Ordering::Relaxed);
+                    let ack_started = Instant::now();
+                    match http.send(reqwest::Method::POST, "/queues/jobs/ack", Some(serde_json::to_vec(&json!({ "receipts": receipts }))?)) {
+                        Ok((200, body)) => {
+                            ack_latencies.lock().unwrap().push(ack_started.elapsed());
+                            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                            acked.fetch_add(body["acked"].as_u64().unwrap_or(0) as usize, Ordering::Relaxed);
+                            stale.fetch_add(body["stale"].as_u64().unwrap_or(0) as usize, Ordering::Relaxed);
+                        }
+                        _ => {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                    taken.fetch_add(receipts.len(), Ordering::Relaxed);
                 }
                 Ok(())
             });
@@ -253,9 +268,12 @@ pub fn queues(bin: &Path, out: &mut Samples) -> Result<()> {
             poller.join().map_err(|_| anyhow::anyhow!("the poller panicked"))?;
             latencies
         })?;
-        out.rate(if polled { "Queue messages/s, counts polled 20/s" } else { "Queue messages/s, no one watching" }, taken.load(Ordering::Relaxed), started.elapsed());
+        out.rate(if polled { "Queue messages acknowledged/s, counts polled 20/s" } else { "Queue messages acknowledged/s, no one watching" }, acked.load(Ordering::Relaxed), started.elapsed());
         out.latency.entry(label).or_default().extend(latencies);
+        out.latency.entry(ack_label).or_default().extend(ack_latencies.into_inner().unwrap());
         *out.errors.entry("Queues").or_default() += errors.load(Ordering::Relaxed);
+        // A stale receipt means a lease (60 s) ran out before its ack: the run is invalid.
+        *out.errors.entry("Queues: stale receipts").or_default() += stale.load(Ordering::Relaxed);
     }
     Ok(())
 }
