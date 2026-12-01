@@ -371,8 +371,15 @@ impl HexDBEngine {
             // A barrier: a user write that passed the check before the flag was set has
             // finished (it held the lock); every later one is refused until the map is in.
             self.commit_barrier().await;
-            let slices_move = next.partitions.len() > 1 || !current.is_single();
-            if slices_move {
+            // On a split lattice this hex counts only its own partition's documents, so the
+            // empty check can't vouch for the others: only the groups' members may change.
+            if !current.is_single() {
+                if !same_slices(&current, &next) {
+                    bail!(crate::engine::EngineError::Conflict(
+                        "This lattice is already split: its partitions keep their slices until partitions can move data (a later 2.x stage); only their hexes can change.".into()
+                    ));
+                }
+            } else if next.partitions.len() > 1 {
                 for (name, _) in self.tessellation_details() {
                     if !self.is_system_tessellation(&name) && self.count_documents(&name).await? > 0 {
                         bail!(crate::engine::EngineError::Conflict(format!(
@@ -387,9 +394,12 @@ impl HexDBEngine {
             Ok(())
         }
         .await;
+        // The new map is in use before writes are let through again.
+        if result.is_ok() {
+            self.refresh_partition_map().await;
+        }
         self.partitions.changing.store(false, Ordering::Release);
         result?;
-        self.refresh_partition_map().await;
         Ok(self.partition_map())
     }
 
@@ -445,10 +455,32 @@ pub fn all_understand_epochs<'a>(versions: impl IntoIterator<Item = &'a str>) ->
     versions.into_iter().all(|v| !crate::updates::is_newer(FIRST_VERSION, v))
 }
 
+/// True when both maps give every partition the same slices (only the hexes may differ).
+fn same_slices(a: &PartitionMap, b: &PartitionMap) -> bool {
+    let slices = |m: &PartitionMap| {
+        let mut v: Vec<(u32, SliceMask)> = m.partitions.iter().map(|p| (p.id, p.slices)).collect();
+        v.sort_unstable();
+        v
+    };
+    slices(a) == slices(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_split_lattice_changes_membership_only() {
+        let low: SliceMask = (1u64 << 32) - 1;
+        let map = |parts: &[(u32, SliceMask, &str)]| PartitionMap { epoch: 1, partitions: parts.iter().map(|(id, s, h)| Partition { id: *id, slices: *s, hexes: vec![h.to_string()] }).collect() };
+        let split = map(&[(0, low, "a"), (1, !low, "b")]);
+        assert!(same_slices(&split, &map(&[(1, !low, "c"), (0, low, "a")])), "new members, same slices, any order");
+        assert!(!same_slices(&split, &map(&[(0, !low, "a"), (1, low, "b")])), "slices swapped");
+        assert!(!same_slices(&split, &map(&[(0, ALL_SLICES, "a")])), "merged back");
+        let half: SliceMask = (1u64 << 16) - 1;
+        assert!(!same_slices(&split, &map(&[(0, half, "a"), (1, !low, "b"), (2, low & !half, "c")])), "a new partition takes slices");
+    }
 
     #[tokio::test]
     async fn system_tessellations_are_never_placed_by_hash() {
