@@ -247,6 +247,8 @@ docker run -p 7700:7700 -v hexdb-data:/var/lib/hexdb \
   -e HEXDB_STORAGE__ENCRYPTION_KEY="base64:..." hexdb
 ```
 
+Since 2.7.2 the images are built on Wolfi (Chainguard's open-source distribution for containers), whose packages are rebuilt as soon as upstream fixes land, so they carry far fewer known vulnerabilities than a Debian base: the 2.7.2 images scanned clean with Trivy when they were built. Each release's scans are attached to it (see [packaging/trivy-triage.md](packaging/trivy-triage.md)).
+
 Since 2.5.9 each release also has a slim image, `ghcr.io/dreaminhex/hexdb:<version>-slim` (`docker build --target slim .`): the server, the CLI and the admin UI only, without Python, Node.js, Tesseract, ffmpeg or curl. Script functions are turned off in it (`functions.scripts = false`), and OCR and the thumbnails only ffmpeg makes aren't available; everything else is the same. It's less than half the size and has far fewer operating-system packages to patch (see [packaging/trivy-triage.md](packaging/trivy-triage.md)). Use it unless you need those features.
 
 The server writes only its volume, so it also runs with a read-only root file system, no Linux capabilities and no privilege escalation; the parser sandbox (with its seccomp filter) works under Docker's default seccomp profile:

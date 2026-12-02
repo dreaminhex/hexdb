@@ -4,7 +4,9 @@ Each release scans its images on both architectures (`.github/workflows/release.
 
 Owner of every entry: the HexDB maintainers. Review by the date given, or at the next release whose report changes the picture, whichever is first. An entry whose packages get a fix is dropped: the release picks up fixed Debian packages itself (`apt-get upgrade` in the image).
 
-Last triaged: the 2.7.0 reports (Debian 13.8 base), 2026-12-01. Full image: 1 critical, 105 high, 208 medium, 223 low, 33 unknown (2.6.0: 1, 105, 206, 223, 31). Slim image: no critical, 52 high, 76 medium, 78 low, 18 unknown (2.6.0: 0, 52, 74, 78, 16). Both architectures give the same findings (each report checked to be for its own architecture since 2.7.1). Changed since 2.6.0: unknown-severity findings in libseccomp2, libzstd1, dpkg, and shadow's passwd and login.defs (both images; rows below). The one critical finding is still libxml2's CVE-2026-6653, with no fixed Debian package. Every finding is in a Debian package; none has a fixed version yet. None is in HexDB's own code or its Rust dependencies (those are checked by `cargo audit` in CI).
+Since 2.7.2 the images are built on Wolfi instead of Debian (the user's decision after Artifact Hub rated the 2.7.1 chart F for the full image's 577 Debian findings). Built locally from the 2.7.1 binaries on 2026-12-02, both images scanned with Trivy 0.76.2 showed no findings at all (full: 577 before, slim: 224). The table below is the triage of the Debian-based images up to 2.7.1, kept for those releases; a new finding in a Wolfi-based image gets a row (or a fix) as before.
+
+Last triaged (Debian base): the 2.7.0 reports, 2026-12-01.
 
 ## Where a server-only deployment doesn't need the package
 
