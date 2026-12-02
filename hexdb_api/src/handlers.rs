@@ -1956,6 +1956,7 @@ fn settings_json(engine: &HexDBEngine) -> Result<Value, ApiError> {
                 "storage.disk_mb" => json!(live.disk_mb),
                 "security.session_hours" => json!(live.session_hours),
                 "security.audit_retention_days" => json!(live.audit_retention_days),
+                "security.access_log_days" => json!(live.access_log_days),
                 "storage.change_history_hours" => json!(live.change_history_hours),
                 "storage.change_history_mb" => json!(live.change_history_mb),
                 "replication.min_acks" => json!(live.min_acks),
@@ -2109,6 +2110,15 @@ pub async fn audit(params: Result<Query<hexdb_core::AuditQuery>, QueryRejection>
     let Query(query) = params?;
     let (events, total) = engine.audit_events(&query).await?;
     Ok(Json(json!({ "events": events, "total": total })).into_response())
+}
+
+/// The access log (`GET /audit/access`), newest first: `?login=&outcome=&country=&since=&until=&limit=&offset=`
+/// (administrators).
+pub async fn access_log(params: Result<Query<hexdb_core::access_log::AccessQuery>, QueryRejection>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    principal.require_admin()?;
+    let Query(query) = params?;
+    let (entries, total) = engine.access_entries(&query).await?;
+    Ok(Json(json!({ "entries": entries, "total": total, "retention_days": engine.live().access_log_days })).into_response())
 }
 
 /// Verify the audit trail's hash chain on this hex (administrators). A problem found here

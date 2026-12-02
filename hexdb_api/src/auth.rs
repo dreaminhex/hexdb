@@ -26,7 +26,7 @@ use axum::{
 };
 use hexdb_core::{auth as core_auth, engine::HexDBEngine, users, AuditEvent, Principal, SESSION_COOKIE};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{net::SocketAddr, sync::Arc};
 use tracing::info;
 
@@ -195,6 +195,18 @@ pub async fn authenticate(State(engine): State<Arc<HexDBEngine>>, mut request: R
                     .into_response();
                 }
                 let login = principal.login.clone();
+                if let Some(crate::client::ClientIp(ip)) = request.extensions().get::<crate::client::ClientIp>() {
+                    if !forwarded && principal.trigger.is_none() && engine.first_from_address_today(&login, ip) {
+                        let auth = match &principal.credential {
+                            core_auth::Credential::Session { .. } => "session",
+                            core_auth::Credential::ApiKey { .. } => "api_key",
+                            core_auth::Credential::OAuth { .. } => "oauth",
+                        };
+                        let entry = access_entry(request.headers(), &login, auth, "ok", "new_address", ip);
+                        let logging = engine.clone();
+                        tokio::spawn(async move { logging.record_access(entry).await });
+                    }
+                }
                 let caller = std::sync::Arc::new(principal.clone());
                 let trigger = principal.trigger.clone();
                 request.extensions_mut().insert(principal);
@@ -279,6 +291,38 @@ pub async fn protected_resource(State(engine): Engine, request: Request) -> ApiR
     .into_response())
 }
 
+/// An access log entry from a request's headers (User-Agent, client hints, languages, origin).
+pub(crate) fn access_entry(headers: &HeaderMap, login: &str, auth: &str, outcome: &str, reason: &str, ip: &str) -> hexdb_core::access_log::AccessEntry {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().chars().take(512).collect::<String>();
+    let user_agent = text("user-agent");
+    let agent = hexdb_core::access_log::parse_user_agent(&user_agent);
+    let mut hints = serde_json::Map::new();
+    for name in ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "sec-ch-ua-platform-version", "sec-ch-ua-full-version-list", "sec-ch-ua-model", "sec-ch-ua-arch"] {
+        let value = text(name);
+        if !value.is_empty() {
+            hints.insert(name.to_string(), json!(value));
+        }
+    }
+    hexdb_core::access_log::AccessEntry {
+        login: login.to_string(),
+        auth: auth.to_string(),
+        outcome: outcome.to_string(),
+        reason: reason.to_string(),
+        ip: ip.to_string(),
+        user_agent,
+        browser: agent.browser,
+        browser_version: agent.browser_version,
+        os: agent.os,
+        os_version: agent.os_version,
+        device: agent.device,
+        hints,
+        accept_language: text("accept-language"),
+        origin: text("origin"),
+        referer: text("referer"),
+        ..Default::default()
+    }
+}
+
 /// Security headers on every response.
 pub async fn security_headers(State(engine): State<Arc<HexDBEngine>>, request: Request, next: Next) -> Response {
     let ui = crate::routes::is_ui_path(request.uri().path()) || request.uri().path() == "/";
@@ -288,6 +332,8 @@ pub async fn security_headers(State(engine): State<Arc<HexDBEngine>>, request: R
         headers.insert(name, HeaderValue::from_static(value));
     };
     set(headers, "x-content-type-options", "nosniff");
+    // Ask browsers for the details the access log keeps (sent on later requests).
+    set(headers, "accept-ch", "Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform-Version, Sec-CH-UA-Model, Sec-CH-UA-Arch");
     set(headers, "x-frame-options", "DENY");
     set(headers, "referrer-policy", "no-referrer");
     set(headers, "cross-origin-opener-policy", "same-origin");
@@ -361,6 +407,10 @@ pub struct LoginRequest {
     /// on the HttpOnly cookie so page scripts never see the token.
     #[serde(default)]
     pub return_token: bool,
+    /// From the admin UI: time zone, screen, pixel ratio, languages and cookies, for the
+    /// access log.
+    #[serde(default)]
+    pub client_info: Option<Value>,
 }
 
 /// Sign in: `{"login", "password"}`. Sets the session cookie; with
@@ -368,10 +418,23 @@ pub struct LoginRequest {
 pub async fn login(
     State(engine): Engine,
     crate::client::ClientIp(client): crate::client::ClientIp,
+    headers: HeaderMap,
     body: Result<Json<LoginRequest>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let Json(input) = body?;
-    let signed_in = core_auth::login(&engine, &input.login, &input.password, input.code.as_deref(), input.new_password.as_deref(), &client).await?;
+    let result = core_auth::login(&engine, &input.login, &input.password, input.code.as_deref(), input.new_password.as_deref(), &client).await;
+    let mut entry = access_entry(&headers, &input.login, "password", if result.is_ok() { "ok" } else { "failed" }, "sign_in", &client);
+    if let Err(e) = &result {
+        entry.error = e.to_string().chars().take(200).collect();
+    }
+    // At most a few small fields from the browser, never more.
+    if let Some(Value::Object(info)) = &input.client_info {
+        let kept: serde_json::Map<String, Value> = info.iter().filter(|(k, v)| k.len() <= 32 && v.to_string().len() <= 256).take(12).map(|(k, v)| (k.clone(), v.clone())).collect();
+        entry.client = Value::Object(kept);
+    }
+    let logging = engine.clone();
+    tokio::spawn(async move { logging.record_access(entry).await });
+    let signed_in = result?;
     let max_age = signed_in.claims.exp - jiff::Timestamp::now().as_second();
     let mut body = json!({
         "user": me_json(&signed_in.principal),

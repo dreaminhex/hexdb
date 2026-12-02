@@ -206,6 +206,9 @@ pub struct SecurityConfig {
     /// Days to keep audit events (0 keeps them forever).
     #[serde(default = "default_audit_retention_days")]
     pub audit_retention_days: u64,
+    /// Days to keep the access log: sign-ins and new addresses, with location and browser (7 to 90).
+    #[serde(default = "default_access_log_days")]
+    pub access_log_days: u64,
     /// Demo mode, for public demos: every signed-in user may view the lattice
     /// configuration, its history, AI usage and estimates (secrets are never
     /// shown to anyone). Changing anything still needs an administrator.
@@ -215,6 +218,10 @@ pub struct SecurityConfig {
     /// by default: a dump holds the process's memory, keys included.
     #[serde(default)]
     pub core_dumps: bool,
+}
+
+fn default_access_log_days() -> u64 {
+    30
 }
 
 fn default_audit_retention_days() -> u64 {
@@ -823,6 +830,7 @@ impl Default for HexConfig {
                 max_failed_logins: default_max_failed_logins(),
                 lockout_minutes: default_lockout_minutes(),
                 audit_retention_days: default_audit_retention_days(),
+                access_log_days: default_access_log_days(),
                 demo_mode: false,
                 core_dumps: false,
             },

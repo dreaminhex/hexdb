@@ -191,7 +191,7 @@ pub const PARTITION_LOCAL_TESSELLATIONS: &[&str] = &[
 /// System tessellations each hex writes for itself in the stage-2 preview (its own
 /// audit entries, sign-in failures and AI usage), rather than getting them from
 /// partition 0: a hex outside partition 0 keeps its own.
-pub const HEX_WRITTEN_TESSELLATIONS: &[&str] = &[crate::audit::AUDIT_TESSELLATION, crate::auth::THROTTLE_TESSELLATION, crate::ai::AI_USAGE_TESSELLATION];
+pub const HEX_WRITTEN_TESSELLATIONS: &[&str] = &[crate::audit::AUDIT_TESSELLATION, crate::access_log::ACCESS_TESSELLATION, crate::auth::THROTTLE_TESSELLATION, crate::ai::AI_USAGE_TESSELLATION];
 
 /// Where a record belongs in a partitioned lattice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

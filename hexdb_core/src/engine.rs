@@ -276,6 +276,8 @@ pub struct HexDBEngine {
     pub(crate) audit_archive: crate::audit_archive::Runtime,
     /// IP to location (see `crate::geoip`).
     pub geoip: crate::geoip::GeoIp,
+    /// The access log (see `crate::access_log`).
+    pub(crate) access_log: crate::access_log::Runtime,
     flush_needed: Notify,
     /// Sequence numbers below this are no longer in the WAL.
     wal_floor: AtomicU64,
@@ -606,6 +608,7 @@ impl HexDBEngine {
             audit_chain: Default::default(),
             audit_archive: Default::default(),
             geoip: Default::default(),
+            access_log: Default::default(),
             flush_needed: Notify::new(),
             wal_floor: AtomicU64::new(wal_floor),
             ram_budget,

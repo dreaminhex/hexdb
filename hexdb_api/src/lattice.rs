@@ -411,6 +411,14 @@ pub async fn audit(method: Method, uri: Uri, headers: HeaderMap, axum::extract::
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Store an access log entry a replica passed on (signed; on the Overseer).
+pub async fn access(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
+    authorize(&engine, &headers, &method, &uri, &body)?;
+    let entry: hexdb_core::access_log::AccessEntry = serde_json::from_slice(&body).map_err(|e| ApiError::invalid(e.to_string()))?;
+    engine.store_access(&entry).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 /// Add AI usage recorded on a replica to the month's total.
 pub async fn ai_usage(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
     authorize(&engine, &headers, &method, &uri, &body)?;
