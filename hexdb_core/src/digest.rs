@@ -84,9 +84,9 @@ impl HexDBEngine {
             bail!("No one to send it to: set security.digest.recipients, or give an administrator an email address.");
         }
         let now = crate::clock::now_ms();
-        let text = self.digest_text(now - DAY_MS, now).await?;
+        let (text, html) = self.digest(now - DAY_MS, now).await?;
         let subject = format!("HexDB '{}': the last 24 hours", self.config.network.lattice_name);
-        crate::email::send(self, &to, &subject, &text).await?;
+        crate::email::send_html(self, &to, &subject, &text, &html).await?;
         self.audit(by, "security.digest", &self.name, json!({ "to": to.len() })).await;
         Ok(text)
     }
@@ -104,13 +104,18 @@ impl HexDBEngine {
         out
     }
 
-    /// The digest's text for `from..to`.
-    pub async fn digest_text(&self, from: i64, to: i64) -> Result<String> {
+    /// The digest for `from..to`: its text and its HTML.
+    pub async fn digest(&self, from: i64, to: i64) -> Result<(String, String)> {
         let events = self.digest_events(from, to).await;
         let access = self.access_entries(&crate::access_log::AccessQuery { since: Some(from), until: Some(to), limit: Some(1000), ..Default::default() }).await.map(|(e, _)| e).unwrap_or_default();
         let new_places = self.access_summary(from, to).await;
         let integrity = self.integrity_summary(&events, from, to).await;
-        Ok(render(&self.config.network.lattice_name, from, to, &events, &access, &new_places, &integrity, &self.digest_reads(from), self.security_reviews(1).await.ok().and_then(|r| r.into_iter().next())))
+        let reads = self.digest_reads(from);
+        let review = self.security_reviews(1).await.ok().and_then(|r| r.into_iter().next());
+        let lattice = &self.config.network.lattice_name;
+        let text = render(lattice, from, to, &events, &access, &new_places, &integrity, &reads, review.clone());
+        let html = render_html(lattice, from, to, &events, &access, &new_places, &integrity, &reads, review);
+        Ok((text, html))
     }
 
     /// Tessellations queried since `from`, from the query statistics: (tessellation, shapes
@@ -188,14 +193,12 @@ fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &[Va
                 [l["city"].as_str(), l["region"].as_str(), l["country_name"].as_str().or(l["country"].as_str())].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
             };
             let line = format!(
-                "    {} from {} ({}{}), {} {} on {}",
+                "    {} from {} ({}{}), {}",
                 if e["outcome"] == "failed" { "FAILED" } else { "ok" },
                 e["ip"].as_str().unwrap_or_default(),
                 if place.is_empty() { "unknown place" } else { &place },
                 l["org"].as_str().map(|o| format!(", {}", o)).unwrap_or_default(),
-                e["browser"].as_str().unwrap_or_default(),
-                e["browser_version"].as_str().unwrap_or_default().split('.').next().unwrap_or_default(),
-                e["os"].as_str().filter(|s| !s.is_empty()).unwrap_or("unknown OS"),
+                agent_of(e),
             );
             if seen.insert(line.clone()) && seen.len() <= 8 {
                 let _ = writeln!(t, "{}", line);
@@ -281,6 +284,178 @@ fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &[Va
     t
 }
 
+/// A place from an access entry's location.
+/// A short time for table cells (UTC is in the column heading).
+fn short(ms: i64) -> String {
+    crate::clock::from_millis(ms).map(|t| crate::clock::format(t, "%b %d %H:%M")).unwrap_or_default()
+}
+
+/// The browser and OS of an access entry ("curl 8" for a program, no OS).
+fn agent_of(e: &Value) -> String {
+    let browser = format!("{} {}", e["browser"].as_str().unwrap_or_default(), e["browser_version"].as_str().unwrap_or_default().split('.').next().unwrap_or_default()).trim().to_string();
+    match e["os"].as_str().filter(|s| !s.is_empty()) {
+        Some(os) => format!("{} on {}", browser, os),
+        None if browser.is_empty() => "unknown browser".into(),
+        None => browser,
+    }
+}
+
+fn place_of(l: &Value) -> String {
+    if l["country"] == "local" {
+        return "local network".into();
+    }
+    [l["city"].as_str(), l["region"].as_str(), l["country_name"].as_str().or(l["country"].as_str())].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+/// The digest as HexDB's branded HTML: integrity first, then figures, then each section.
+#[allow(clippy::too_many_arguments)]
+fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &[Value], new_places: &Value, integrity: &Value, reads: &[(String, usize, u64, f64)], review: Option<crate::review::Review>) -> String {
+    use crate::email_layout::{self as l, esc, Tone};
+    let mut b = String::new();
+
+    // The audit trail's integrity, as a banner: it must never be missed.
+    let problems = integrity["chain"]["problem_count"].as_u64().unwrap_or(0);
+    let archive = &integrity["archive"];
+    let archive_failing = archive["status"]["failing_since"].is_i64();
+    let mut issues = Vec::new();
+    if problems > 0 {
+        issues.push(format!("The hash chain has {} problem(s): audit events were removed or changed. Run hexdb audit-verify.", problems));
+    }
+    if archive_failing {
+        issues.push(format!("The archive hasn't received events since {}: {}", iso(archive["status"]["failing_since"].as_i64().unwrap_or(0)), archive["status"]["last_error"].as_str().unwrap_or_default()));
+    }
+    for e in integrity["events"].as_array().into_iter().flatten() {
+        match e["action"].as_str().unwrap_or_default() {
+            "audit.tampered" => issues.push(format!("Tampering was detected at {}.", iso(e["time"].as_i64().unwrap_or(0)))),
+            "audit.retention_lowered" => issues.push(format!("{} lowered the audit retention at {}.", e["actor"].as_str().unwrap_or("someone"), iso(e["time"].as_i64().unwrap_or(0)))),
+            _ => {}
+        }
+    }
+    if !issues.is_empty() {
+        b.push_str(&l::banner(Tone::Danger, "The audit trail needs attention", &issues.iter().map(|i| l::para(i)).collect::<String>()));
+    } else if archive["enabled"] != true {
+        b.push_str(&l::banner(Tone::Warning, "No write-once audit archive", &l::para("The hash chain verifies, but someone who takes over the lattice could erase the whole trail. Set up an archive bucket on the Configuration page.")));
+    } else {
+        b.push_str(&l::banner(
+            Tone::Good,
+            "The audit trail is whole",
+            &l::para(&format!(
+                "{} chained events verify, and the archive ({}) last received events {}.",
+                integrity["chain"]["events"],
+                archive["bucket"].as_str().unwrap_or_default(),
+                archive["status"]["last_shipped"].as_i64().map(iso).unwrap_or_else(|| "not yet".into())
+            )),
+        ));
+    }
+
+    // Figures.
+    let ok = access.iter().filter(|e| e["outcome"] == "ok").count();
+    let failed = events.iter().filter(|e| e.action == "auth.login" && e.outcome != "ok").count();
+    let admin: Vec<&AuditEvent> = events.iter().filter(|e| administrative(&e.action)).collect();
+    let deletes: Vec<&AuditEvent> = events.iter().filter(|e| e.action.contains("delete") || e.action.contains("purge") || e.action.contains("drop")).collect();
+    let new_for_login = new_places["new_for_login"].as_array().cloned().unwrap_or_default();
+    b.push_str(&l::figures(&[
+        ("Sign-ins", ok.to_string(), Tone::Good),
+        ("Failed", failed.to_string(), if failed > 0 { Tone::Warning } else { Tone::Good }),
+        ("New places", new_for_login.len().to_string(), if new_for_login.is_empty() { Tone::Good } else { Tone::Warning }),
+        ("Admin changes", admin.len().to_string(), Tone::Good),
+        ("Deletes", deletes.len().to_string(), Tone::Good),
+    ]));
+
+    // New places first: the likeliest sign of an account in the wrong hands.
+    if !new_for_login.is_empty() {
+        let rows: Vec<Vec<String>> = new_for_login
+            .iter()
+            .take(20)
+            .map(|n| {
+                let what = n["country"].as_str().map(|c| format!("country {}", c)).or_else(|| n["network"].as_str().map(|o| format!("network {}", o))).unwrap_or_default();
+                vec![format!("<strong>{}</strong>", esc(n["login"].as_str().unwrap_or_default())), format!("{} {}", l::pill(Tone::Warning, "new"), esc(&what)), esc(n["ip"].as_str().unwrap_or_default()), esc(&short(n["time"].as_i64().unwrap_or(0)))]
+            })
+            .collect();
+        b.push_str(&l::section("First time from here", &l::table(&["Login", "What's new", "Address", "When (UTC)"], &rows)));
+    }
+
+    // Sign-ins.
+    let mut rows = Vec::new();
+    for e in access.iter().take(60) {
+        let loc = &e["location"];
+        let place = place_of(loc);
+        let network = loc["org"].as_str().unwrap_or_default();
+        let browser = agent_of(e);
+        rows.push(vec![
+            esc(&short(e["time"].as_i64().unwrap_or(0))),
+            format!("<strong>{}</strong>", esc(e["login"].as_str().unwrap_or_default())),
+            if e["outcome"] == "failed" { l::pill(Tone::Danger, "failed") } else { l::pill(Tone::Good, if e["reason"] == "sign_in" { "signed in" } else { "new address" }) },
+            format!("{}<br><span style=\"color:#71717a;font-size:12px\">{}</span>", esc(if place.is_empty() { "unknown place" } else { &place }), esc(e["ip"].as_str().unwrap_or_default())),
+            format!("{}<br><span style=\"color:#71717a;font-size:12px\">{}</span>", esc(network), esc(browser.trim())),
+        ]);
+    }
+    let sign_ins = if rows.is_empty() { l::para("No sign-ins.") } else { l::table(&["When (UTC)", "Login", "", "Where", "Network and browser"], &rows) };
+    let more = if access.len() > 60 { l::note(&format!("And {} more on the admin UI's Access page.", access.len() - 60)) } else { String::new() };
+    b.push_str(&l::section("Sign-ins and new addresses", &format!("{}{}", sign_ins, more)));
+
+    // Failed sign-ins and account changes.
+    let mut failed_by_ip: BTreeMap<String, usize> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.action == "auth.login" && e.outcome != "ok") {
+        *failed_by_ip.entry(if e.client.is_empty() { "?".into() } else { e.client.clone() }).or_default() += 1;
+    }
+    let mut failed_rows: Vec<(String, usize)> = failed_by_ip.into_iter().collect();
+    failed_rows.sort_by_key(|f| std::cmp::Reverse(f.1));
+    let account: Vec<&AuditEvent> = events.iter().filter(|e| e.action.contains("lock") || e.action.contains("password") || e.action.contains("mfa")).collect();
+    if !failed_rows.is_empty() || !account.is_empty() {
+        let mut inner = String::new();
+        if !failed_rows.is_empty() {
+            inner.push_str(&l::table(&["Address", "Failed sign-ins"], &failed_rows.iter().take(10).map(|(ip, n)| vec![esc(ip), n.to_string()]).collect::<Vec<_>>()));
+        }
+        if !account.is_empty() {
+            inner.push_str(&l::table(&["When (UTC)", "What", "Whose", "By"], &account.iter().take(20).map(|e| vec![esc(&short(e.time)), esc(&e.action), esc(&e.target), esc(&e.actor)]).collect::<Vec<_>>()));
+        }
+        b.push_str(&l::section("Failed sign-ins and account changes", &inner));
+    }
+
+    // Administrative changes.
+    let admin_html = if admin.is_empty() {
+        l::para("None.")
+    } else {
+        let rows: Vec<Vec<String>> = admin.iter().take(50).map(|e| vec![esc(&short(e.time)), format!("<code>{}</code>", esc(&e.action)), esc(&e.target), esc(&e.actor), if e.outcome == "ok" { String::new() } else { l::pill(Tone::Warning, &e.outcome) }]).collect();
+        let more = if admin.len() > 50 { l::note(&format!("And {} more on the admin UI's Audit page.", admin.len() - 50)) } else { String::new() };
+        format!("{}{}", l::table(&["When (UTC)", "Action", "Target", "By", ""], &rows), more)
+    };
+    b.push_str(&l::section("Administrative changes", &admin_html));
+
+    // Deletes.
+    let mut by: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for e in &deletes {
+        *by.entry((e.actor.clone(), e.action.clone())).or_default() += 1;
+    }
+    let deletes_html = if by.is_empty() { l::para("None recorded.") } else { l::table(&["Who", "What", "How many"], &by.iter().map(|((actor, action), n)| vec![esc(actor), format!("<code>{}</code>", esc(action)), n.to_string()]).collect::<Vec<_>>()) };
+    b.push_str(&l::section("Deletes and purges", &deletes_html));
+
+    // Reads.
+    let reads_html = if reads.is_empty() {
+        l::para("No queries.")
+    } else {
+        format!(
+            "{}{}",
+            l::table(&["Tessellation", "Queries", "Shapes", "Slowest (avg ms)"], &reads.iter().take(20).map(|(t, shapes, count, slowest)| vec![esc(t), count.to_string(), shapes.to_string(), format!("{:.0}", slowest)]).collect::<Vec<_>>()),
+            l::note("Tessellations queried in the last day; query counts are since the hex started.")
+        )
+    };
+    b.push_str(&l::section("Reads", &reads_html));
+
+    // The latest security review.
+    let review_html = match review {
+        Some(r) => l::banner(Tone::for_severity(&r.severity), &format!("Latest review: {} severity, {} finding(s)", r.severity, r.findings.len()), &format!("{}{}", l::para(&r.summary), l::note(&iso(r.finished)))),
+        None => l::para("No review yet: turn on security.review.enabled for an AI to read the audit trail."),
+    };
+    b.push_str(&l::section("Security review", &review_html));
+    b.push_str(&l::note(&format!("All {} audit events of the period are on the admin UI's Audit page; sign-ins on its Access page.", events.len())));
+
+    let preheader = if issues.is_empty() { format!("{} sign-ins, {} failed, {} admin changes", ok, failed, admin.len()) } else { "The audit trail needs attention".to_string() };
+    let b = format!("{}{}", l::note(&format!("{} to {}", iso(from), iso(to))), b);
+    l::page(lattice, "The last 24 hours", &preheader, &b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,8 +467,33 @@ mod tests {
         let access = vec![json!({ "login": "alice", "outcome": "ok", "ip": "198.51.100.7", "location": { "country": "GB", "country_name": "United Kingdom", "city": "London", "org": "BT" }, "browser": "Firefox", "browser_version": "133.0", "os": "Linux" })];
         let integrity = json!({ "chain": { "events": 10, "problem_count": 3 }, "archive": { "enabled": false }, "events": [], "longest_silence": { "hours": 1.0 } });
         let text = render("lab", 0, DAY_MS, &events, &access, &json!({ "new_for_login": [{ "login": "alice", "country": "GB", "ip": "198.51.100.7", "time": 5 }] }), &integrity, &[("orders".into(), 2, 40, 12.5)], None);
+        let html = render_html("lab", 0, DAY_MS, &events, &access, &json!({ "new_for_login": [{ "login": "alice", "country": "GB", "ip": "198.51.100.7", "time": 5 }] }), &integrity, &[("orders".into(), 2, 40, 12.5)], None);
+        for expected in ["The audit trail needs attention", "3 problem(s)", "First time from here", "London, United Kingdom", "role.update", "orders", "hexdb-logo.png"] {
+            assert!(html.contains(expected), "missing {:?} in the HTML", expected);
+        }
         for expected in ["3 problem(s)", "No write-once archive", "alice: 1 ok, 0 failed", "London, United Kingdom, BT", "Firefox 133 on Linux", "alice used country GB for the first time", "2 failed sign-in(s) from 203.0.113.9", "role.update t by alice", "bob: 1 x document.delete", "orders: 40 queries"] {
             assert!(text.contains(expected), "missing {:?} in:\n{}", expected, text);
         }
+    }
+}
+
+#[cfg(test)]
+mod preview {
+    use super::*;
+
+    /// Writes a sample digest to HEXDB_EMAIL_PREVIEW (a file path), to look at it in a browser.
+    #[test]
+    fn write_a_sample_digest() {
+        let Ok(path) = std::env::var("HEXDB_EMAIL_PREVIEW") else { return };
+        let ev = |action: &str, actor: &str, outcome: &str, client: &str| AuditEvent { client: client.into(), ..AuditEvent::new(actor, action, "orders").outcome(outcome) };
+        let events = vec![ev("auth.login", "-", "failed", "203.0.113.9"), ev("auth.login", "-", "failed", "203.0.113.9"), ev("role.update", "alice", "ok", ""), ev("index.create", "alice", "ok", ""), ev("document.delete", "bob", "ok", "")];
+        let access = vec![
+            json!({ "time": 1_764_650_000_000i64, "login": "alice", "outcome": "ok", "reason": "sign_in", "ip": "198.51.100.7", "location": { "country": "GB", "country_name": "United Kingdom", "city": "London", "org": "BT" }, "browser": "Firefox", "browser_version": "133.0", "os": "Linux" }),
+            json!({ "time": 1_764_640_000_000i64, "login": "bob", "outcome": "ok", "reason": "new_address", "ip": "192.0.2.44", "location": { "country": "US", "country_name": "United States", "region": "Virginia", "city": "Ashburn", "org": "Amazon" }, "browser": "curl", "browser_version": "8.5.0", "os": "" }),
+            json!({ "time": 1_764_630_000_000i64, "login": "carol", "outcome": "failed", "reason": "sign_in", "ip": "203.0.113.9", "location": { "country": "NL", "country_name": "Netherlands", "city": "Amsterdam", "org": "M247" }, "browser": "Chrome", "browser_version": "131.0", "os": "Windows" }),
+        ];
+        let integrity = json!({ "chain": { "events": 1834, "problem_count": 0 }, "archive": { "enabled": true, "bucket": "acme-audit", "provider": "aws", "status": { "last_shipped": 1_764_650_100_000i64 } }, "events": [], "longest_silence": { "hours": 2.0 } });
+        let html = render_html("playground", 1_764_570_000_000, 1_764_656_400_000, &events, &access, &json!({ "new_for_login": [{ "login": "alice", "country": "GB", "ip": "198.51.100.7", "time": 1_764_650_000_000i64 }] }), &integrity, &[("orders".into(), 4, 1240, 38.2), ("customers".into(), 2, 310, 4.0)], None);
+        std::fs::write(path, html).unwrap();
     }
 }

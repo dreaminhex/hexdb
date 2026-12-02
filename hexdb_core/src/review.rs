@@ -213,7 +213,7 @@ impl HexDBEngine {
             } else {
                 match self.review_recipients().await {
                 Ok(to) if to.is_empty() => review.email_error = Some("No one to email: set security.review.recipients, or give an administrator an email address.".into()),
-                Ok(to) => match crate::email::send(self, &to, &email_subject(&review), &email_text(&review)).await {
+                Ok(to) => match crate::email::send_html(self, &to, &email_subject(&review), &email_text(&review), &email_html(&self.config.network.lattice_name, &review)).await {
                     Ok(()) => review.emailed_to = to,
                     Err(e) => review.email_error = Some(format!("{:#}", e)),
                 },
@@ -344,7 +344,12 @@ impl HexDBEngine {
         if to.is_empty() {
             return Ok(());
         }
-        crate::email::send(self, &to, subject, text).await
+        use crate::email_layout as l;
+        let mut parts = text.split("\n\n");
+        let lead = parts.next().unwrap_or_default();
+        let rest: String = parts.map(l::para).collect();
+        let html = l::page(&self.config.network.lattice_name, subject, lead, &format!("{}{}", l::banner(l::Tone::Danger, subject, &l::para(lead)), rest));
+        crate::email::send_html(self, &to, subject, text, &html).await
     }
 
     async fn review_recipients(&self) -> Result<Vec<String>> {
@@ -546,6 +551,34 @@ fn email_text(review: &Review) -> String {
     }
     text.push_str("\nEvery review is on the admin UI's Security reviews page. The review is made by an AI from the audit trail: check the evidence before acting on it.\n");
     text
+}
+
+/// The review as HexDB's branded HTML: the verdict in a banner, each finding as a card.
+fn email_html(lattice: &str, review: &Review) -> String {
+    use crate::email_layout as l;
+    let iso = |ms: i64| crate::clock::from_millis(ms).map(|t| crate::clock::format(t, "%Y-%m-%d %H:%M UTC")).unwrap_or_default();
+    let mut body = l::banner(
+        l::Tone::for_severity(&review.severity),
+        &format!("{} severity: {} finding{}", review.severity, review.findings.len(), if review.findings.len() == 1 { "" } else { "s" }),
+        &l::para(&review.summary),
+    );
+    body.push_str(&l::note(&format!("The audit trail from {} to {} ({} events), reviewed on hex {}.", iso(review.window_from), iso(review.window_to), review.events, review.hex)));
+    let findings: String = review
+        .findings
+        .iter()
+        .map(|f| {
+            l::banner(
+                l::Tone::for_severity(&f.severity),
+                &format!("{} ({})", f.title, f.severity),
+                &format!("{}{}", l::para(&format!("Evidence: {}", f.evidence)), l::para(&format!("What to do: {}", f.recommendation))),
+            )
+        })
+        .collect();
+    if !findings.is_empty() {
+        body.push_str(&l::section("Findings", &findings));
+    }
+    body.push_str(&l::note("Every review is on the admin UI's Security reviews page. The review is made by an AI from the audit trail: check the evidence before acting on it."));
+    l::page(lattice, &email_subject(review), &review.summary, &body)
 }
 
 /// Run scheduled reviews on the hex whose turn it is.
