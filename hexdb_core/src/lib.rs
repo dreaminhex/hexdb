@@ -32,6 +32,7 @@ pub mod audit;
 pub mod access_log;
 pub mod audit_archive;
 pub mod audit_chain;
+pub mod digest;
 pub mod geoip;
 pub mod mfa;
 pub mod settings;

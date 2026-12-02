@@ -2298,6 +2298,17 @@ Each event holds the actor, the action, the target, the outcome, the client addr
 
 The admin UI's **Access** page (administrators) shows the entries on a world map and in a table, filtered by login, outcome and period, with each login's first use of a country or network in the period marked. `GET /audit/access?login=&outcome=&country=&since=&until=&limit=&offset=` (administrators) returns them. Entries are kept `security.access_log_days` (30; 7 to 90, on the Settings page). Addresses, locations and browser details are personal data: tell your users, and shorten the period if you need to. Entries are written like audit events (on the Overseer; on a split lattice, by each hex).
 
+**The daily digest.** With `security.digest.enabled` (the Configuration page's Daily digest card, or `hexdb config set security.digest.enabled true`), the Overseer emails a plain-text summary of the last 24 hours every day at `security.digest.hour` (UTC, default 7) to `security.digest.recipients` (empty: every administrator with an email address). It needs outbound email (`email.smtp_url` and `email.from`). It has, in this order:
+- the audit trail: whether the hash chain verifies, the archive's state (or a warning that there's none), tampering and retention events, and any long stretch without audit events;
+- sign-ins and new addresses by login, each with the address, place, network, browser and operating system, and the countries and networks a login used for the first time since the week before;
+- failed sign-ins by address, lockouts, password and MFA changes;
+- administrative changes (users, roles, keys, configuration, settings, tessellations, indexes, schemas, plugins, functions, triggers, the blocklist, queues, shares);
+- deletes and purges, by user;
+- reads: the tessellations queried in the last day, with their query counts and slowest shapes (counts are since the hex started);
+- the latest security review.
+
+"Send one now" on the card (`POST /audit/digest`, administrators) sends it at once. Each digest is audited as `security.digest`.
+
 `access.denied` is recorded for signed-in callers refused with 403, up to 30 per user per minute. The 30th says the rest of that minute's denials aren't recorded (they're still in the request log at warn), so a caller can't fill the disk with refused requests.
 
 ```bash

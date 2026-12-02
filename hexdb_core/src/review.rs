@@ -250,7 +250,7 @@ impl HexDBEngine {
 
     /// The audit trail's integrity for the review: the chain, the archive, retention,
     /// tampering events in the window, and the longest silence.
-    async fn integrity_summary(&self, events: &[AuditEvent], from: i64, to: i64) -> Value {
+    pub(crate) async fn integrity_summary(&self, events: &[AuditEvent], from: i64, to: i64) -> Value {
         let verification = match self.verify_audit().await {
             Ok(r) => json!({ "events": r.events, "chains": r.chains.len(), "problems": r.problems.iter().take(20).collect::<Vec<_>>(), "problem_count": r.problems.len() }),
             Err(e) => json!({ "error": format!("{:#}", e) }),
@@ -279,7 +279,7 @@ impl HexDBEngine {
 
     /// Sign-ins in the window by country, and each login's countries and networks it
     /// hadn't used in the week before.
-    async fn access_summary(&self, from: i64, to: i64) -> Value {
+    pub(crate) async fn access_summary(&self, from: i64, to: i64) -> Value {
         use crate::access_log::AccessQuery;
         let window = self.access_entries(&AccessQuery { since: Some(from), until: Some(to), limit: Some(1000), ..Default::default() }).await.map(|(e, _)| e).unwrap_or_default();
         let before = self
@@ -360,6 +360,11 @@ impl HexDBEngine {
         if !listed.is_empty() {
             return Ok(listed);
         }
+        self.administrator_emails().await
+    }
+
+    /// Every unlocked administrator's email address.
+    pub(crate) async fn administrator_emails(&self) -> Result<Vec<String>> {
         let users = crate::users::list_users(self).await?;
         Ok(users
             .into_iter()

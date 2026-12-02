@@ -2121,6 +2121,14 @@ pub async fn access_log(params: Result<Query<hexdb_core::access_log::AccessQuery
     Ok(Json(json!({ "entries": entries, "total": total, "retention_days": engine.live().access_log_days })).into_response())
 }
 
+/// Send the daily digest now (administrators): the last 24 hours, to its recipients. Returns
+/// the text.
+pub async fn send_digest(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    principal.require_admin()?;
+    let text = engine.send_digest(&principal.login).await.map_err(|e| ApiError::invalid(format!("{:#}", e)))?;
+    Ok(Json(json!({ "sent": true, "text": text })).into_response())
+}
+
 /// Verify the audit trail's hash chain on this hex (administrators). A problem found here
 /// is raised as well (audited, emailed, alerted), once.
 pub async fn audit_verify(State(engine): Engine, Auth(principal): Auth) -> ApiResult {

@@ -422,6 +422,7 @@ async fn server() -> anyhow::Result<()> {
     hexdb_core::tasks::spawn_audit_verify_task(engine.clone(), shutdown_rx.clone());
     hexdb_core::tasks::spawn_audit_archive_task(engine.clone(), shutdown_rx.clone());
     hexdb_core::tasks::spawn_geoip_task(engine.clone(), shutdown_rx.clone());
+    hexdb_core::tasks::spawn_digest_task(engine.clone(), shutdown_rx.clone());
     let shutdown_handle = ShutdownHandle {
         token: Arc::new(runtime.shutdown_token.clone()),
         trigger: stop_tx.clone(),

@@ -66,6 +66,7 @@ pub fn app_router(
         .route("/audit", get(audit))
         .route("/audit/verify", get(audit_verify))
         .route("/audit/access", get(access_log))
+        .route("/audit/digest", post(send_digest))
         .route("/audit/archive", get(audit_archive_status))
         .route("/audit/archive/check", post(audit_archive_check))
         .route("/audit/archive/verify", post(audit_archive_verify))

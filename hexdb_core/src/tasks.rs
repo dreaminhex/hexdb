@@ -336,6 +336,23 @@ pub fn spawn_geoip_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<(
     });
 }
 
+/// The daily digest: checked every 10 minutes, sent once a day at its hour (see
+/// `crate::digest`).
+pub fn spawn_digest_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {
+    supervise_background("daily digest", shutdown_rx.clone(), move || {
+        let (engine, mut shutdown_rx) = (engine.clone(), shutdown_rx.clone());
+        async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(crate::digest::CHECK_EVERY) => {}
+                }
+                engine.digest_if_due().await;
+            }
+        }
+    });
+}
+
 /// Extract metadata from uploaded files (see `crate::extract`), and copy file
 /// content from other hexes.
 pub fn spawn_extraction_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {

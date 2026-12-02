@@ -1361,6 +1361,8 @@ export const api = {
   continuousBackups: () => request<ContinuousBackups>("GET", "/backups/continuous"),
   /** The audit archive's configuration and shipping (administrators). */
   auditArchive: () => request<AuditArchive>("GET", "/audit/archive"),
+  /** Send the daily digest now (administrators). */
+  sendDigest: () => request<{ sent: boolean; text: string }>("POST", "/audit/digest", {}),
   /** The access log, newest first (administrators). */
   accessLog: (q: { login?: string; outcome?: string; since?: number; limit?: number }) => {
     const params = new URLSearchParams()

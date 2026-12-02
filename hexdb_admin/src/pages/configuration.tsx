@@ -16,6 +16,7 @@ import { api, errorMessage, type AiTestResult, type ConfigDef, type ConfigVersio
 import { formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { AuditArchiveCard } from "@/components/audit-archive-card"
+import { DigestCard } from "@/components/digest-card"
 
 const PROVIDER_LABELS: Record<string, string> = {
   none: "None (AI features off)",
@@ -598,6 +599,7 @@ export function ConfigurationPage() {
         )}
       </fieldset>
       <AuditArchiveCard readOnly={readOnly} />
+      <DigestCard readOnly={readOnly} />
       <AiCard refreshKey={historyKey} readOnly={readOnly} />
       <AiEstimateCard refreshKey={historyKey} configured={!!data && data.lattice["ai.provider"] !== undefined && data.lattice["ai.provider"] !== "none"} readOnly={readOnly} />
       {data && <HexesCard config={data} />}
