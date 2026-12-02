@@ -1156,6 +1156,28 @@ export interface RoleInput {
 }
 
 /** Point-in-time restore's shipping, as the Overseer reports it. */
+/** One access log entry (GET /audit/access). */
+export interface AccessEntry {
+  time: number
+  login: string
+  auth: string
+  outcome: "ok" | "failed"
+  reason: "sign_in" | "new_address"
+  error?: string
+  ip: string
+  location?: { country: string; country_name?: string; region?: string; city?: string; latitude?: number; longitude?: number; asn?: number; org?: string } | null
+  user_agent?: string
+  browser?: string
+  browser_version?: string
+  os?: string
+  os_version?: string
+  device?: string
+  accept_language?: string
+  origin?: string
+  client?: Record<string, unknown>
+  hex?: string
+}
+
 /** The audit trail's write-once archive (GET /audit/archive). */
 export interface AuditArchive {
   enabled: boolean
@@ -1259,6 +1281,21 @@ export interface SqlResult {
 // Endpoints
 // ---------------------------------------------------------------------------
 
+/** A few details about this browser for the access log: no fingerprinting. */
+function clientInfo(): Record<string, unknown> {
+  try {
+    return {
+      time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      screen: `${window.screen.width}x${window.screen.height}`,
+      pixel_ratio: window.devicePixelRatio,
+      languages: navigator.languages.slice(0, 5).join(", "),
+      cookies: navigator.cookieEnabled,
+    }
+  } catch {
+    return {}
+  }
+}
+
 export const api = {
   me: () => request<Me>("GET", "/auth/me"),
   chatStatus: () => request<ChatStatus>("GET", "/ai/chat"),
@@ -1287,6 +1324,7 @@ export const api = {
       password,
       ...(code ? { code } : {}),
       ...(newPassword ? { new_password: newPassword } : {}),
+      client_info: clientInfo(),
     }),
   mfa: () => request<MfaStatus>("GET", "/auth/mfa"),
   mfaSetup: (password: string) => request<{ secret: string; otpauth_uri: string }>("POST", "/auth/mfa/setup", { password }),
@@ -1323,6 +1361,12 @@ export const api = {
   continuousBackups: () => request<ContinuousBackups>("GET", "/backups/continuous"),
   /** The audit archive's configuration and shipping (administrators). */
   auditArchive: () => request<AuditArchive>("GET", "/audit/archive"),
+  /** The access log, newest first (administrators). */
+  accessLog: (q: { login?: string; outcome?: string; since?: number; limit?: number }) => {
+    const params = new URLSearchParams()
+    for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") params.set(k, String(v))
+    return request<{ entries: AccessEntry[]; total: number; retention_days: number }>("GET", `/audit/access?${params}`)
+  },
   /** Check the archive bucket's Object Lock and write a test object (administrators). */
   checkAuditArchive: () => request<{ ok: boolean; object_lock: string }>("POST", "/audit/archive/check", {}),
   backup: (name?: string) => request<{ name: string; path: string; sequence: number; files: number; linked: number; bytes: number; millis: number; role: string; slices: number; complete: boolean }>("POST", "/backup", name ? { name } : {}),

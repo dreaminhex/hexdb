@@ -2290,6 +2290,14 @@ Each event holds the actor, the action, the target, the outcome, the client addr
   With `update = false` and no files, locations aren't looked up.
 - IP geolocation by [DB-IP](https://db-ip.com), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
+**The access log.** Every sign-in (succeeded or failed), and each session's, API key's or OAuth token's first request of the day from a new address, is kept in the access log with:
+- the address, its location (country, region, city, coordinates to about 10 km) and network (ISP, cloud provider or VPN, with its AS number);
+- the browser as the request describes it: the User-Agent and what it says (browser, version, operating system, device: desktop, mobile, tablet, bot, or a program such as curl), the client hints browsers send when asked (HexDB asks with `Accept-CH`), `Accept-Language`, `Origin` and `Referer`;
+- from the admin UI's sign-in: the browser's time zone, screen size, pixel ratio, languages, and whether cookies are on. No canvas, font or audio fingerprinting;
+- the login, how it authenticated, and why a sign-in failed.
+
+The admin UI's **Access** page (administrators) shows the entries on a world map and in a table, filtered by login, outcome and period, with each login's first use of a country or network in the period marked. `GET /audit/access?login=&outcome=&country=&since=&until=&limit=&offset=` (administrators) returns them. Entries are kept `security.access_log_days` (30; 7 to 90, on the Settings page). Addresses, locations and browser details are personal data: tell your users, and shorten the period if you need to. Entries are written like audit events (on the Overseer; on a split lattice, by each hex).
+
 `access.denied` is recorded for signed-in callers refused with 403, up to 30 per user per minute. The 30th says the rest of that minute's denials aren't recorded (they're still in the request log at warn), so a caller can't fill the disk with refused requests.
 
 ```bash

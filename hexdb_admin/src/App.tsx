@@ -16,6 +16,7 @@ const AskPage = lazy(() => import("@/pages/ask").then((m) => ({ default: m.AskPa
 const SharesPage = lazy(() => import("@/pages/shares").then((m) => ({ default: m.SharesPage })))
 const DeletesPage = lazy(() => import("@/pages/deletes").then((m) => ({ default: m.DeletesPage })))
 const BlocklistPage = lazy(() => import("@/pages/blocklist").then((m) => ({ default: m.BlocklistPage })))
+const AccessPage = lazy(() => import("@/pages/access").then((m) => ({ default: m.AccessPage })))
 const SecurityReviewsPage = lazy(() => import("@/pages/security-reviews").then((m) => ({ default: m.SecurityReviewsPage })))
 const QuarantinePage = lazy(() => import("@/pages/quarantine").then((m) => ({ default: m.QuarantinePage })))
 const AuditPage = lazy(() => import("@/pages/audit").then((m) => ({ default: m.AuditPage })))
@@ -61,6 +62,7 @@ const PAGES: Record<string, Page> = {
   "/quarantine": { title: "Quarantine", element: QuarantinePage, requires: "admin" },
   "/blocklist": { title: "IP Blocklist", element: BlocklistPage, requires: "admin" },
   "/security-reviews": { title: "Security Reviews", element: SecurityReviewsPage, requires: "admin" },
+  "/access": { title: "Access", element: AccessPage, requires: "admin" },
   "/logs": { title: "Logs", element: LogsPage, requires: "logs" },
   "/plugins": { title: "Plugins", element: PluginsPage, requires: "plugins" },
   "/configuration": { title: "Configuration", element: ConfigurationPage, requires: "view_config" },
