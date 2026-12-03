@@ -82,9 +82,7 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, archive: tar.gz }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, archive: tar.gz }
-          - { os: macos-latest, target: aarch64-apple-darwin, archive: tar.gz }
-          # Intel macOS is cross-compiled on Apple Silicon: the Intel runners took 40+ minutes.
-          - { os: macos-latest, target: x86_64-apple-darwin, archive: tar.gz }
+          # macOS is built in its own job (macos, below): both architectures and the DMG on one runner.
           - { os: windows-latest, target: x86_64-pc-windows-msvc, archive: zip }
     runs-on: ${{ matrix.os }}
     steps:
@@ -114,38 +112,12 @@ jobs:
           else
             cargo build --locked --release --target "$TARGET" -p hexdb_api -p hexdb_cli -p hexdb_odbc
           fi
-      # The cross-compiled Intel binary is started once under Rosetta, where the runner has it.
-      - name: Smoke test (Intel macOS)
-        if: matrix.target == 'x86_64-apple-darwin'
-        shell: bash
-        run: |
-          file target/x86_64-apple-darwin/release/hexdb_api | grep -q x86_64
-          if arch -x86_64 /usr/bin/true 2>/dev/null; then
-            arch -x86_64 target/x86_64-apple-darwin/release/hexdb_api --version
-          else
-            echo "Rosetta isn't available on this runner; skipped running the binary."
-          fi
       - name: Package
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           ARCHIVE: ${{ matrix.archive }}
-        run: |
-          name="hexdb-${GITHUB_REF_NAME}-${TARGET}"
-          mkdir -p "$name"
-          exe=""; [[ "$TARGET" == *windows* ]] && exe=".exe"
-          cp "target/$TARGET/release/hexdb_api$exe" "target/$TARGET/release/hexdb$exe" "$name/"
-          cp -r ui "$name/ui"
-          cp packaging/hexdb.toml "$name/hexdb.toml"
-          cp README.md MANUAL.md LICENSE THIRD-PARTY-NOTICES.md "$name/"
-          # The ODBC driver library (and, on Windows, its installer script).
-          mkdir -p "$name/odbc"
-          case "$TARGET" in
-            *windows*) cp "target/$TARGET/release/hexdb_odbc.dll" drivers/odbc/install-windows.ps1 "$name/odbc/" ;;
-            *apple*) cp "target/$TARGET/release/libhexdb_odbc.dylib" "$name/odbc/" ;;
-            *) cp "target/$TARGET/release/libhexdb_odbc.so" "$name/odbc/" ;;
-          esac
-          if [ "$ARCHIVE" = zip ]; then 7z a "$name.zip" "$name" >/dev/null; else tar czf "$name.tar.gz" "$name"; fi
+        run: bash packaging/package-archive.sh "$TARGET" "$ARCHIVE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bin-${{ matrix.target }}
@@ -174,19 +146,45 @@ jobs:
           name: msi
           path: hexdb-windows-x64.msi
 
-  dmg:
-    needs: binaries
+  # macOS on one runner: both architectures (Intel cross-compiled on Apple Silicon, which
+  # took a fraction of the Intel runners' 40+ minutes) and the universal DMG. GitHub's macOS
+  # runners are often short: one job needs one, where three separate jobs each had to get one.
+  macos:
+    needs: ui
     runs-on: macos-latest
+    timeout-minutes: 120
     env:
       MACOS_CERTS_P12: ${{ secrets.MACOS_CERTS_P12 }}
       MACOS_CERTS_PASSWORD: ${{ secrets.MACOS_CERTS_PASSWORD }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: bin-*-apple-darwin
-          path: dl
-          merge-multiple: true
+          name: ui
+          path: ui
+      - name: Build both architectures
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release --target "$target" -p hexdb_api -p hexdb_cli -p hexdb_odbc
+          done
+      # The cross-compiled Intel binary is started once under Rosetta, where the runner has it.
+      - name: Smoke test
+        run: |
+          target/aarch64-apple-darwin/release/hexdb_api --version
+          file target/x86_64-apple-darwin/release/hexdb_api | grep -q x86_64
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 target/x86_64-apple-darwin/release/hexdb_api --version
+          else
+            echo "Rosetta isn't available on this runner; skipped running the Intel binary."
+          fi
+      - name: Package
+        run: |
+          bash packaging/package-archive.sh aarch64-apple-darwin tar.gz
+          bash packaging/package-archive.sh x86_64-apple-darwin tar.gz
       - name: Import the signing certificates
         if: env.MACOS_CERTS_P12 != ''
         run: |
@@ -206,11 +204,15 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: |
-          for f in dl/*.tar.gz; do tar xzf "$f" -C dl; done
-          arm="dl/hexdb-${GITHUB_REF_NAME}-aarch64-apple-darwin"
-          intel="dl/hexdb-${GITHUB_REF_NAME}-x86_64-apple-darwin"
-          bash packaging/macos/build-dmg.sh "$GITHUB_REF_NAME" "$arm" "$intel" hexdb-macos-universal.dmg
+        run: bash packaging/macos/build-dmg.sh "$GITHUB_REF_NAME" "hexdb-${GITHUB_REF_NAME}-aarch64-apple-darwin" "hexdb-${GITHUB_REF_NAME}-x86_64-apple-darwin" hexdb-macos-universal.dmg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bin-aarch64-apple-darwin
+          path: hexdb-*-aarch64-apple-darwin.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bin-x86_64-apple-darwin
+          path: hexdb-*-x86_64-apple-darwin.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dmg
@@ -268,7 +270,7 @@ jobs:
           path: drivers/java/target/hexdb-jdbc-*.jar
 
   publish:
-    needs: [verify, binaries, msi, dmg, deb, jdbc]
+    needs: [verify, binaries, macos, msi, deb, jdbc]
     runs-on: ubuntu-latest
     steps:
       # For the release notes (packaging/release-notes/<tag>.md, if there is one).
