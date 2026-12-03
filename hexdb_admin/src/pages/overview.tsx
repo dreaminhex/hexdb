@@ -18,7 +18,6 @@ import {
 } from "@tabler/icons-react"
 import { toast } from "sonner"
 
-import { ConfirmDialog } from "@/components/confirm-dialog"
 import { JoinDialog } from "@/components/join-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -35,7 +34,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { usePoll } from "@/hooks/use-poll"
-import { api, errorMessage, type MetricsSample, type Status, type Updates, type VertexStatus } from "@/lib/api"
+import { RolloutProgress } from "@/components/rollout-progress"
+import { api, errorMessage, type MetricsSample, type Status, type VertexStatus } from "@/lib/api"
 import { has, useAuth } from "@/lib/auth"
 import { formatBytes, formatDuration, formatLag, formatNumber, formatPercent } from "@/lib/format"
 import { href, linkHandler } from "@/lib/router"
@@ -687,12 +687,10 @@ function newestVersion(status: Status): string | undefined {
 
 /**
  * A newer release, or hexes on different versions: which hexes need an update, and the release notes.
- * Administrators roll the update out from here, one hex at a time: each hex is moved by the hosting
- * service, the Fly Machines API, or by replacing its own binaries; others wait for an operator's command.
+ * Administrators go to the Updates page to roll it out.
  */
 function UpdateBanner({ status }: { status: Status }) {
   const { me } = useAuth()
-  const [confirming, setConfirming] = useState(false)
   const admin = has(me, "admin")
   const updates = usePoll(() => (admin ? api.updates() : Promise.resolve(null)), 5000, [admin])
   const rollout = updates.data?.rollout
@@ -702,8 +700,6 @@ function UpdateBanner({ status }: { status: Status }) {
   if (behind.length === 0) return null
   const offer = updates.data?.target ?? (updates.data?.offer && "version" in updates.data.offer ? updates.data.offer.version : null)
   const canRoll = admin && !!offer && behind.some((h) => isNewer(offer, h.version))
-  const plan = (updates.data?.plan ?? []).filter((p) => p.needs_update)
-  const manual = plan.filter((p) => p.method === "manual")
   const latest = status.updates?.latest
   const target = isNewer(latest, newestVersion(status)) ? latest : newestVersion(status)
   return (
@@ -721,80 +717,14 @@ function UpdateBanner({ status }: { status: Status }) {
             Release notes <IconExternalLink className="size-3.5" aria-hidden />
           </a>
         )}
-        {canRoll && (
-          <Button size="sm" onClick={() => setConfirming(true)}>
-            <IconCircleArrowUp /> Update to {offer}
+        {admin && (
+          <Button size="sm" asChild>
+            <a href={href("/updates")} onClick={linkHandler("/updates")}>
+              <IconCircleArrowUp /> {canRoll ? `Update to ${offer}` : "Updates"}
+            </a>
           </Button>
         )}
       </span>
-      <ConfirmDialog
-        open={confirming}
-        onOpenChange={setConfirming}
-        title={`Update the lattice to HexDB ${offer}?`}
-        description={
-          <>
-            Each hex is updated in turn, and the next waits until it's back and caught up. The Overseer goes last: it hands its role to an
-            updated hex first, so writes pause for a few seconds, once. Reads keep working throughout. It takes a few minutes per hex.
-            {plan.length > 0 && (
-              <span className="mt-2 block">
-                {plan.map((p) => (
-                  <span key={p.hex} className="block text-xs">
-                    <span className="font-medium">{p.hex}</span> ({p.version}):{" "}
-                    {p.method === "hosted" ? "by the hosting service" : p.method === "fly" ? "on Fly.io" : p.method === "binary" ? "replaces its own binaries and restarts" : "needs an operator"}
-                  </span>
-                ))}
-              </span>
-            )}
-            {manual.length > 0 && (
-              <span className="mt-2 block text-xs">
-                The rollout waits up to a day at each hex that needs an operator, until it's back on the new release. Its command is shown
-                while it waits.
-              </span>
-            )}
-          </>
-        }
-        confirmLabel="Update"
-        onConfirm={async () => {
-          await api.startRollout()
-          toast.success(`Updating the lattice to HexDB ${offer}.`)
-          await updates.refresh()
-        }}
-      />
-    </div>
-  )
-}
-
-/** A rolling update's progress, hex by hex. */
-function RolloutProgress({ rollout }: { rollout: NonNullable<Updates["rollout"]> }) {
-  return (
-    <div role="status" className={cn("rounded-lg border px-4 py-3 text-sm", rollout.state === "failed" ? "border-destructive/40 bg-destructive/10" : "bg-muted/50")}>
-      <div className="flex flex-wrap items-center gap-2">
-        {rollout.state === "running" ? <IconLoader2 className="size-4 animate-spin" aria-hidden /> : <IconCircleArrowUp className="size-4" aria-hidden />}
-        <span className="font-medium">
-          {rollout.state === "running" && `Updating the lattice to HexDB ${rollout.target}`}
-          {rollout.state === "done" && `The lattice is updated to HexDB ${rollout.target}`}
-          {rollout.state === "failed" && `The update to HexDB ${rollout.target} stopped`}
-        </span>
-        <span className="text-muted-foreground text-xs">started by {rollout.started_by}</span>
-      </div>
-      {rollout.error && <p className="mt-1 text-xs">{rollout.error}. The hexes not yet updated keep running their version.</p>}
-      <ol className="mt-2 flex flex-wrap gap-2">
-        {rollout.steps.map((s) => (
-          <li key={s.id}>
-            <Badge variant={s.state === "done" ? "default" : s.state === "failed" ? "destructive" : "outline"} className="gap-1 font-normal">
-              {(s.state === "updating" || s.state === "handing over") && <IconLoader2 className="size-3 animate-spin" aria-hidden />}
-              {s.hex}: {s.state}
-            </Badge>
-          </li>
-        ))}
-      </ol>
-      {rollout.steps
-        .filter((s) => s.state === "waiting for an operator" && s.command)
-        .map((s) => (
-          <p key={s.id} className="mt-2 text-xs">
-            <span className="font-medium">{s.hex}</span> needs an operator to run: <code className="bg-muted rounded px-1">{s.command}</code>
-          </p>
-        ))}
     </div>
   )
 }

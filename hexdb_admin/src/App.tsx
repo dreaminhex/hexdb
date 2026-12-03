@@ -27,6 +27,7 @@ const PluginsPage = lazy(() => import("@/pages/plugins").then((m) => ({ default:
 const RolesPage = lazy(() => import("@/pages/roles").then((m) => ({ default: m.RolesPage })))
 const SettingsPage = lazy(() => import("@/pages/settings").then((m) => ({ default: m.SettingsPage })))
 const TessellationsPage = lazy(() => import("@/pages/tessellations").then((m) => ({ default: m.TessellationsPage })))
+const UpdatesPage = lazy(() => import("@/pages/updates").then((m) => ({ default: m.UpdatesPage })))
 const UsersPage = lazy(() => import("@/pages/users").then((m) => ({ default: m.UsersPage })))
 const QueriesPage = lazy(() => import("@/pages/queries").then((m) => ({ default: m.QueriesPage })))
 const DocumentsPage = lazy(() => import("@/pages/documents").then((m) => ({ default: m.DocumentsPage })))
@@ -65,6 +66,7 @@ const PAGES: Record<string, Page> = {
   "/access": { title: "Access", element: AccessPage, requires: "admin" },
   "/logs": { title: "Logs", element: LogsPage, requires: "logs" },
   "/plugins": { title: "Plugins", element: PluginsPage, requires: "plugins" },
+  "/updates": { title: "Updates", element: UpdatesPage, requires: "admin" },
   "/configuration": { title: "Configuration", element: ConfigurationPage, requires: "view_config" },
   "/settings": { title: "Settings", element: SettingsPage, requires: "admin" },
   "/account": { title: "Account", element: AccountPage },

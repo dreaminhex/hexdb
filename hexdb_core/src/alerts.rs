@@ -230,9 +230,14 @@ Someone may have removed or edited audit events to hide what they did. Check who
 }
 
 fn link(engine: &HexDBEngine) -> Option<String> {
+    ui_link(engine, "security-reviews")
+}
+
+/// A page of the admin UI at the lattice's public address (`oauth.resource`), if one is set.
+pub(crate) fn ui_link(engine: &HexDBEngine, page: &str) -> Option<String> {
     let base = engine.config_value("oauth.resource");
     let base = base.as_str().map(|s| s.trim().trim_end_matches('/')).filter(|s| !s.is_empty())?;
-    Some(format!("{}/ui/security-reviews", base))
+    Some(format!("{}/ui/{}", base, page))
 }
 
 /// At most `max` characters, with an ellipsis when cut.

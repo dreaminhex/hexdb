@@ -125,14 +125,16 @@ async fn notify_release(engine: &HexDBEngine, config: &UpdatesConfig, latest: &s
     }
     let lattice = &engine.config.network.lattice_name;
     let subject = format!("HexDB {} is available for '{}'", latest, lattice);
+    let page = crate::alerts::ui_link(engine, "updates");
     let text = format!(
-        "HexDB {} is out; this lattice runs {}.\n\nRelease notes: {}\n\n{}\n\nTo update, an administrator opens the admin UI's Updates page and presses Update: the hexes are updated one at a time, the Overseer last, so the lattice keeps running.",
+        "HexDB {} is out; this lattice runs {}.\n\nRelease notes: {}\n\n{}\n\nTo update, an administrator opens the admin UI's Updates page{} and presses Update: the hexes are updated one at a time, the Overseer last, so the lattice keeps running.",
         latest,
         engine.version,
         url,
-        notes.chars().take(4000).collect::<String>()
+        notes.chars().take(4000).collect::<String>(),
+        page.as_ref().map(|p| format!(" ({})", p)).unwrap_or_default()
     );
-    let html = release_email_html(lattice, latest, &engine.version, url, notes);
+    let html = release_email_html(lattice, latest, &engine.version, url, notes, page.as_deref());
     let to = match engine.administrator_emails().await {
         Ok(to) if !to.is_empty() => to,
         _ => return,
@@ -201,8 +203,8 @@ async fn emergency_if_marked(engine: &Arc<HexDBEngine>, config: &UpdatesConfig, 
 pub const EMERGENCY_DELAY: Duration = Duration::from_secs(30 * 60);
 
 /// The release email in HexDB's layout: the versions, the notes' headings and first lines,
-/// and where to update.
-fn release_email_html(lattice: &str, latest: &str, running: &str, url: &str, notes: &str) -> String {
+/// and where to update: a button to the Updates page when the lattice's address is known.
+fn release_email_html(lattice: &str, latest: &str, running: &str, url: &str, notes: &str, page: Option<&str>) -> String {
     use crate::email_layout as l;
     let mut body = l::banner(l::Tone::Info, &format!("HexDB {} is available", latest), &l::para(&format!("This lattice runs {}.", running)));
     // The notes are Markdown: show the first paragraph and the section headings with their first point.
@@ -222,15 +224,20 @@ fn release_email_html(lattice: &str, latest: &str, running: &str, url: &str, not
     if !summary.is_empty() {
         body.push_str(&l::section("What's new", &summary.concat()));
     }
-    body.push_str(&l::section(
-        "Updating",
-        &format!(
-            r#"{}<p style="margin:14px 0 6px 0"><a href="{}" style="display:inline-block;background:{};color:#ffffff;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:6px;font-family:sans-serif;font-size:14px">Read the release notes</a></p>"#,
-            l::para("An administrator opens the admin UI's Updates page and presses Update. The hexes are updated one at a time, the Overseer last, so the lattice keeps running."),
-            l::esc(url),
-            l::BRAND
-        ),
-    ));
+    let button = |href: &str, label: &str| {
+        format!(
+            r#"<p style="margin:14px 0 6px 0"><a href="{}" style="display:inline-block;background:{};color:#ffffff;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:6px;font-family:sans-serif;font-size:14px">{}</a></p>"#,
+            l::esc(href),
+            l::BRAND,
+            label
+        )
+    };
+    let how = l::para("An administrator opens the admin UI's Updates page and presses Update. The hexes are updated one at a time, the Overseer last, so the lattice keeps running.");
+    let links = match page {
+        Some(page) => format!(r#"{}<p style="margin:6px 0"><a href="{}">Read the release notes</a></p>"#, button(page, "Open the Updates page"), l::esc(url)),
+        None => button(url, "Read the release notes"),
+    };
+    body.push_str(&l::section("Updating", &format!("{}{}", how, links)));
     l::page(lattice, &format!("HexDB {} is available", latest), &format!("This lattice runs {}.", running), &body)
 }
 
@@ -829,7 +836,10 @@ mod tests {
     #[test]
     fn the_release_email_shows_versions_and_notes() {
         let notes = "HexDB 2.8.0: updates from the admin UI.\n\n## Updates\n\n- **One button.** Every hex, one at a time.\n- Signed releases.\n";
-        let html = release_email_html("lab", "2.8.0", "2.7.2", "https://github.com/dreaminhex/hexdb/releases/tag/v2.8.0", notes);
+        let html = release_email_html("lab", "2.8.0", "2.7.2", "https://github.com/dreaminhex/hexdb/releases/tag/v2.8.0", notes, None);
+        assert!(html.contains("Read the release notes") && !html.contains("Open the Updates page"));
+        let linked = release_email_html("lab", "2.8.0", "2.7.2", "https://github.com/dreaminhex/hexdb/releases/tag/v2.8.0", notes, Some("https://db.example.com/ui/updates"));
+        assert!(linked.contains("https://db.example.com/ui/updates") && linked.contains("Open the Updates page"), "{}", linked);
         for expected in ["HexDB 2.8.0 is available", "This lattice runs 2.7.2", "What&#39;s new", "Updates", "One button. Every hex", "releases/tag/v2.8.0", "hexdb-logo.png"] {
             assert!(html.contains(expected), "missing {:?}", expected);
         }

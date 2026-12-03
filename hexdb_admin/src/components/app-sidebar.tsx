@@ -1,6 +1,7 @@
 import * as React from "react"
 import {
   IconBrandGoogleBigQuery,
+  IconCircleArrowUp,
   IconDashboard,
   IconFileCode2,
   IconFolders,
@@ -93,7 +94,10 @@ const SECTIONS: { label?: string; items: NavItem[] }[] = [
   },
   {
     label: "System",
-    items: [{ title: "Plugins", route: "/plugins", icon: IconPlug, requires: "plugins" }],
+    items: [
+      { title: "Plugins", route: "/plugins", icon: IconPlug, requires: "plugins" },
+      { title: "Updates", route: "/updates", icon: IconCircleArrowUp, requires: "admin" },
+    ],
   },
 ]
 
