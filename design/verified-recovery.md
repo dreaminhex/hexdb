@@ -18,8 +18,9 @@ One function, `verify_restored(folder, keys, expect) -> VerifyReport`, used by t
 2. **Open it as an engine, offline.** `HexDBEngine::open` with a config whose storage path is the scratch folder, no network, no shipping, no schedules, triggers, plugins or email, the lattice's own keys. This runs the real recovery path, the same code a restore runs in anger.
 3. **Read everything.** For every tessellation: every document read through the normal read path (decrypt, fragment hashes, parse), counted; every index rebuilt from the documents and compared to the loaded one; for files tessellations, every chunk a file references is present and its hash matches.
 4. **Compare with what it should hold.**
-   - Backups: `backup.json` gains `documents` (per-tessellation counts at the backup's sequence, taken under the same lock that fixes the sequence) and `chunks`. The restored counts must match exactly. Backups made before 2.8 have no counts: the report says the comparison was skipped.
-   - Point-in-time histories: the restored hex's last applied sequence must equal the end of the segment chain (or the cut point), and the shipped state gains per-tessellation counts with each base, so the base part is compared exactly; what the WAL replays on top is checked by sequence only.
+   - Backups: each backup gets `contents.hxe`, sealed with the lattice's key (the paths carry tessellation names, and `backup.json` stays free of names): every file it wrote and its length. Every listed file must be there at that length, nothing the backup didn't write may sit among its data files, and recovery must reach exactly the backup's `sequence`. Corruption inside a file is caught by reading: SSTable chunks carry checksums and every record is authenticated encryption. Backups made before 2.8 have no list: the report says that comparison was skipped.
+   - Point-in-time histories: `restore` already checks every file against the sealed base index (length and SHA-256) and the segment chain; the check adds that recovery reaches the chain's last sequence (or the cut point) and that everything reads.
+   - Why not document counts: counting takes the state lock the backup holds while it fixes its sequence (blocking every write for a scan of all keys), and documents with a TTL expire between the backup and the check, so counts drift for good reasons. The report still lists counts per tessellation, for the reader.
 5. **Clean up.** The scratch folder is deleted whatever the outcome. The report keeps timings, counts per tessellation, and the first errors (at most 20, with tessellation and document ID, never document contents).
 
 ## The command
@@ -42,7 +43,7 @@ One function, `verify_restored(folder, keys, expect) -> VerifyReport`, used by t
 
 ## Order of work
 
-1. `backup.json` counts and the shipped base counts.
+1. `contents.hxe` in every backup.
 2. `verify_restored` and `hexdb verify-backup`, `hexdb restore --verify/--check`, with tests that corrupt a backup (a flipped byte in an SSTable, a missing pack, a removed WAL segment, a missing document) and see each caught.
 3. The drill: scheduling on the Overseer, running on the chosen hex, disk check, audit, alerts, email.
 4. The dashboard card and the Configuration entry; MANUAL.md.

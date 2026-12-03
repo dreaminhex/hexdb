@@ -99,41 +99,54 @@ pub struct BackupInfo {
     pub catalog_at: i64,
 }
 
+/// Every file of a backup and its length (sealed: the paths carry tessellation names), so a
+/// check can tell a missing or truncated file from one the backup never had.
+pub const BACKUP_CONTENTS: &str = "contents.hxe";
+
 #[derive(Default)]
 pub(crate) struct CopyStats {
     pub(crate) files: usize,
     pub(crate) linked: usize,
     pub(crate) bytes: u64,
+    /// Each file written, relative to the backup folder ('/'-separated), and its length.
+    pub(crate) contents: std::collections::BTreeMap<String, u64>,
 }
 
 impl CopyStats {
+    /// Note a file written to `to` (inside `root`) with `len` bytes.
+    fn note(&mut self, root: &Path, to: &Path, len: u64) {
+        let rel = to.strip_prefix(root).unwrap_or(to).components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        self.contents.insert(rel, len);
+        self.files += 1;
+        self.bytes += len;
+    }
+
     /// Hard-link `from` to `to`, or copy it if linking isn't possible.
-    fn link_or_copy(&mut self, from: &Path, to: &Path) -> Result<()> {
+    fn link_or_copy(&mut self, root: &Path, from: &Path, to: &Path) -> Result<()> {
         let bytes = fs::metadata(from).with_context(|| format!("can't read {}", from.display()))?.len();
         if fs::hard_link(from, to).is_ok() {
             self.linked += 1;
         } else {
             fs::copy(from, to).with_context(|| format!("can't copy {}", from.display()))?;
         }
-        self.files += 1;
-        self.bytes += bytes;
+        self.note(root, to, bytes);
         Ok(())
     }
 
-    fn copy(&mut self, from: &Path, to: &Path) -> Result<()> {
-        self.bytes += fs::copy(from, to).with_context(|| format!("can't copy {}", from.display()))?;
-        self.files += 1;
+    fn copy(&mut self, root: &Path, from: &Path, to: &Path) -> Result<()> {
+        let bytes = fs::copy(from, to).with_context(|| format!("can't copy {}", from.display()))?;
+        self.note(root, to, bytes);
         Ok(())
     }
 
     /// Copy the first `len` bytes of a file that's still being appended to.
-    fn copy_prefix(&mut self, from: &Path, to: &Path, len: u64) -> Result<()> {
+    fn copy_prefix(&mut self, root: &Path, from: &Path, to: &Path, len: u64) -> Result<()> {
         use std::io::Read;
         let mut source = fs::File::open(from).with_context(|| format!("can't read {}", from.display()))?.take(len);
         let mut dest = fs::File::create(to).with_context(|| format!("can't write {}", to.display()))?;
-        self.bytes += std::io::copy(&mut source, &mut dest)?;
+        let bytes = std::io::copy(&mut source, &mut dest)?;
         dest.sync_all()?;
-        self.files += 1;
+        self.note(root, to, bytes);
         Ok(())
     }
 }
@@ -160,20 +173,22 @@ struct CopyJob {
 impl CopyJob {
     fn run(mut self) -> Result<CopyStats> {
         let mut stats = CopyStats::default();
+        let root = self.partial.clone();
         // A new history: the restored copy diverges from the original.
         self.catalog.save(&self.partial, &self.keys)?;
-        stats.files += 1;
+        let catalog = Catalog::path(&self.partial);
+        stats.note(&root, &catalog, fs::metadata(&catalog)?.len());
 
         // Closed WAL segments hold every write after the SSTables up to the backup's sequence.
         for (first, path) in wal::list_segments(&self.wal_dir)? {
             if first < self.new_segment {
-                stats.copy(&path, &self.partial.join("wal").join(path.file_name().unwrap()))?;
+                stats.copy(&root, &path, &self.partial.join("wal").join(path.file_name().unwrap()))?;
             }
         }
         for (tess, path) in &self.tables {
             let dir = self.partial.join(tess);
             fs::create_dir_all(&dir).with_context(|| format!("can't create {}", dir.display()))?;
-            stats.link_or_copy(path, &dir.join(path.file_name().unwrap()))?;
+            stats.link_or_copy(&root, path, &dir.join(path.file_name().unwrap()))?;
         }
 
         // Index snapshots (written only by flushes, which are held off) and metadata.
@@ -189,7 +204,7 @@ impl CopyJob {
                 for file in fs::read_dir(&tess)? {
                     let file = file?.path();
                     if file.is_file() {
-                        stats.copy(&file, &to.join(file.file_name().unwrap()))?;
+                        stats.copy(&root, &file, &to.join(file.file_name().unwrap()))?;
                     }
                 }
             }
@@ -197,7 +212,7 @@ impl CopyJob {
         for file in METADATA_FILES {
             let from = self.storage_dir.join(file);
             if from.is_file() {
-                stats.copy(&from, &self.partial.join(file))?;
+                stats.copy(&root, &from, &self.partial.join(file))?;
             }
         }
 
@@ -209,14 +224,15 @@ impl CopyJob {
                 fs::create_dir_all(&dir).with_context(|| format!("can't create {}", dir.display()))?;
                 let to = dir.join(path.file_name().unwrap());
                 if *active {
-                    stats.copy_prefix(path, &to, *len)?;
+                    stats.copy_prefix(&root, path, &to, *len)?;
                 } else {
-                    stats.link_or_copy(path, &to)?;
+                    stats.link_or_copy(&root, path, &to)?;
                 }
             }
             Ok(())
         })?;
 
+        crate::crypt::write_sealed_file(&self.partial.join(BACKUP_CONTENTS), &self.keys, &serde_json::to_vec(&stats.contents)?)?;
         self.manifest["files"] = serde_json::json!(stats.files);
         self.manifest["bytes"] = serde_json::json!(stats.bytes);
         fs::write(self.partial.join(BACKUP_MANIFEST), serde_json::to_vec_pretty(&self.manifest)?)?;

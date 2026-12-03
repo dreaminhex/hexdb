@@ -64,6 +64,7 @@ fn a_backup_taken_while_running_restores_to_its_point_in_time() -> Result<()> {
     assert_eq!((res.body["scope"].as_str(), res.body["missing_file_chunks"].as_u64()), (Some("lattice"), Some(0)), "{}", res.body);
     let path = res.body["path"].as_str().unwrap().to_string();
     assert!(Path::new(&path).join("backup.json").is_file());
+    assert!(Path::new(&path).join("contents.hxe").is_file(), "the sealed list of the backup's files");
 
     // Writes after the backup aren't in it.
     for i in 0..7 {
