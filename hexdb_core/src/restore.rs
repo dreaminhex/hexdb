@@ -81,7 +81,9 @@ pub async fn restore(store: StoreConfig, prefix: &str, until: Option<i64>, to: &
     }
 
     // The target: an explicit moment, or the latest one a history proves.
-    let proving = |s: &ShipState| s.bases.iter().any(|b| b.indexed) && s.proven_until > 0;
+    // A history proves a moment only once a base is at or before it (a first pass's boundary
+    // can come before its base).
+    let proving = |s: &ShipState| s.proven_until > 0 && s.bases.iter().any(|b| b.indexed && b.created <= s.proven_until);
     let (target, chosen): (i64, Option<usize>) = match until {
         Some(t) => (t, None),
         None => match states.iter().enumerate().filter(|(_, s)| proving(s)).max_by_key(|(_, s)| s.proven_until) {

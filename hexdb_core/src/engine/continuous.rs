@@ -403,6 +403,8 @@ impl HexDBEngine {
         let first_base = state.bases.is_empty();
         if first_base {
             self.ship_base(&store, &root, &mut state).await?;
+            // The boundary came before the base: the base itself proves its own moment.
+            state.proven_until = state.proven_until.max(state.bases.last().map(|b| b.created).unwrap_or(0));
         }
         // 2. File content: the snapshot comes after the boundary, so it holds every chunk the
         // closed segments refer to. Garbage collection waits for it.
