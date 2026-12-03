@@ -215,6 +215,7 @@ async fn server() -> anyhow::Result<()> {
         slices_held: hexdb_core::slicing::ALL_SLICES,
         replication_source: String::new(),
         machine_id: hexdb_core::updates::machine_id(),
+        update_method: hexdb_core::updates::local_update_method().into(),
         region: config.identity.effective_region(),
         knows: Vec::new(),
         lag_ms: None,
@@ -413,6 +414,11 @@ async fn server() -> anyhow::Result<()> {
     let tls = config.tls.enabled();
     let runtime = RuntimeInfo::for_current_process(&config.network.api_endpoint, started_at, tls)?;
     let stop_tx = Arc::new(stop_tx);
+    // A self-update stops the server the usual way, then exits so its supervisor restarts it.
+    let restart_tx = stop_tx.clone();
+    hexdb_core::self_update::set_stop_hook(Arc::new(move || {
+        let _ = restart_tx.send(());
+    }));
     if let Some(resolved) = &managed_key {
         engine
             .audit("system", "storage.key_unwrapped", &engine.name, serde_json::json!({ "provider": resolved.provider.map(|p| p.name()), "key_id": resolved.key_id, "previous": resolved.previous }))
@@ -493,6 +499,10 @@ async fn server() -> anyhow::Result<()> {
     result?;
     stopped?;
     info!("👋 HexDB stopped.");
+    if hexdb_core::self_update::restart_requested() {
+        info!("⬆️  Exiting with code {} so the new release starts.", hexdb_core::self_update::RESTART_EXIT_CODE);
+        std::process::exit(hexdb_core::self_update::RESTART_EXIT_CODE);
+    }
 
     Ok(())
 }
@@ -517,7 +527,7 @@ fn parse_args() -> anyhow::Result<Option<PathBuf>> {
             s if s.starts_with("--config=") => config = Some(PathBuf::from(&s["--config=".len()..])),
             // Running as the Windows service (see service.rs).
             #[cfg(windows)]
-            "--service" => {}
+            "--service" => hexdb_core::updates::mark_windows_service(),
             "-h" | "--help" => {
                 println!("HexDB server\n\nUsage: hexdb_api [--config <path/to/hexdb.toml>]\n\nWithout --config, the HEXDB_CONFIG environment variable, ./hexdb.toml, and hexdb.toml next to the executable are checked in that order.");
                 std::process::exit(0);

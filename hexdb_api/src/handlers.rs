@@ -912,17 +912,25 @@ pub async fn get_updates(State(engine): Engine, Auth(principal): Auth) -> ApiRes
     } else {
         Value::Null
     };
+    let target = hexdb_core::updates::target_release(&engine, config).await.ok();
+    let plan = match &target {
+        Some(t) if engine.is_writable() => json!(hexdb_core::updates::rollout_plan(&engine, config, t).await),
+        _ => Value::Null,
+    };
     Ok(Json(json!({
         "running": engine.version,
         "release": hexdb_core::updates::ReleaseCheck { hosted: config.hosted(), ..hexdb_core::updates::last_check() },
         "hosted": config.hosted(),
         "offer": offer,
+        "target": target,
+        "plan": plan,
         "rollout": hexdb_core::updates::rollout(),
     }))
     .into_response())
 }
 
-/// Start a rolling update of a hosted lattice to the release the hosting service offers.
+/// Start a rolling update to the newest release (on a hosted lattice, the one the hosting
+/// service offers), one hex at a time.
 pub async fn start_rollout(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_admin()?;
     let rollout = hexdb_core::updates::start_rollout(engine.clone(), engine.config.updates.clone(), &principal.login)

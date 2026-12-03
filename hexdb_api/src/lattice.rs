@@ -419,6 +419,19 @@ pub async fn access(method: Method, uri: Uri, headers: HeaderMap, axum::extract:
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// `POST /lattice/update-self {"version"}`: the Overseer's rolling update asks this hex to
+/// install a release (signed, any hex). Answers once it's installed, then restarts on it.
+pub async fn update_self(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
+    verify_signature(&engine, &headers, &method, &uri, &body)?;
+    let version = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["version"].as_str().map(String::from)).ok_or_else(|| ApiError::invalid("version is required"))?;
+    hexdb_core::self_update::install_release(&engine, &version).await.map_err(|e| ApiError::new(StatusCode::CONFLICT, "update_failed", format!("{:#}", e)))?;
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        hexdb_core::self_update::restart();
+    });
+    Ok(StatusCode::ACCEPTED.into_response())
+}
+
 /// Add AI usage recorded on a replica to the month's total.
 pub async fn ai_usage(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
     authorize(&engine, &headers, &method, &uri, &body)?;

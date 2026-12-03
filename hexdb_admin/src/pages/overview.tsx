@@ -687,20 +687,23 @@ function newestVersion(status: Status): string | undefined {
 
 /**
  * A newer release, or hexes on different versions: which hexes need an update, and the release notes.
- * On a hosted lattice, administrators can roll the update out from here, one hex at a time.
+ * Administrators roll the update out from here, one hex at a time: each hex is moved by the hosting
+ * service, the Fly Machines API, or by replacing its own binaries; others wait for an operator's command.
  */
 function UpdateBanner({ status }: { status: Status }) {
   const { me } = useAuth()
   const [confirming, setConfirming] = useState(false)
-  const hosted = !!status.updates?.hosted && has(me, "admin")
-  const updates = usePoll(() => (hosted ? api.updates() : Promise.resolve(null)), 3000, [hosted])
+  const admin = has(me, "admin")
+  const updates = usePoll(() => (admin ? api.updates() : Promise.resolve(null)), 5000, [admin])
   const rollout = updates.data?.rollout
   const hexes = status.network.lattice.hexes.filter((h) => h.status === "active")
   const behind = hexes.filter((h) => updateReason(status, h.version) !== null)
   if (rollout && (rollout.state !== "done" || behind.length > 0)) return <RolloutProgress rollout={rollout} />
   if (behind.length === 0) return null
-  const offer = updates.data?.offer && "version" in updates.data.offer ? updates.data.offer.version : null
-  const canRoll = hosted && !!offer && behind.some((h) => isNewer(offer, h.version))
+  const offer = updates.data?.target ?? (updates.data?.offer && "version" in updates.data.offer ? updates.data.offer.version : null)
+  const canRoll = admin && !!offer && behind.some((h) => isNewer(offer, h.version))
+  const plan = (updates.data?.plan ?? []).filter((p) => p.needs_update)
+  const manual = plan.filter((p) => p.method === "manual")
   const latest = status.updates?.latest
   const target = isNewer(latest, newestVersion(status)) ? latest : newestVersion(status)
   return (
@@ -732,6 +735,22 @@ function UpdateBanner({ status }: { status: Status }) {
           <>
             Each hex is updated in turn, and the next waits until it's back and caught up. The Overseer goes last: it hands its role to an
             updated hex first, so writes pause for a few seconds, once. Reads keep working throughout. It takes a few minutes per hex.
+            {plan.length > 0 && (
+              <span className="mt-2 block">
+                {plan.map((p) => (
+                  <span key={p.hex} className="block text-xs">
+                    <span className="font-medium">{p.hex}</span> ({p.version}):{" "}
+                    {p.method === "hosted" ? "by the hosting service" : p.method === "fly" ? "on Fly.io" : p.method === "binary" ? "replaces its own binaries and restarts" : "needs an operator"}
+                  </span>
+                ))}
+              </span>
+            )}
+            {manual.length > 0 && (
+              <span className="mt-2 block text-xs">
+                The rollout waits up to a day at each hex that needs an operator, until it's back on the new release. Its command is shown
+                while it waits.
+              </span>
+            )}
           </>
         }
         confirmLabel="Update"
@@ -769,6 +788,13 @@ function RolloutProgress({ rollout }: { rollout: NonNullable<Updates["rollout"]>
           </li>
         ))}
       </ol>
+      {rollout.steps
+        .filter((s) => s.state === "waiting for an operator" && s.command)
+        .map((s) => (
+          <p key={s.id} className="mt-2 text-xs">
+            <span className="font-medium">{s.hex}</span> needs an operator to run: <code className="bg-muted rounded px-1">{s.command}</code>
+          </p>
+        ))}
     </div>
   )
 }

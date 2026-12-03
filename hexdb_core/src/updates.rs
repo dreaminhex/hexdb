@@ -360,6 +360,68 @@ pub fn machine_id() -> String {
     std::env::var("FLY_MACHINE_ID").unwrap_or_default()
 }
 
+static WINDOWS_SERVICE: AtomicBool = AtomicBool::new(false);
+
+/// This process runs as the Windows service (`hexdb_api --service`).
+pub fn mark_windows_service() {
+    WINDOWS_SERVICE.store(true, AtomicOrdering::Relaxed);
+}
+
+/// How this hex can be moved to another release, as it reports to the others:
+/// `fly` (a Fly.io Machine), `binary` (a binary something restarts: systemd, the Windows
+/// service, `hexdb supervise`), `kubernetes`, `docker`, or `manual`.
+pub fn local_update_method() -> &'static str {
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty());
+    if set("FLY_MACHINE_ID") && set("FLY_APP_NAME") {
+        "fly"
+    } else if set("KUBERNETES_SERVICE_HOST") {
+        "kubernetes"
+    } else if std::path::Path::new("/.dockerenv").exists() || std::path::Path::new("/run/.containerenv").exists() {
+        "docker"
+    } else if (WINDOWS_SERVICE.load(AtomicOrdering::Relaxed) || std::env::var("HEXDB_SUPERVISED").is_ok_and(|v| v == "1") || set("INVOCATION_ID"))
+        && crate::self_update::writable_install_dir().is_some()
+    {
+        "binary"
+    } else {
+        "manual"
+    }
+}
+
+/// How the rollout moves one hex to the target release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mover {
+    /// HexDB Enterprise: the hosting service replaces its machine.
+    Hosted,
+    /// The Fly Machines API, with the operator's token (`updates.fly_token`).
+    Fly,
+    /// The hex replaces its own binaries and restarts.
+    Binary,
+    /// An operator runs a command; the rollout waits for the hex to come back on the release.
+    Manual,
+}
+
+/// The mover for `hex` in this lattice.
+pub fn mover_for(engine: &HexDBEngine, config: &UpdatesConfig, hex: &PeerHex) -> Mover {
+    if config.hosted() {
+        return Mover::Hosted;
+    }
+    match hex.update_method.as_str() {
+        "fly" if engine.config_secret("updates.fly_token").is_some() => Mover::Fly,
+        "binary" if config.self_update => Mover::Binary,
+        _ => Mover::Manual,
+    }
+}
+
+/// What an operator runs to update `hex` by hand.
+pub fn manual_command(hex: &PeerHex, target: &str) -> String {
+    match hex.update_method.as_str() {
+        "kubernetes" => format!("helm upgrade <release> hexdb/hexdb --reuse-values --set image.tag={target}   (or set the image to ghcr.io/dreaminhex/hexdb:{target})"),
+        "docker" => format!("docker pull ghcr.io/dreaminhex/hexdb:{target}, then recreate the container (docker compose pull && docker compose up -d)"),
+        "fly" => format!("fly machine update {} --image ghcr.io/dreaminhex/hexdb:{target}   (or set updates.fly_token so the rollout does it)", if hex.machine_id.is_empty() { "<machine>" } else { &hex.machine_id }),
+        _ => format!("install HexDB {target} on {} (the release archive, package or installer) and restart it", hex.name),
+    }
+}
+
 /// A rolling update, as the Overseer running it sees it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Rollout {
@@ -380,8 +442,14 @@ pub struct RolloutStep {
     pub id: String,
     /// The version it ran when the rollout started.
     pub from: String,
-    /// waiting, updating, handing over (the Overseer), done, or failed.
+    /// waiting, updating, waiting for an operator, handing over (the Overseer), done, or failed.
     pub state: String,
+    /// How it's moved: hosted, fly, binary or manual.
+    #[serde(default)]
+    pub method: String,
+    /// For a manual step: the command to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// The rollout this hex runs or last ran.
@@ -401,6 +469,15 @@ fn set_step(id: &str, state: &str) {
             step.state = state.into();
         }
     });
+}
+
+/// The release a rollout would install: the hosting service's offer on a hosted lattice,
+/// otherwise the newest release the update check found.
+pub async fn target_release(engine: &HexDBEngine, config: &UpdatesConfig) -> anyhow::Result<String> {
+    if config.hosted() {
+        return Ok(offer(engine, config).await?.version);
+    }
+    last_check().latest.ok_or_else(|| anyhow::anyhow!("no release check has succeeded yet (updates.check)"))
 }
 
 fn finish(state: &str, error: Option<String>) {
@@ -460,6 +537,28 @@ pub async fn offer(engine: &HexDBEngine, config: &UpdatesConfig) -> anyhow::Resu
     Ok(offer)
 }
 
+/// How each hex would be moved to `target`: its name, version, mover and (for a manual one)
+/// the command an operator runs. On the Overseer.
+pub async fn rollout_plan(engine: &HexDBEngine, config: &UpdatesConfig, target: &str) -> Vec<serde_json::Value> {
+    let me = crate::network::discovery::local_identity(engine).await;
+    let mut hexes: Vec<PeerHex> = engine.peers.lock().await.iter().filter(|p| p.status == "active").map(|p| p.hex.clone()).collect();
+    hexes.push(me);
+    hexes
+        .iter()
+        .map(|h| {
+            let mover = mover_for(engine, config, h);
+            serde_json::json!({
+                "hex": h.name,
+                "version": h.version,
+                "needs_update": is_newer(target, &h.version),
+                "method": format!("{:?}", mover).to_lowercase(),
+                "runs_as": h.update_method,
+                "command": (mover == Mover::Manual).then(|| manual_command(h, target)),
+            })
+        })
+        .collect()
+}
+
 /// Start a rolling update to what the control service offers. Runs on the Overseer, in the background.
 pub async fn start_rollout(engine: Arc<HexDBEngine>, config: UpdatesConfig, by: &str) -> anyhow::Result<Rollout> {
     if !engine.is_writable() {
@@ -468,7 +567,7 @@ pub async fn start_rollout(engine: Arc<HexDBEngine>, config: UpdatesConfig, by: 
     if rollout().is_some_and(|r| r.state == "running") {
         anyhow::bail!("a rolling update is already running");
     }
-    let target = offer(&engine, &config).await?.version;
+    let target = target_release(&engine, &config).await?;
     let me = crate::network::discovery::local_identity(&engine).await;
     let peers: Vec<_> = engine.peers.lock().await.clone();
     if let Some(lost) = peers.iter().find(|p| p.status != "active") {
@@ -483,8 +582,10 @@ pub async fn start_rollout(engine: Arc<HexDBEngine>, config: UpdatesConfig, by: 
     if hexes.is_empty() {
         anyhow::bail!("every hex already runs HexDB {} or later", target);
     }
-    if let Some(h) = hexes.iter().find(|h| h.machine_id.is_empty()) {
-        anyhow::bail!("{} doesn't report its machine, so it can't be updated from here", h.name);
+    if config.hosted() {
+        if let Some(h) = hexes.iter().find(|h| h.machine_id.is_empty()) {
+            anyhow::bail!("{} doesn't report its machine, so it can't be updated from here", h.name);
+        }
     }
     let rollout = Rollout {
         state: "running".into(),
@@ -492,7 +593,20 @@ pub async fn start_rollout(engine: Arc<HexDBEngine>, config: UpdatesConfig, by: 
         started_by: by.to_string(),
         started: jiff::Timestamp::now().as_millisecond(),
         finished: None,
-        steps: hexes.iter().map(|h| RolloutStep { hex: h.name.clone(), id: h.id.clone(), from: h.version.clone(), state: "waiting".into() }).collect(),
+        steps: hexes
+            .iter()
+            .map(|h| {
+                let mover = mover_for(&engine, &config, h);
+                RolloutStep {
+                    hex: h.name.clone(),
+                    id: h.id.clone(),
+                    from: h.version.clone(),
+                    state: "waiting".into(),
+                    method: format!("{:?}", mover).to_lowercase(),
+                    command: (mover == Mover::Manual).then(|| manual_command(h, &target)),
+                }
+            })
+            .collect(),
         error: None,
     };
     *ROLLOUT.lock().unwrap() = Some(rollout.clone());
@@ -522,12 +636,30 @@ async fn run_rollout(engine: Arc<HexDBEngine>, config: UpdatesConfig, hexes: Vec
     engine.audit("system", "update.done", &target, serde_json::json!({})).await;
 }
 
+/// Ask for `hex` to be moved to `target` (it restarts on it); a manual hex isn't moved here.
+async fn move_hex(engine: &HexDBEngine, config: &UpdatesConfig, hex: &PeerHex, target: &str, mover: Mover) -> anyhow::Result<()> {
+    match mover {
+        Mover::Hosted => control(engine, config, Some(&hex.machine_id)).await.map(|_| ()),
+        Mover::Fly => crate::self_update::fly_update_machine(engine, &hex.machine_id, target).await,
+        Mover::Binary => crate::self_update::ask_to_update(engine, hex, target).await,
+        Mover::Manual => Ok(()),
+    }
+}
+
 async fn update_replica(engine: &HexDBEngine, config: &UpdatesConfig, hex: &PeerHex, target: &str) -> anyhow::Result<()> {
-    set_step(&hex.id, "updating");
-    info!("⬆️  Updating {} to HexDB {}.", hex.name, target);
-    control(engine, config, Some(&hex.machine_id)).await?;
-    // Back, on the new version, and caught up (a new release can take a few minutes to start).
-    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    let mover = mover_for(engine, config, hex);
+    if mover == Mover::Manual {
+        set_step(&hex.id, "waiting for an operator");
+        warn!("⬆️  {} needs a manual update to HexDB {}: {}", hex.name, target, manual_command(hex, target));
+        engine.audit("system", "update.manual", &hex.name, serde_json::json!({ "version": target, "command": manual_command(hex, target) })).await;
+    } else {
+        set_step(&hex.id, "updating");
+        info!("⬆️  Updating {} to HexDB {} ({:?}).", hex.name, target, mover);
+        move_hex(engine, config, hex, target, mover).await?;
+    }
+    // Back, on the new version, and caught up (a new release can take a few minutes to start;
+    // an operator, up to a day).
+    let deadline = Instant::now() + if mover == Mover::Manual { Duration::from_secs(24 * 3600) } else { Duration::from_secs(15 * 60) };
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let back = engine.peers.lock().await.iter().any(|p| p.hex.id == hex.id && p.status == "active" && !is_newer(target, &p.hex.version));
@@ -538,12 +670,20 @@ async fn update_replica(engine: &HexDBEngine, config: &UpdatesConfig, hex: &Peer
             return Ok(());
         }
         if Instant::now() > deadline {
-            anyhow::bail!("it didn't come back on HexDB {} and catch up within 15 minutes", target);
+            anyhow::bail!("it didn't come back on HexDB {} and catch up {}", target, if mover == Mover::Manual { "within a day" } else { "within 15 minutes" });
         }
     }
 }
 
 async fn update_self(engine: &HexDBEngine, config: &UpdatesConfig, me: &PeerHex, target: &str) -> anyhow::Result<()> {
+    let mover = mover_for(engine, config, me);
+    if mover == Mover::Manual {
+        // Every other hex runs the release; the Overseer is last and an operator moves it.
+        set_step(&me.id, "waiting for an operator");
+        warn!("⬆️  This hex ({}) needs a manual update to HexDB {}: {}", me.name, target, manual_command(me, target));
+        engine.audit("system", "update.manual", &me.name, serde_json::json!({ "version": target, "command": manual_command(me, target) })).await;
+        return Ok(());
+    }
     if engine.peers.lock().await.iter().any(|p| p.status == "active" && engine.in_my_group(&p.hex.id)) {
         set_step(&me.id, "handing over");
         step_down(engine).await?;
@@ -551,9 +691,12 @@ async fn update_self(engine: &HexDBEngine, config: &UpdatesConfig, me: &PeerHex,
     set_step(&me.id, "updating");
     info!("⬆️  Updating this hex ({}) to HexDB {}; it restarts on the new release.", me.name, target);
     engine.audit("system", "update.hex", &me.name, serde_json::json!({ "version": target, "self": true })).await;
-    // Replacing the machine ends this process; every other hex already runs
-    // the new release, so the rollout is complete once the request is made.
-    control(engine, config, Some(&me.machine_id)).await?;
+    // Replacing the machine (or the binaries) ends this process; every other hex already
+    // runs the new release, so the rollout is complete once the request is made.
+    match mover {
+        Mover::Binary => crate::self_update::update_this_hex(engine, target).await?,
+        other => move_hex(engine, config, me, target, other).await?,
+    }
     set_step(&me.id, "done");
     Ok(())
 }

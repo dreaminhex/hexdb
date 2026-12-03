@@ -36,6 +36,7 @@ pub mod digest;
 pub mod email_layout;
 pub mod geoip;
 pub mod release_sig;
+pub mod self_update;
 pub mod mfa;
 pub mod settings;
 pub mod lattice_config;

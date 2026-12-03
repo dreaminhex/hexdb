@@ -316,7 +316,7 @@ export interface Rollout {
   started_by: string
   started: number
   finished: number | null
-  steps: { hex: string; id: string; from: string; state: "waiting" | "updating" | "handing over" | "done" | "failed" }[]
+  steps: { hex: string; id: string; from: string; state: "waiting" | "updating" | "waiting for an operator" | "handing over" | "done" | "failed"; method?: string; command?: string }[]
   error: string | null
 }
 
@@ -326,6 +326,10 @@ export interface Updates {
   hosted: boolean
   /** What the hosting service would install (hosted lattices). */
   offer: { version: string; image?: string } | { error: string } | null
+  /** The release a rollout would install. */
+  target?: string | null
+  /** How each hex would be moved (from the Overseer). */
+  plan?: { hex: string; version: string; needs_update: boolean; method: "hosted" | "fly" | "binary" | "manual"; runs_as: string; command?: string | null }[] | null
   rollout: Rollout | null
 }
 

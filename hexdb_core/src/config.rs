@@ -661,6 +661,11 @@ pub struct UpdatesConfig {
     /// Email administrators once when a newer release is out (needs outbound email).
     #[serde(default = "default_true")]
     pub notify: bool,
+    /// Let a rolling update replace this hex's binaries and restart it (a binary under
+    /// systemd, the Windows service or `hexdb supervise`). Off for operators who deploy
+    /// through their own pipelines.
+    #[serde(default = "default_true")]
+    pub self_update: bool,
     /// Ask `url` for the newest release a minute after starting, then daily.
     #[serde(default = "default_true")]
     pub check: bool,
@@ -689,7 +694,7 @@ fn default_updates_url() -> String {
 
 impl Default for UpdatesConfig {
     fn default() -> Self {
-        UpdatesConfig { check: true, notify: true, url: default_updates_url(), control_url: String::new(), control_token: String::new() }
+        UpdatesConfig { check: true, notify: true, self_update: true, url: default_updates_url(), control_url: String::new(), control_token: String::new() }
     }
 }
 

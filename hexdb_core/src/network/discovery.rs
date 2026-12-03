@@ -135,6 +135,9 @@ pub struct PeerHex {
     /// The Fly.io Machine the hex runs on (`FLY_MACHINE_ID`), for hosted rolling updates.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub machine_id: String,
+    /// How it can be moved to another release (see `crate::updates::local_update_method`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub update_method: String,
     /// Where the hex runs (`identity.region`, or Fly.io's region).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub region: String,
@@ -301,6 +304,7 @@ pub async fn local_identity(engine: &HexDBEngine) -> PeerHex {
         slices_held,
         replication_source,
         machine_id: crate::updates::machine_id(),
+        update_method: crate::updates::local_update_method().into(),
         region: config.identity.effective_region(),
         knows: sees(&engine.peers.lock().await),
         lag_ms: replication.2,
@@ -1089,6 +1093,7 @@ mod tests {
             slices_held: crate::slicing::ALL_SLICES,
             replication_source: String::new(),
             machine_id: String::new(),
+            update_method: String::new(),
             region: String::new(),
             knows: Vec::new(),
             lag_ms: None,

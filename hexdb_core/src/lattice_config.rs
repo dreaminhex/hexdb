@@ -160,6 +160,8 @@ pub const CONFIG: &[ConfigDef] = &[
     def("security.review.enabled", ConfigKind::Boolean, "false", "Have the AI review the audit trail for signs of attack or misuse every security.review.interval_hours, and email administrators (and send the alert channels) what it finds of security.review.notify_severity or worse."),
     def("security.review.interval_hours", ConfigKind::Integer { min: 1, max: 24 }, "24", "Hours between security reviews; each covers the time since the last."),
     text("security.review.recipients", "Addresses security reviews are emailed to, separated by commas. Empty: every administrator with an email address."),
+    secret("updates.fly_token", "A Fly.io deploy token for this lattice's app (fly tokens create deploy): the rolling update moves each Fly Machine to the new release's image."),
+    text("updates.image", "The image a Fly Machine is moved to, without a tag (empty: ghcr.io/dreaminhex/hexdb). The release's version is the tag."),
     def("security.digest.enabled", ConfigKind::Boolean, "false", "Email administrators a summary of the last 24 hours every day: sign-ins with where and what from, failures, administrative changes, deletes, reads, and the audit trail's integrity. Needs outbound email (email.*)."),
     def("security.digest.hour", ConfigKind::Integer { min: 0, max: 23 }, "7", "The hour (UTC) the daily digest is sent."),
     text("security.digest.recipients", "Who gets the daily digest: email addresses, comma-separated (empty: every administrator with an email address)."),
