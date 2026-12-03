@@ -44,7 +44,15 @@ Administrators, with the password again (as for other dangerous actions), audite
 
 ## Decided (the user, 2026-12-03)
 
-- **No automatic updates.** Administrators are emailed and press Update; nothing changes without a person deciding.
+- **No automatic updates, except emergency fixes.** Administrators are emailed and press Update for ordinary releases. A release marked as an emergency (a critical vulnerability being exploited, or data at risk) rolls out on its own (the user, 2026-12-03: "If there's an emergency fix, like a critical vulnerability we find out about, we need to automatically patch").
+
+## Emergency releases
+
+- **Marking one.** Each release has a signed manifest, `release.json` (version, `emergency: true|false`, a one-line reason, the oldest version it can update from), signed with the release key along with `SHA256SUMS`. Only a signed manifest can mark a release as an emergency, so whoever controls a download mirror or `updates.url` can't trigger a rollout.
+- **What a lattice does.** The Overseer emails administrators at once ("an emergency update starts in 30 minutes"), waits 30 minutes (`updates.emergency_delay_minutes`), then runs the same rolling update an administrator would start: one hex at a time, each waited on until it's healthy and caught up, the Overseer last, a failing hex rolled back and the rollout stopped. When it's done (or stopped), another email. Every step is audited (`update.emergency`).
+- **Where it can't.** A hex that can't move itself (Docker, Kubernetes) can't be patched automatically: the email says so, names those hexes, and gives each its command, and the dashboard shows a red banner until they're updated.
+- **Opting out.** `updates.emergency_auto = true` by default; an operator whose own pipeline deploys can turn it off and still gets the emails.
+- **Releasing one.** The release workflow marks a release an emergency when its tag's release notes start with `EMERGENCY:` and the person tagging confirms it in the workflow's inputs; patches go out as x.y.Z from the release's previous tag, as 2.4.6 and 2.4.7 were.
 - **A release signing key.** An Ed25519 (minisign) key: the private half as a GitHub Actions secret, plus an offline copy the user keeps; the public half built into HexDB.
 - **The playground and Atmosfall move to the plain image**, their per-region settings in each machine's environment, so both update from their admin UI like any lattice.
 
