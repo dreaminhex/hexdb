@@ -1,0 +1,48 @@
+# Verified recovery (2.8, step 8)
+
+Status: design, 2026-12-03. A backup nobody has restored is a hope, not a backup. HexDB checks what it ships and what it copies, but nothing today proves that a backup folder or a point-in-time history actually comes back as a working lattice with the data in it. This adds a verify command and a scheduled restore drill that does exactly that, and alerts when one doesn't restore.
+
+## What exists
+
+- **Backups** (`engine::backup`): a consistent copy of the data folder at one sequence number, SSTables hard-linked, WAL segments and metadata copied, packs linked or copied, `backup.json` describing it. Restoring is starting a hex on the folder.
+- **Point-in-time restore** (`restore.rs`, `hexdb restore`): rebuilds a folder from a shipped history, checking every file against the sealed base index, the segment chain and the proven moment, in a staging folder renamed into place only when everything checked out.
+- Startup recovery verifies every SSTable index chunk and refuses records it can't decrypt.
+
+What's missing is the last step: opening the result and reading it.
+
+## The check
+
+One function, `verify_restored(folder, keys, expect) -> VerifyReport`, used by the command and the drill:
+
+1. **Work on a copy, never the original.** Recovery writes (it replays the WAL, flushes, may compact, gives the catalog a new history ID). For a backup, the check builds a scratch folder beside it: SSTables and sealed packs hard-linked (immutable, so a link costs nothing and compaction in the copy only removes the link), everything else copied. A point-in-time restore already produces a fresh folder, which is the scratch folder.
+2. **Open it as an engine, offline.** `HexDBEngine::open` with a config whose storage path is the scratch folder, no network, no shipping, no schedules, triggers, plugins or email, the lattice's own keys. This runs the real recovery path, the same code a restore runs in anger.
+3. **Read everything.** For every tessellation: every document read through the normal read path (decrypt, fragment hashes, parse), counted; every index rebuilt from the documents and compared to the loaded one; for files tessellations, every chunk a file references is present and its hash matches.
+4. **Compare with what it should hold.**
+   - Backups: `backup.json` gains `documents` (per-tessellation counts at the backup's sequence, taken under the same lock that fixes the sequence) and `chunks`. The restored counts must match exactly. Backups made before 2.8 have no counts: the report says the comparison was skipped.
+   - Point-in-time histories: the restored hex's last applied sequence must equal the end of the segment chain (or the cut point), and the shipped state gains per-tessellation counts with each base, so the base part is compared exactly; what the WAL replays on top is checked by sequence only.
+5. **Clean up.** The scratch folder is deleted whatever the outcome. The report keeps timings, counts per tessellation, and the first errors (at most 20, with tessellation and document ID, never document contents).
+
+## The command
+
+`hexdb verify-backup <folder>` for a backup folder, and `hexdb restore ... --verify` (restore, then check the result in place, keeping it) or `hexdb restore ... --check` (into a temporary folder, check, delete) for a history. Exit code 0 only when everything matched. The keys come from the config, as for `hexdb restore`.
+
+## The drill
+
+- **What and when.** `backup.drill.every_days` (default 7; 0 turns it off). Each drill checks the newest backup in `storage.backup_path`, if there is one, and the point-in-time history at its latest proven moment, if shipping is configured.
+- **Where.** The Overseer chooses and asks one hex to run it: a Replicant first, then a Harvester, and the Overseer only in a single-hex lattice, so a drill doesn't take CPU and I/O from the hex taking writes. A sliced replica checks only a backup that covers the whole lattice; for the history it needs enough disk.
+- **Disk.** Before starting, the hex checks free space: a backup drill needs the size of the non-SSTable files (SSTables are linked); a history drill needs the history's size. Below that plus 10% headroom it doesn't start, records `backup.drill_skipped` with the reason, and the dashboard says so. A skipped drill is not a failed one, but three skipped in a row alert like a failure, because an unverifiable backup is the thing this is here to catch.
+- **Cost.** A history drill downloads the whole history from the store once a week. The Configuration page says so next to the setting (egress is the customer's bill on their bucket).
+- **Outcome.** Audited as `backup.verified` or `backup.verify_failed` with the report. A failure alerts through the alert channels and emails administrators (as the security review does), naming what failed. The dashboard's Backups card shows the last drill: when, what, and the result.
+- **API.** `GET /backups/drill` (last report, next run) and `POST /backups/drill` (run now), for administrators and the `maintenance` permission.
+
+## Not in this step
+
+- Restoring onto a separate machine (a drill runs on a hex of the lattice). Customers who want that run `hexdb verify-backup` there.
+- Comparing the point-in-time WAL tail document by document: it would need the live hex's counts at an arbitrary past sequence.
+
+## Order of work
+
+1. `backup.json` counts and the shipped base counts.
+2. `verify_restored` and `hexdb verify-backup`, `hexdb restore --verify/--check`, with tests that corrupt a backup (a flipped byte in an SSTable, a missing pack, a removed WAL segment, a missing document) and see each caught.
+3. The drill: scheduling on the Overseer, running on the chosen hex, disk check, audit, alerts, email.
+4. The dashboard card and the Configuration entry; MANUAL.md.
