@@ -30,6 +30,7 @@ const TessellationsPage = lazy(() => import("@/pages/tessellations").then((m) =>
 const UpdatesPage = lazy(() => import("@/pages/updates").then((m) => ({ default: m.UpdatesPage })))
 const UsersPage = lazy(() => import("@/pages/users").then((m) => ({ default: m.UsersPage })))
 const QueriesPage = lazy(() => import("@/pages/queries").then((m) => ({ default: m.QueriesPage })))
+const QueryPerformancePage = lazy(() => import("@/pages/query-performance").then((m) => ({ default: m.QueryPerformancePage })))
 const DocumentsPage = lazy(() => import("@/pages/documents").then((m) => ({ default: m.DocumentsPage })))
 const QueuesPage = lazy(() => import("@/pages/queues").then((m) => ({ default: m.QueuesPage })))
 const SchemasPage = lazy(() => import("@/pages/schemas").then((m) => ({ default: m.SchemasPage })))
@@ -47,6 +48,7 @@ interface Page {
 const PAGES: Record<string, Page> = {
   "/": { title: "Overview", element: OverviewPage, requires: "status" },
   "/queries": { title: "Query Console", element: QueriesPage },
+  "/queries/performance": { title: "Query Performance", element: QueryPerformancePage },
   "/ask": { title: "Ask", element: AskPage, requires: "chat" },
   "/tessellations": { title: "Tessellations", element: TessellationsPage },
   "/schemas": { title: "Schemas", element: SchemasPage },

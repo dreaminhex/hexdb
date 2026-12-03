@@ -9,6 +9,7 @@ import {
   IconChevronDown,
   IconExternalLink,
   IconHistory,
+  IconListTree,
   IconLoader2,
   IconPlayerPlayFilled,
   IconSparkles,
@@ -31,6 +32,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { DocumentTable } from "@/components/document-table"
+import { QueryPlan } from "@/components/query-plan"
 import { toTable, type TableData } from "@/lib/doc-table"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { executeGraphQL, fetchSchema, GRAPHQL_ENDPOINT, type GraphQLResult } from "@/lib/graphql"
@@ -150,7 +152,7 @@ export function QueriesPage() {
   const setVariables = useCallback((value: string) => setDocs((d) => ({ ...d, [lang]: { ...d[lang], variables: value } })), [lang])
 
   const [inputTab, setInputTab] = useState<"query" | "variables">("query")
-  const [resultTab, setResultTab] = useState<"json" | "table">("json")
+  const [resultTab, setResultTab] = useState<"json" | "table" | "plan">("json")
   const [history, setHistory] = useState<HistoryEntry[]>(() => load(HISTORY_KEY, []))
   const [schema, setSchema] = useState<GraphQLSchema | null>(null)
   const [schemaError, setSchemaError] = useState<string | null>(null)
@@ -201,7 +203,8 @@ export function QueriesPage() {
   )
   const jsonExtensions = useMemo<Extension[]>(() => [json()], [])
 
-  const run = useCallback(async () => {
+  /** `explain`: run the SQL statement as EXPLAIN ANALYZE and show its plan. */
+  const run = useCallback(async (explain = false) => {
     let parsedVariables: unknown = lang === "sql" ? [] : {}
     if (variables.trim()) {
       try {
@@ -226,13 +229,15 @@ export function QueriesPage() {
     setRunning(true)
     let response: GraphQLResult
     if (lang === "sql") {
-      response = await executeSql(query, parsedVariables as unknown[])
+      response = await executeSql(explain ? `EXPLAIN ANALYZE ${query}` : query, parsedVariables as unknown[])
     } else {
       const names = operationNames(query)
       response = await executeGraphQL(query, parsedVariables as Record<string, unknown>, names.length > 1 ? names[0] || undefined : undefined)
     }
     setRunning(false)
     setResult({ lang, response })
+    if (explain && response.data) setResultTab("plan")
+    else setResultTab((tab) => (tab === "plan" ? "json" : tab))
 
     const entry: HistoryEntry = { lang, query, variables, at: Date.now() }
     setHistory((previous) => {
@@ -294,6 +299,7 @@ export function QueriesPage() {
   const multipleOperations = lang === "graphql" && operationNames(query).length > 1
   const sqlTranslated = result?.lang === "sql" ? (result.response.data as SqlResult | undefined)?.translated : undefined
   const sqlNext = result?.lang === "sql" ? (result.response.data as SqlResult | undefined)?.next : undefined
+  const sqlPlan = result?.lang === "sql" ? (result.response.data as SqlResult | undefined) : undefined
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-4 lg:p-6">
@@ -403,7 +409,19 @@ export function QueriesPage() {
               </Button>
             </>
           )}
-          <Button size="sm" onClick={run} disabled={running}>
+          {lang === "sql" && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => run(true)}
+              disabled={running}
+              title="EXPLAIN ANALYZE: runs the statement and shows each step's rows and time"
+            >
+              <IconListTree />
+              Explain
+            </Button>
+          )}
+          <Button size="sm" onClick={() => run()} disabled={running}>
             {running ? <IconLoader2 className="animate-spin" /> : <IconPlayerPlayFilled />}
             Run
             <kbd className="bg-primary-foreground/15 ml-1 hidden rounded px-1.5 font-mono text-[10px] sm:inline">
@@ -432,7 +450,7 @@ export function QueriesPage() {
                 value={query}
                 onChange={setQuery}
                 extensions={queryExtensions}
-                onRun={run}
+                onRun={() => run()}
                 aria-label={lang === "sql" ? "SQL statement" : "GraphQL query"}
                 placeholder={lang === "sql" ? "SELECT * FROM orders LIMIT 25" : "Write a GraphQL query…"}
               />
@@ -442,7 +460,7 @@ export function QueriesPage() {
                 value={variables}
                 onChange={setVariables}
                 extensions={jsonExtensions}
-                onRun={run}
+                onRun={() => run()}
                 aria-label={lang === "sql" ? "SQL parameters (JSON array)" : "Query variables (JSON)"}
                 placeholder={lang === "sql" ? '[ "paid", 100 ]' : "{ }"}
               />
@@ -458,7 +476,7 @@ export function QueriesPage() {
 
         <Card className="flex h-[65svh] min-h-[22rem] flex-col gap-0 overflow-hidden py-0 xl:h-full">
           <CardHeader className="flex flex-row items-center justify-between border-b px-4 py-2 [.border-b]:pb-2">
-            <Tabs value={resultTab} onValueChange={(v) => setResultTab(v as "json" | "table")}>
+            <Tabs value={resultTab} onValueChange={(v) => setResultTab(v as "json" | "table" | "plan")}>
               <TabsList>
                 <TabsTrigger value="json">
                   <IconBraces />
@@ -468,6 +486,12 @@ export function QueriesPage() {
                   <IconTable />
                   Table
                 </TabsTrigger>
+                {sqlPlan?.plan && (
+                  <TabsTrigger value="plan">
+                    <IconListTree />
+                    Plan
+                  </TabsTrigger>
+                )}
               </TabsList>
             </Tabs>
             {response && (
@@ -520,6 +544,8 @@ export function QueriesPage() {
                     : "GraphQL reads and writes, with variables from the Variables tab."}
                 </p>
               </div>
+            ) : resultTab === "plan" && sqlPlan?.plan ? (
+              <QueryPlan plan={sqlPlan.plan} analyzed={sqlPlan.analyze === true} />
             ) : resultTab === "table" && table ? (
               <div className="flex h-full flex-col">
                 <div className="text-muted-foreground border-b px-4 py-1.5 font-mono text-xs">

@@ -1283,6 +1283,38 @@ export interface SqlColumn {
   source?: "id" | "schema" | "sample"
 }
 
+/** One operator of a query plan (EXPLAIN). */
+export interface PlanNode {
+  op: string
+  detail?: string
+  /** Rows the planner expected: what the indexes leave to read, or every document. */
+  estimated_rows?: number
+  /** Rows it produced, summed over loops (absent when the statement didn't run). */
+  rows?: number
+  /** Time in it and below it, in milliseconds. */
+  millis?: number
+  /** Times it ran (absent: once). */
+  loops?: number
+  indexes?: string[]
+  /** Documents a read looked at. */
+  documents_read?: number
+  children?: PlanNode[]
+}
+
+/** A query shape and what it has cost this hex (GET /queries/shapes). */
+export interface QueryShape {
+  tessellation: string
+  description: string
+  count: number
+  total_millis: number
+  avg_millis: number
+  max_millis: number
+  avg_scanned: number
+  avg_returned: number
+  indexes: string[]
+  last_seen: number
+}
+
 export interface SqlResult {
   columns: SqlColumn[]
   rows: unknown[][]
@@ -1294,6 +1326,10 @@ export interface SqlResult {
   rows_affected?: number
   /** DELETE: the delete's summary (its batch, to restore it, and the cascade). */
   delete?: { batch?: string; dry_run: boolean; matched: number; total: number; deleted: Record<string, number> }
+  /** EXPLAIN: the operator tree (with actual rows and times after EXPLAIN ANALYZE). */
+  plan?: PlanNode
+  /** EXPLAIN: true when the statement ran (EXPLAIN ANALYZE). */
+  analyze?: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -1527,6 +1563,7 @@ export const api = {
   deleteSchedule: (name: string) => request<void>("DELETE", `/schedules/${enc(name)}`),
   runSchedule: (name: string) => request<{ result: unknown }>("POST", `/schedules/${enc(name)}/run`),
   sql: (query: SqlRequest) => request<SqlResult>("POST", "/sql", query),
+  queryShapes: (limit = 50) => request<{ hex: string; shapes: QueryShape[] }>("GET", `/queries/shapes?limit=${limit}`),
   sqlTables: () => request<{ tables: { name: string }[] }>("GET", "/sql/tables").then((r) => r.tables.map((t) => t.name)),
   sqlColumns: (table: string) => request<{ table: string; columns: SqlColumn[] }>("GET", `/sql/columns?table=${enc(table)}`).then((r) => r.columns),
   createRole: (role: RoleInput) => request<Role>("POST", "/roles", role),

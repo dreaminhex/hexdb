@@ -687,7 +687,7 @@ curl -G http://localhost:7700/articles/count --data-urlencode 'filter={"publishe
 - `total=false` (query string) or `"total": false` (body) skips counting every match: `total` is `null`, and a filtered or sorted query stops reading once its page is full. Use it for large tessellations when you only need the page.
 - Without `sort`, results come in ID order (creation order), and `next` goes in `after` for the next page. This cursor paging is stable under concurrent writes.
 - With `sort`, page with `offset`. `sort` is `"-views,title"` (a leading `-` means descending, `+` ascending), the same as SQL writes it (`"views desc, title asc"`, with field names optionally in quotes or backticks), or an array of `{field, descending}`.
-- Responses include `plan`: `{"indexes": [...], "scanned": n, "index_entries": m}` shows which indexes were used, how many documents were examined, and how many index entries were looked at to find them (candidates from the indexes, or entries walked in sort order; 0 without an index).
+- Responses include `plan`: `{"indexes": [...], "scanned": n, "index_entries": m, "path", "estimated_rows", "millis"}` shows which indexes were used, how many documents were examined, and how many index entries were looked at to find them (candidates from the indexes, or entries walked in sort order; 0 without an index). `path` says how the query was answered (`id order`, `index lookup`, `index order`, `full scan` or `vector index`), `estimated_rows` how many matches the same query shape has averaged on this hex (null the first time), and `millis` the time it took. On a split lattice, `plan` lists each partition's own `plan`, rows and time (`partitions`), and the time of the whole fan-out.
 
 ### How a query runs
 
@@ -927,6 +927,28 @@ Notes:
   - Filtering, grouping or sorting by a hidden field is refused with 403, as in the REST API.
 - **Replicas.** `POST /sql` is a read, so a replica answers it itself instead of forwarding it to the Overseer.
 
+### EXPLAIN
+
+`EXPLAIN SELECT ...` shows what a statement would read, without running it: each read with the filter pushed into it, the indexes it would use, and the rows those leave to read (every document without an index). `EXPLAIN ANALYZE SELECT ...` (or `EXPLAIN (ANALYZE) ...`) runs the statement and shows every step with the rows it produced and its time:
+
+```bash
+curl -X POST http://localhost:7700/sql -H "Content-Type: application/json"   -d '{"sql": "EXPLAIN ANALYZE SELECT c.name, SUM(p.total) FROM customers c JOIN purchases p ON p.customer = c.code GROUP BY c.name"}'
+```
+
+```
+Query  (rows=2, time=1.912 ms)
+  -> Inner join hash on 1 key(s)  (rows=3, time=0.064 ms)
+    -> Scan customers (full scan)  (estimated rows=3, rows=3, time=0.512 ms, documents read=3)
+    -> Scan purchases (full scan)  (estimated rows=4, rows=4, time=0.488 ms, documents read=4)
+  -> Aggregate 1 key(s), 1 aggregate(s)  (rows=2, time=0.081 ms)
+```
+
+- The answer has one `QUERY PLAN` column with a line per step, so SQL clients and the JDBC and ODBC drivers show it as text, and a `plan` field with the same steps as a tree: `op`, `detail`, `estimated_rows`, `rows`, `millis`, `loops`, `indexes`, `documents_read` and `children`.
+- Steps are listed in the order they run, each under the step that uses its rows. The reads come first, so a scan's time is its read and a join's time is the join alone; other steps' time includes the steps under them. A step that runs more than once, such as a correlated subquery, is shown once with `loops` and its rows and time summed.
+- A statement the translation answers (one tessellation, no join) shows one read: its `path`, the documents read and the rows returned, for its first page.
+- EXPLAIN works with SELECT statements, needs the same read permissions, and is answered by the hex it's sent to.
+- The Queries page in the admin UI has an Explain button that runs EXPLAIN ANALYZE and shows the plan as a table, marking steps whose rows are ten times off the estimate.
+
 ### Deleting with SQL
 
 `DELETE FROM orders WHERE status = ? AND placed_at < ?` runs as [`POST /orders/_delete`](#deleting) would: one atomic delete batch, with what [cascades](#parent-links-and-cascading-deletes) from it, audited as `data.delete.filter` (with `"sql": true`) and restorable from the Deletes page or `POST /deletes/{batch}/restore`. It needs the same permission (`write`, or `delete` on a files tessellation), and the caller's row filters apply.
@@ -1108,6 +1130,8 @@ The rule-based suggestions are:
 - Dropping indexes no query has used. Unused indexes still cost write time.
 
 Small tessellations get no index suggestions, because scanning them is already cheap.
+
+`GET /queries/shapes?limit=50` lists the shapes that cost this hex the most time, across the tessellations the caller manages: each shape's description, how often it ran, its total, average and slowest time, documents read and returned per run, and the indexes it used. Each hex records the queries it answers, for 30 days. The admin UI shows it on the Query Performance page.
 
 With `?ai=true` and an AI provider configured (see [AI](#ai)), HexDB also asks the model for a second opinion and returns its suggestions separately (`source: "ai"`). It sends:
 - the query shapes;

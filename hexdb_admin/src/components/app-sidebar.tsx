@@ -1,6 +1,7 @@
 import * as React from "react"
 import {
   IconBrandGoogleBigQuery,
+  IconGauge,
   IconCircleArrowUp,
   IconDashboard,
   IconFileCode2,
@@ -63,6 +64,7 @@ const SECTIONS: { label?: string; items: NavItem[] }[] = [
     items: [
       { title: "Dashboard", route: "/", icon: IconDashboard, requires: "status" },
       { title: "Queries", route: "/queries", icon: IconBrandGoogleBigQuery },
+      { title: "Query Performance", route: "/queries/performance", icon: IconGauge },
       { title: "Ask", route: "/ask", icon: IconMessageChatbot, requires: "chat" },
     ],
   },
