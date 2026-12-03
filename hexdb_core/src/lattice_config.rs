@@ -137,6 +137,7 @@ pub const CONFIG: &[ConfigDef] = &[
     def("backup.continuous.retention_days", ConfigKind::Integer { min: 1, max: 3650 }, "7", "How far back a restore can go, in days."),
     def("backup.continuous.base_hours", ConfigKind::Integer { min: 1, max: 720 }, "24", "How often a base backup is shipped, in hours."),
     def("backup.continuous.max_lag_seconds", ConfigKind::Integer { min: 10, max: 3600 }, "60", "Most seconds acknowledged writes wait before they're shipped (the WAL is rotated to ship them)."),
+    def("backup.drill.every_days", ConfigKind::Integer { min: 0, max: 365 }, "7", "How often each hex proves its newest backup restores: it opens a copy as a hex, offline and at low priority, reads everything back, and alerts if anything is missing (0: off). The copy needs disk space for everything but the SSTables, which are linked."),
     def("files.scanning", ConfigKind::Boolean, "true", "Scan uploaded files for malware before they're stored, and stored files again when signatures change. Off: uploads are stored unscanned. Each hex's files.scan settings choose the scanners."),
     def("sharing.enabled", ConfigKind::Boolean, "true", "Let users with the share permission make sharing links to files and folders for people without an account."),
     def("sharing.default_days", ConfigKind::Integer { min: 0, max: 3650 }, "7", "Days a new link lasts when its maker doesn't say (0: no expiry, if sharing.max_days allows it)."),

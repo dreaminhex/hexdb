@@ -298,6 +298,24 @@ pub fn spawn_audit_verify_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Rec
     });
 }
 
+/// Prove this hex's newest backup restores, when a drill is due (see `crate::drill`).
+pub fn spawn_drill_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {
+    supervise_background("restore drill", shutdown_rx.clone(), move || {
+        let (engine, mut shutdown_rx) = (engine.clone(), shutdown_rx.clone());
+        async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(crate::drill::CHECK_EVERY) => {}
+                }
+                if let Err(e) = engine.run_drill(false).await {
+                    warn!("⚠️ The restore drill couldn't run: {:#}", e);
+                }
+            }
+        }
+    });
+}
+
 /// Ship new audit events to the write-once archive every 5 minutes, when it's configured
 /// (see `crate::audit_archive`).
 pub fn spawn_audit_archive_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {

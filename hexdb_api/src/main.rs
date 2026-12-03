@@ -38,6 +38,10 @@ fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some(hexdb_core::sandbox::EXEC_ARG) {
         hexdb_core::sandbox::launcher_main();
     }
+    // A restore drill's check (crate::drill): its own process, at low priority.
+    if std::env::args().nth(1).as_deref() == Some(hexdb_core::drill::VERIFY_ARG) {
+        hexdb_core::drill::verify_worker_main();
+    }
     #[cfg(windows)]
     if std::env::args().any(|a| a == service::SERVICE_ARG) {
         return service::run();
@@ -426,6 +430,7 @@ async fn server() -> anyhow::Result<()> {
     }
     hexdb_core::tasks::spawn_key_check_task(engine.clone(), stop_tx.clone(), shutdown_rx.clone());
     hexdb_core::tasks::spawn_audit_verify_task(engine.clone(), shutdown_rx.clone());
+    hexdb_core::tasks::spawn_drill_task(engine.clone(), shutdown_rx.clone());
     hexdb_core::tasks::spawn_audit_archive_task(engine.clone(), shutdown_rx.clone());
     hexdb_core::tasks::spawn_geoip_task(engine.clone(), shutdown_rx.clone());
     hexdb_core::tasks::spawn_digest_task(engine.clone(), shutdown_rx.clone());

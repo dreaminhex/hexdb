@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 
 /// The outcome of a check.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VerifyReport {
     /// True only when everything matched and read back.
     pub ok: bool,

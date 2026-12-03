@@ -139,6 +139,25 @@ Someone may have removed or edited audit events to hide what they did. Check who
         }
     }
 
+    /// The restore drill found a backup that doesn't restore, or couldn't check one for too long.
+    pub fn restore_drill(engine: &HexDBEngine, record: &crate::drill::DrillRecord, text: &str) -> Alert {
+        let lattice = &engine.config.network.lattice_name;
+        Alert {
+            key: format!("hexdb-restore-drill-{}-{}-{}", lattice, engine.name, record.backup),
+            severity: if record.outcome == "failed" { "critical".into() } else { "high".into() },
+            title: if record.outcome == "failed" {
+                format!("HexDB '{}': backup {} on hex {} doesn't restore", lattice, record.backup, engine.name)
+            } else {
+                format!("HexDB '{}': the backups on hex {} haven't been checked", lattice, engine.name)
+            },
+            text: text.to_string(),
+            link: None,
+            lattice: lattice.clone(),
+            hex: engine.name.clone(),
+            review: json!({ "restore_drill": record }),
+        }
+    }
+
     /// An emergency release is out, and the lattice updates itself (or must be updated now).
     pub fn emergency_release(engine: &HexDBEngine, version: &str, reason: &str, automatic: bool) -> Alert {
         Alert {

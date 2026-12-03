@@ -70,6 +70,7 @@ pub mod objstore;
 pub mod system_follower;
 pub mod sigv4;
 pub mod kms;
+pub mod drill;
 pub mod restore;
 pub mod verify;
 pub mod files;

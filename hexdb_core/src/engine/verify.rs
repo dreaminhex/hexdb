@@ -10,7 +10,7 @@ use crate::hex::DocKey;
 use std::collections::BTreeMap;
 
 /// What reading a restored copy found.
-#[derive(Debug, Default, Clone, serde::Serialize)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ContentCheck {
     /// The newest sequence number recovery reached.
     pub sequence: u64,

@@ -644,6 +644,32 @@ pub async fn continuous_backups(State(engine): Engine, Auth(principal): Auth) ->
     Ok(Json(status).into_response())
 }
 
+/// This hex's restore drill: the last one, whether one is running, and when the next is due.
+pub async fn backup_drill(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    principal.require_action(Action::Maintenance)?;
+    Ok(Json(engine.drill_state()).into_response())
+}
+
+/// Start a restore drill of this hex's newest backup now. It runs in the background
+/// (a copy is opened and read back); `GET /backups/drill` shows the outcome.
+pub async fn run_backup_drill(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    principal.require_action(Action::Maintenance)?;
+    if engine.drill_state().running {
+        return Err(ApiError::new(StatusCode::CONFLICT, "conflict", "A restore drill is already running on this hex."));
+    }
+    if engine.list_backups()?.is_empty() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "no_backup", "This hex has no backup to check (storage.backup_path)."));
+    }
+    engine.audit(&principal.login, "backup.drill_started", &engine.name, json!({})).await;
+    let worker = engine.clone();
+    tokio::spawn(async move {
+        if let Err(e) = worker.run_drill(true).await {
+            tracing::warn!("⚠️ The restore drill couldn't run: {:#}", e);
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))).into_response())
+}
+
 /// Backups in the backup directory, newest first.
 pub async fn list_backups(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_action(Action::Maintenance)?;

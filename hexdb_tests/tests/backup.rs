@@ -108,3 +108,41 @@ fn a_backup_taken_while_running_restores_to_its_point_in_time() -> Result<()> {
     assert_eq!(ids(&restored, "orders")?.len(), orders_at_backup.len() + 1);
     Ok(())
 }
+
+/// The restore drill runs the check in a child process of the server, with the server's own
+/// configuration: a good backup passes, one missing a WAL segment fails.
+#[test]
+fn the_restore_drill_proves_a_backup_and_catches_a_broken_one() -> Result<()> {
+    let server = TestServer::start()?;
+    for i in 0..20 {
+        server.insert("orders", &json!({ "n": i }))?;
+    }
+    let res = server.request(Method::POST, "/backup", Some(&json!({ "name": "drill" })), &[])?;
+    assert_eq!(res.status.as_u16(), 201, "{}", res.body);
+    let path = res.body["path"].as_str().unwrap().to_string();
+
+    let drill = |expect: &str| -> Result<Value> {
+        let started = server.request(Method::POST, "/backups/drill", None, &[])?;
+        assert_eq!(started.status.as_u16(), 202, "{}", started.body);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let state = server.request(Method::GET, "/backups/drill", None, &[])?.body;
+            if state["running"] == false && state["last"]["outcome"] == expect {
+                return Ok(state);
+            }
+            assert!(std::time::Instant::now() < deadline, "no {} drill: {}", expect, state);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    };
+    let ok = drill("ok")?;
+    assert_eq!(ok["last"]["report"]["tessellations"]["orders"], 20, "{}", ok);
+    assert_eq!(ok["last"]["backup"], "drill");
+
+    let wal = fs::read_dir(Path::new(&path).join("wal"))?.flatten().next().expect("a WAL segment").path();
+    fs::remove_file(wal)?;
+    let failed = drill("failed")?;
+    assert!(failed["last"]["reason"].as_str().unwrap().contains("missing"), "{}", failed);
+    let audit = server.request(Method::GET, "/audit?action=backup.verify_failed", None, &[])?;
+    assert!(audit.body.to_string().contains("backup.verify_failed"), "{}", audit.body);
+    Ok(())
+}
