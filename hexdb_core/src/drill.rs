@@ -26,6 +26,9 @@ use tracing::{error, info, warn};
 
 /// The server binary's first argument that makes it a backup check instead of a hex.
 pub const VERIFY_ARG: &str = "--hexdb-verify-backup";
+/// ... or a check of the point-in-time history: restore the newest moment into a scratch folder,
+/// read it back, delete it.
+pub const VERIFY_HISTORY_ARG: &str = "--hexdb-verify-history";
 /// How often the drill looks whether one is due.
 pub const CHECK_EVERY: Duration = Duration::from_secs(3600);
 /// The longest a check may take.
@@ -58,6 +61,16 @@ pub struct DrillState {
     /// The last successful drill.
     pub last_ok: Option<i64>,
     pub skipped_in_row: u32,
+    /// The last drill of the point-in-time history (`backup.drill.history`, off by default).
+    #[serde(default)]
+    pub history: Option<DrillRecord>,
+    #[serde(default)]
+    pub history_last_ok: Option<i64>,
+    /// Whether history drills are on, and whether this hex is the one that runs them.
+    #[serde(default, skip_deserializing)]
+    pub history_enabled: bool,
+    #[serde(default, skip_deserializing)]
+    pub history_here: bool,
     #[serde(default, skip_deserializing)]
     pub running: bool,
     #[serde(default, skip_deserializing)]
@@ -85,8 +98,10 @@ impl HexDBEngine {
     }
 
     /// The drill's record, with whether one is running and when the next is due.
-    pub fn drill_state(&self) -> DrillState {
+    pub async fn drill_state(&self) -> DrillState {
         let mut state = self.load_drill_state();
+        state.history_enabled = self.history_drill_enabled();
+        state.history_here = state.history_enabled && self.runs_history_drill().await;
         state.running = RUNNING.load(Ordering::Acquire);
         state.every_days = self.drill_every_days();
         state.next = self.drill_due_at(&state);
@@ -155,7 +170,7 @@ impl HexDBEngine {
         state.skipped_in_row = 0;
 
         info!("🧪 Restore drill: checking backup {}.", name);
-        match self.verify_in_child(&folder).await {
+        match self.check_in_child(VERIFY_ARG, &folder, serde_json::to_vec(&self.config)?).await {
             Ok(report) if report.ok => {
                 state.last_ok = Some(now);
                 info!("🧪 Restore drill: backup {} restores ({} documents, {} file chunks, {} ms).", name, report.content.documents, report.content.chunks, report.millis);
@@ -191,12 +206,13 @@ impl HexDBEngine {
         }
     }
 
-    /// Run `verify_backup` in a child process of this binary, at low priority.
-    async fn verify_in_child(&self, folder: &Path) -> Result<VerifyReport> {
+    /// Run a check (`arg`: `VERIFY_ARG` or `VERIFY_HISTORY_ARG`) on `folder` in a child process of
+    /// this binary, at low priority, with `input` (the configuration, and the store) on its stdin.
+    async fn check_in_child(&self, arg: &str, folder: &Path, input: Vec<u8>) -> Result<VerifyReport> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let exe = std::env::current_exe().context("can't find this hex's own binary")?;
         let mut child = tokio::process::Command::new(exe)
-            .arg(VERIFY_ARG)
+            .arg(arg)
             .arg(folder)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -204,9 +220,8 @@ impl HexDBEngine {
             .kill_on_drop(true)
             .spawn()
             .context("can't start the check")?;
-        let config = serde_json::to_vec(&self.config)?;
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no pipe to the check"))?;
-        stdin.write_all(&config).await?;
+        stdin.write_all(&input).await?;
         drop(stdin);
         let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let read = async {
@@ -223,6 +238,183 @@ impl HexDBEngine {
         }
         serde_json::from_slice(&stdout).context("the check's report can't be read")
     }
+}
+
+/// What a history check's child gets on stdin: the configuration and where the history is.
+#[derive(Serialize, Deserialize)]
+struct HistoryInput {
+    config: crate::config::HexConfig,
+    endpoint: String,
+    bucket: String,
+    region: String,
+    access_key_id: String,
+    secret_access_key: String,
+    prefix: String,
+}
+
+impl HexDBEngine {
+    /// `backup.drill.history`: off by default, since each drill downloads the whole history.
+    fn history_drill_enabled(&self) -> bool {
+        self.config_value("backup.drill.history").as_bool() == Some(true) && self.continuous_config().is_some() && self.drill_every_days() > 0
+    }
+
+    /// Whether this hex runs the lattice's history drill: the active Replicant with the lowest ID,
+    /// else the Harvester with the lowest ID, else the Overseer. Every hex works it out the same
+    /// way from the lattice it sees, so one runs it and the hex taking writes is spared if it can be.
+    async fn runs_history_drill(&self) -> bool {
+        let mut hexes: Vec<(String, String)> = vec![(self.role().to_string(), self.id.to_string())];
+        for peer in self.peers.lock().await.iter().filter(|p| p.status == "active") {
+            hexes.push((peer.hex.role.clone(), peer.hex.id.to_string()));
+        }
+        let rank = |role: &str| match role.to_ascii_lowercase().as_str() {
+            "replicant" => Some(0),
+            "harvester" => Some(1),
+            "overseer" => Some(2),
+            _ => None,
+        };
+        hexes.into_iter().filter_map(|(role, id)| rank(&role).map(|r| (r, id))).min().is_some_and(|(_, id)| id == self.id.to_string())
+    }
+
+    /// Run the point-in-time history drill if it's on, due, and this hex's to run (or now, when
+    /// `forced`). None when there was nothing to do.
+    pub async fn run_history_drill(&self, forced: bool) -> Result<Option<DrillRecord>> {
+        let Some(store) = self.continuous_config().filter(|_| forced || self.history_drill_enabled()) else {
+            if forced {
+                bail!("Point-in-time restore isn't set up (backup.continuous), so there's no history to check.");
+            }
+            return Ok(None);
+        };
+        let mut state = self.load_drill_state();
+        let now = jiff::Timestamp::now().as_millisecond();
+        let every = self.drill_every_days() as i64;
+        let due = state.history.as_ref().map(|h| h.at + if h.outcome == "skipped" { DAY_MS } else { every * DAY_MS }).unwrap_or(0);
+        if !forced && (now < due || !self.runs_history_drill().await) {
+            return Ok(None);
+        }
+        if RUNNING.swap(true, Ordering::AcqRel) {
+            if forced {
+                return Err(crate::engine::EngineError::Conflict("A restore drill is already running on this hex.".into()).into());
+            }
+            return Ok(None);
+        }
+        let result = self.history_drill(store, &mut state, now).await;
+        RUNNING.store(false, Ordering::Release);
+        let record = result?;
+        state.history = Some(record.clone());
+        self.save_drill_state(&state)?;
+        Ok(Some(record))
+    }
+
+    async fn history_drill(&self, store: crate::engine::continuous::ContinuousConfig, state: &mut DrillState, now: i64) -> Result<DrillRecord> {
+        let source = format!("{}/{}", store.store.bucket, store.prefix);
+        let mut record = DrillRecord { at: now, backup: source.clone(), outcome: "ok".into(), reason: None, report: None };
+        let root = self.backup_dir();
+        std::fs::create_dir_all(&root).with_context(|| format!("can't create {}", root.display()))?;
+        let scratch = root.join(format!(".history-check-{}", ulid::Ulid::generate().to_string().to_ascii_lowercase()));
+
+        // Room for the restored lattice: about the size of this hex's own data.
+        let needed = dir_size(&self.config.storage_dir()).map(|b| b + b / 10).unwrap_or(0);
+        if let Some(free) = free_space(&root).filter(|f| *f < needed) {
+            record.outcome = "skipped".into();
+            record.reason = Some(format!("not enough disk space to restore the history: {} MB free, about {} MB needed", free >> 20, needed >> 20));
+            warn!("⚠️ History drill skipped: {}.", record.reason.as_deref().unwrap_or_default());
+            self.audit("system", "backup.drill_skipped", &source, json!({ "history": true, "reason": record.reason })).await;
+            return Ok(record);
+        }
+
+        info!("🧪 History drill: restoring the newest moment of {} to check it.", source);
+        let input = HistoryInput {
+            config: self.config.clone(),
+            endpoint: store.store.endpoint.clone(),
+            bucket: store.store.bucket.clone(),
+            region: store.store.region.clone(),
+            access_key_id: store.store.access_key_id.clone(),
+            secret_access_key: store.store.secret_access_key.clone(),
+            prefix: store.prefix.clone(),
+        };
+        let result = self.check_in_child(VERIFY_HISTORY_ARG, &scratch, serde_json::to_vec(&input)?).await;
+        let _ = std::fs::remove_dir_all(&scratch);
+        match result {
+            Ok(report) if report.ok => {
+                state.history_last_ok = Some(now);
+                info!("🧪 History drill: {} restores ({} documents, {} ms).", source, report.content.documents, report.millis);
+                record.report = Some(serde_json::to_value(&report)?);
+                self.audit("system", "backup.verified", &source, json!({ "history": true, "documents": report.content.documents, "sequence": report.content.sequence, "millis": report.millis })).await;
+            }
+            Ok(report) => {
+                record.outcome = "failed".into();
+                record.reason = Some(format!("{} problem(s): {}", report.content.failures, report.content.errors.first().cloned().unwrap_or_default()));
+                record.report = Some(serde_json::to_value(&report)?);
+                error!("❌ History drill: {} doesn't restore as it should: {}.", source, record.reason.as_deref().unwrap_or_default());
+                self.audit("system", "backup.verify_failed", &source, json!({ "history": true, "failures": report.content.failures, "errors": report.content.errors })).await;
+                let detail = report.content.errors.iter().map(|e| format!("- {}", e)).collect::<Vec<_>>().join("\n");
+                self.raise_drill(&record, &format!("The history drill restored the newest moment of the point-in-time history in {} and it didn't read back whole ({} problem(s)):\n{}\n\nA point-in-time restore can't be relied on until this is fixed.", source, report.content.failures, detail)).await;
+            }
+            Err(e) => {
+                record.outcome = "failed".into();
+                record.reason = Some(format!("the history couldn't be restored: {:#}", e));
+                error!("❌ History drill: {}.", record.reason.as_deref().unwrap_or_default());
+                self.audit("system", "backup.verify_failed", &source, json!({ "history": true, "error": record.reason })).await;
+                self.raise_drill(&record, &format!("The history drill couldn't restore the point-in-time history in {}: {:#}.", source, e)).await;
+            }
+        }
+        Ok(record)
+    }
+}
+
+/// The history check's child: restore the newest moment into the folder, read it back, delete it.
+pub fn verify_history_worker_main() -> ! {
+    lower_process_priority();
+    let code = match history_worker() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{:#}", e);
+            2
+        }
+    };
+    std::process::exit(code)
+}
+
+fn history_worker() -> Result<()> {
+    use std::io::Read;
+    let folder = std::path::PathBuf::from(std::env::args().nth(2).context("no folder given")?);
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input)?;
+    let input: HistoryInput = serde_json::from_slice(&input).context("the input on stdin can't be read")?;
+    let keys = std::sync::Arc::new(input.config.key_ring()?);
+    let store = crate::objstore::StoreConfig {
+        endpoint: input.endpoint,
+        bucket: input.bucket.clone(),
+        region: input.region,
+        access_key_id: input.access_key_id,
+        secret_access_key: input.secret_access_key,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let report = runtime.block_on(async {
+        let restored = crate::restore::restore(store, &input.prefix, None, &folder, &keys).await?;
+        let when = restored.target.and_then(|t| jiff::Timestamp::from_millisecond(t).ok()).map(|t| t.to_string()).unwrap_or_else(|| "the newest moment".into());
+        crate::verify::verify_restored(&folder, format!("{}/{} at {}", input.bucket, input.prefix, when), &input.config, keys.clone()).await
+    });
+    let _ = std::fs::remove_dir_all(&folder);
+    println!("{}", serde_json::to_string(&report?)?);
+    Ok(())
+}
+
+/// Bytes under a folder.
+fn dir_size(folder: &Path) -> Result<u64> {
+    let mut total = 0;
+    let mut stack = vec![folder.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total += entry.metadata()?.len();
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// The child: read the configuration from stdin, check the backup folder, print the report as

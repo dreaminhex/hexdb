@@ -647,14 +647,34 @@ pub async fn continuous_backups(State(engine): Engine, Auth(principal): Auth) ->
 /// This hex's restore drill: the last one, whether one is running, and when the next is due.
 pub async fn backup_drill(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_action(Action::Maintenance)?;
-    Ok(Json(engine.drill_state()).into_response())
+    Ok(Json(engine.drill_state().await).into_response())
+}
+
+/// Start a drill of the point-in-time history on this hex now: it downloads the whole history
+/// from the store (which its owner pays for), restores the newest moment, and reads it back.
+pub async fn run_history_drill(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    principal.require_action(Action::Maintenance)?;
+    if engine.drill_state().await.running {
+        return Err(ApiError::new(StatusCode::CONFLICT, "conflict", "A restore drill is already running on this hex."));
+    }
+    if engine.continuous_config().is_none() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "not_configured", "Point-in-time restore isn't set up (backup.continuous), so there's no history to check."));
+    }
+    engine.audit(&principal.login, "backup.drill_started", &engine.name, json!({ "history": true })).await;
+    let worker = engine.clone();
+    tokio::spawn(async move {
+        if let Err(e) = worker.run_history_drill(true).await {
+            tracing::warn!("⚠️ The history drill couldn't run: {:#}", e);
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))).into_response())
 }
 
 /// Start a restore drill of this hex's newest backup now. It runs in the background
 /// (a copy is opened and read back); `GET /backups/drill` shows the outcome.
 pub async fn run_backup_drill(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_action(Action::Maintenance)?;
-    if engine.drill_state().running {
+    if engine.drill_state().await.running {
         return Err(ApiError::new(StatusCode::CONFLICT, "conflict", "A restore drill is already running on this hex."));
     }
     if engine.list_backups()?.is_empty() {

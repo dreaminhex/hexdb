@@ -311,6 +311,9 @@ pub fn spawn_drill_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<(
                 if let Err(e) = engine.run_drill(false).await {
                     warn!("⚠️ The restore drill couldn't run: {:#}", e);
                 }
+                if let Err(e) = engine.run_history_drill(false).await {
+                    warn!("⚠️ The history drill couldn't run: {:#}", e);
+                }
             }
         }
     });

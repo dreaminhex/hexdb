@@ -42,6 +42,9 @@ fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some(hexdb_core::drill::VERIFY_ARG) {
         hexdb_core::drill::verify_worker_main();
     }
+    if std::env::args().nth(1).as_deref() == Some(hexdb_core::drill::VERIFY_HISTORY_ARG) {
+        hexdb_core::drill::verify_history_worker_main();
+    }
     #[cfg(windows)]
     if std::env::args().any(|a| a == service::SERVICE_ARG) {
         return service::run();

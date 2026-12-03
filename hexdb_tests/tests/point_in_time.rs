@@ -114,5 +114,20 @@ fn ships_and_restores_to_a_moment() -> Result<()> {
     let (code, _, bytes) = now.get_bytes("/media/_files/second.bin", &[])?;
     assert_eq!(code.as_u16(), 200);
     assert!(bytes == second, "the second file, byte for byte");
+
+    // The history drill restores the newest moment in a child process and reads it back.
+    let started = server.request(Method::POST, "/backups/drill/history", None, &[])?;
+    assert_eq!(started.status.as_u16(), 202, "{}", started.body);
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    let drill = loop {
+        let state = server.request(Method::GET, "/backups/drill", None, &[])?.body;
+        if state["running"] == false && state["history"]["outcome"].is_string() {
+            break state;
+        }
+        assert!(std::time::Instant::now() < deadline, "no history drill: {}", state);
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert_eq!(drill["history"]["outcome"], "ok", "{}", drill);
+    assert_eq!(drill["history"]["report"]["tessellations"]["orders"], 9, "{}", drill);
     Ok(())
 }

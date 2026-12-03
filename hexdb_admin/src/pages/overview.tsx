@@ -493,7 +493,7 @@ function DrillCard() {
   const allowed = has(me, "maintenance")
   const state = usePoll(() => (allowed ? api.backupDrill() : Promise.resolve(null)), 15_000, [allowed])
   const d = state.data
-  if (!d || (!d.last && !d.running)) return null
+  if (!d || (!d.last && !d.history && !d.running && !d.history_here)) return null
   const last = d.last
   const when = (ms?: number | null) => (ms ? new Date(ms).toLocaleString() : "not yet")
   return (
@@ -523,6 +523,16 @@ function DrillCard() {
         </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-2 text-sm">
+        {d.history_enabled && (
+          <p className="flex items-start gap-2 text-xs text-amber-600 dark:text-amber-400">
+            <IconAlertTriangle className="mt-px size-3.5 shrink-0" /> History drills are on: each one downloads the whole point-in-time history from the bucket, and the store bills its owner for that download.
+          </p>
+        )}
+        {d.history?.reason && d.history.outcome !== "ok" && (
+          <p className="flex items-start gap-2 text-amber-600 dark:text-amber-400">
+            <IconAlertTriangle className="mt-0.5 size-4 shrink-0" /> Point-in-time history: {d.history.reason}
+          </p>
+        )}
         {last?.reason && (
           <p className="flex items-start gap-2 text-amber-600 dark:text-amber-400">
             <IconAlertTriangle className="mt-0.5 size-4 shrink-0" /> {last.reason}

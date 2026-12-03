@@ -1198,6 +1198,11 @@ export interface BackupDrill {
   last: { at: number; backup: string; outcome: "ok" | "failed" | "skipped"; reason: string | null; report: unknown } | null
   last_ok: number | null
   skipped_in_row: number
+  history: { at: number; backup: string; outcome: "ok" | "failed" | "skipped"; reason: string | null; report: unknown } | null
+  history_last_ok: number | null
+  history_enabled: boolean
+  /** This hex is the one that runs the lattice's history drill. */
+  history_here: boolean
   running: boolean
   every_days: number
   next: number | null

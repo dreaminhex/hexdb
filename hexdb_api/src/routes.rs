@@ -178,6 +178,7 @@ pub fn app_router(
         .route("/backups", get(list_backups))
         .route("/backups/continuous", get(continuous_backups))
         .route("/backups/drill", get(backup_drill).post(run_backup_drill))
+        .route("/backups/drill/history", post(run_history_drill))
         .route("/compact", post(compact))
         .route("/scrub", post(scrub))
         .route("/shutdown", post(shutdown))

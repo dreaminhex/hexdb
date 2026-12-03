@@ -460,6 +460,12 @@ function HistoryCard({ refreshKey, onRolledBack, readOnly }: { refreshKey: numbe
 
 /** The configuration's groups, in page order. Every setting lands in one: the first whose
  * prefix it starts with, or Other. Settings with a card of their own (`card`) aren't listed. */
+/** Settings that cost money or take something away when turned on, shown under their description. */
+const WARNINGS: Record<string, string> = {
+  "backup.drill.history":
+    "Every history drill downloads the whole point-in-time history from the bucket, and the store bills its owner for that download (egress). With a large history and a weekly drill, that can cost more than storing it.",
+}
+
 const GROUPS: { id: string; title: string; description: string; prefixes: string[] }[] = [
   { id: "email", title: "Email", description: "Outbound email: the daily digest, security reviews, alerts to administrators and release notices are sent through this SMTP server (Resend, SES, Postmark, your own).", prefixes: ["email."] },
   { id: "ai", title: "AI", description: "AI features use this lattice's own provider and key, never anyone else's. Everything is off until you turn it on.", prefixes: ["ai."] },
@@ -578,6 +584,11 @@ export function ConfigurationPage() {
                 <p className="text-muted-foreground text-xs">
                   {def.description} <span className="font-mono">{def.key}</span>
                 </p>
+                {WARNINGS[def.key] && (
+                  <p className="mt-1 flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
+                    <IconAlertTriangle className="mt-px size-3.5 shrink-0" /> {WARNINGS[def.key]}
+                  </p>
+                )}
               </div>
               <div className={cn(def.kind.type !== "set" && "sm:justify-self-end")}>
                 <SettingInput def={def} value={values[def.key]} draft={draft[def.key]} onChange={(v) => setDraft((d) => ({ ...d, [def.key]: v }))} readOnly={readOnly} />
