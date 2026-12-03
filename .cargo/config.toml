@@ -6,5 +6,6 @@ HEXDB_CONFIG = { value = "hexdb_api/hexdb.toml", relative = true }
 
 # Link the C runtime into the Windows binaries, so they run without the Visual
 # C++ Redistributable (missing on clean installs, Windows Sandbox and many servers).
+# LNK4255: openh264's prebuilt library holds objects with the same name; harmless.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/IGNORE:4255"]
