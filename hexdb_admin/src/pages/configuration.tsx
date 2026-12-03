@@ -458,7 +458,36 @@ function HistoryCard({ refreshKey, onRolledBack, readOnly }: { refreshKey: numbe
   )
 }
 
-/** The lattice configuration: AI settings shared by every hex. */
+/** The configuration's groups, in page order. Every setting lands in one: the first whose
+ * prefix it starts with, or Other. Settings with a card of their own (`card`) aren't listed. */
+const GROUPS: { id: string; title: string; description: string; prefixes: string[] }[] = [
+  { id: "email", title: "Email", description: "Outbound email: the daily digest, security reviews, alerts to administrators and release notices are sent through this SMTP server (Resend, SES, Postmark, your own).", prefixes: ["email."] },
+  { id: "ai", title: "AI", description: "AI features use this lattice's own provider and key, never anyone else's. Everything is off until you turn it on.", prefixes: ["ai."] },
+  { id: "review", title: "Security reviews", description: "An AI reads the audit trail on a schedule and reports anything worth a look (the Security reviews page lists them).", prefixes: ["security.review."] },
+  { id: "alerts", title: "Alert channels", description: "Where critical alerts and flagged reviews go besides email: PagerDuty, SMS, chat webhooks, a signed webhook.", prefixes: ["alerts."] },
+  { id: "backup", title: "Point-in-time restore", description: "Continuous shipping to an S3-compatible store, so the lattice can be restored to any moment in the retention window.", prefixes: ["backup."] },
+  { id: "updates", title: "Updates", description: "How rolling updates move Fly.io Machines to a new release (other hexes move themselves or show a command).", prefixes: ["updates."] },
+  { id: "files", title: "Files", description: "Malware scanning of uploads. Which scanners run (ClamAV, YARA rules) is set on each hex, under files.scan.", prefixes: ["files."] },
+  { id: "quotas", title: "Quotas", description: "How much each user may upload. A user's own quota (Users page) comes first; 0 means no limit.", prefixes: ["quotas."] },
+  { id: "sharing", title: "Sharing", description: "Links that give people without an account a file or a folder (users with the share permission make them on the Files page).", prefixes: ["sharing."] },
+  { id: "streams", title: "Streams", description: "Stream processing.", prefixes: ["streams."] },
+  { id: "a2a", title: "A2A", description: "Other AI agents can ask this lattice questions over the Agent2Agent protocol, answered by the chat as the calling user.", prefixes: ["a2a."] },
+  { id: "cors", title: "Cross-origin access", description: "Web apps on other sites that may call the API from a browser, with an API key or bearer token of their own.", prefixes: ["cors."] },
+  {
+    id: "oauth",
+    title: "OAuth",
+    description: "Accept access tokens from your OpenID Connect provider (Entra ID, Auth0, Okta, Keycloak, Google) on every API endpoint. Each token acts as the existing user its claim names; HexDB never creates users from tokens.",
+    prefixes: ["oauth."],
+  },
+]
+
+/** Settings shown by a card of their own, with the words that find the card in a search. */
+const CARDS: { id: string; title: string; prefixes: string[]; words: string }[] = [
+  { id: "archive", title: "Audit archive", prefixes: ["security.audit_archive."], words: "audit archive object lock s3 bucket aws backblaze wasabi security.audit_archive" },
+  { id: "digest", title: "Daily digest", prefixes: ["security.digest."], words: "daily digest email summary recipients security.digest" },
+]
+
+/** The lattice configuration: settings shared by every hex, searchable and grouped. */
 export function ConfigurationPage() {
   const { me } = useAuth()
   // Demo mode lets non-administrators look; only administrators change anything.
@@ -468,6 +497,7 @@ export function ConfigurationPage() {
   const [comment, setComment] = useState("")
   const [busy, setBusy] = useState(false)
   const [historyKey, setHistoryKey] = useState(0)
+  const [search, setSearch] = useState("")
 
   const data = config.data
   const values: Record<string, unknown> = useMemo(() => data?.lattice ?? {}, [data])
@@ -504,11 +534,31 @@ export function ConfigurationPage() {
     }
   }
 
-  const section = (title: string, description: string, prefix: string) => {
-    const defs = (data?.schema ?? []).filter((d) => d.key.startsWith(prefix))
+  const term = search.trim().toLowerCase()
+  const matches = (def: { key: string; description: string }) => !term || def.key.toLowerCase().includes(term) || label(def.key).toLowerCase().includes(term) || def.description.toLowerCase().includes(term)
+  const groups = useMemo(() => {
+    const carded = (key: string) => CARDS.some((c) => c.prefixes.some((p) => key.startsWith(p)))
+    const schema = (data?.schema ?? []).filter((d) => !carded(d.key))
+    const placed = new Set<string>()
+    const out = GROUPS.map((g) => {
+      const defs = schema.filter((d) => !placed.has(d.key) && g.prefixes.some((p) => d.key.startsWith(p)))
+      defs.forEach((d) => placed.add(d.key))
+      return { ...g, defs }
+    })
+    const other = schema.filter((d) => !placed.has(d.key))
+    if (other.length > 0) out.push({ id: "other", title: "Other", description: "Settings without a group of their own yet.", prefixes: [], defs: other })
+    return out.filter((g) => g.defs.length > 0)
+  }, [data])
+  const shown = groups.map((g) => ({ ...g, defs: g.defs.filter(matches) })).filter((g) => g.defs.length > 0)
+  const cardShown = (id: string) => {
+    const card = CARDS.find((c) => c.id === id)
+    return !term || (card ? `${card.title} ${card.words}`.toLowerCase().includes(term) : false)
+  }
+
+  const section = (id: string, title: string, description: string, defs: NonNullable<typeof data>["schema"]) => {
     if (defs.length === 0) return null
     return (
-      <Card className="gap-2">
+      <Card className="scroll-mt-20 gap-2" id={`config-${id}`} key={id}>
         <CardHeader>
           <CardTitle>{title}</CardTitle>
           <CardDescription>{description}</CardDescription>
@@ -571,6 +621,22 @@ export function ConfigurationPage() {
           configuration. Secret values are never shown to anyone.
         </div>
       )}
+      <div className="bg-background/95 sticky top-0 z-10 -mx-1 flex flex-col gap-2 px-1 py-2 backdrop-blur">
+        <Input className="h-9 max-w-md" placeholder="Search settings (e.g. email, backup, alerts.slack)" value={search} onChange={(e) => setSearch(e.target.value)} aria-label="Search settings" />
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          {shown.map((g) => (
+            <a key={g.id} href={`#config-${g.id}`} className="hover:bg-muted rounded-full border px-2.5 py-0.5">
+              {g.title} <span className="text-muted-foreground">{g.defs.length}</span>
+            </a>
+          ))}
+          {CARDS.filter((c) => cardShown(c.id)).map((c) => (
+            <a key={c.id} href={`#config-${c.id}`} className="hover:bg-muted rounded-full border px-2.5 py-0.5">
+              {c.title}
+            </a>
+          ))}
+        </div>
+        {term && shown.length === 0 && !CARDS.some((c) => cardShown(c.id)) && <p className="text-muted-foreground text-sm">No setting matches "{search}".</p>}
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         {!readOnly && (
           <>
@@ -586,23 +652,21 @@ export function ConfigurationPage() {
         )}
       </div>
       <fieldset disabled={readOnly} className="grid min-w-0 gap-4">
-        {section("AI", "AI features use this lattice's own provider and key, never anyone else's. Everything is off until you turn it on.", "ai.")}
-        {section("Quotas", "How much each user may upload. A user's own quota (Users page) comes first; 0 means no limit.", "quotas.")}
-        {section("Files", "Malware scanning of uploads. Which scanners run (ClamAV, YARA rules) is set on each hex, under files.scan.", "files.")}
-        {section("Sharing", "Links that give people without an account a file or a folder (users with the share permission make them on the Files page).", "sharing.")}
-        {section("A2A", "Other AI agents can ask this lattice questions over the Agent2Agent protocol, answered by the chat as the calling user.", "a2a.")}
-        {section("Cross-origin access", "Web apps on other sites that may call the API from a browser, with an API key or bearer token of their own.", "cors.")}
-        {section(
-          "OAuth",
-          "Accept access tokens from your OpenID Connect provider (Entra ID, Auth0, Okta, Keycloak, Google) on every API endpoint. Each token acts as the existing user its claim names; HexDB never creates users from tokens.",
-          "oauth.",
-        )}
+        {shown.map((g) => section(g.id, g.title, g.description, g.defs))}
       </fieldset>
-      <AuditArchiveCard readOnly={readOnly} />
-      <DigestCard readOnly={readOnly} />
-      <AiCard refreshKey={historyKey} readOnly={readOnly} />
-      <AiEstimateCard refreshKey={historyKey} configured={!!data && data.lattice["ai.provider"] !== undefined && data.lattice["ai.provider"] !== "none"} readOnly={readOnly} />
-      {data && <HexesCard config={data} />}
+      {cardShown("archive") && (
+        <div id="config-archive" className="scroll-mt-20">
+          <AuditArchiveCard readOnly={readOnly} />
+        </div>
+      )}
+      {cardShown("digest") && (
+        <div id="config-digest" className="scroll-mt-20">
+          <DigestCard readOnly={readOnly} />
+        </div>
+      )}
+      {!term && <AiCard refreshKey={historyKey} readOnly={readOnly} />}
+      {!term && <AiEstimateCard refreshKey={historyKey} configured={!!data && data.lattice["ai.provider"] !== undefined && data.lattice["ai.provider"] !== "none"} readOnly={readOnly} />}
+      {!term && data && <HexesCard config={data} />}
       <HistoryCard
         readOnly={readOnly}
         refreshKey={historyKey}
