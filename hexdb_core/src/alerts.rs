@@ -139,6 +139,20 @@ Someone may have removed or edited audit events to hide what they did. Check who
         }
     }
 
+    /// An emergency release is out, and the lattice updates itself (or must be updated now).
+    pub fn emergency_release(engine: &HexDBEngine, version: &str, reason: &str, automatic: bool) -> Alert {
+        Alert {
+            key: format!("hexdb-emergency-{}-{}", engine.config.network.lattice_name, version),
+            severity: "critical".into(),
+            title: format!("HexDB '{}': emergency release {}", engine.config.network.lattice_name, version),
+            text: format!("{}. {}", reason, if automatic { "The lattice updates itself in 30 minutes." } else { "updates.emergency_auto is off: update the lattice now." }),
+            link: None,
+            lattice: engine.config.network.lattice_name.clone(),
+            hex: engine.name.clone(),
+            review: json!({ "emergency_release": { "version": version, "reason": reason, "automatic": automatic } }),
+        }
+    }
+
     /// Shipping the audit archive has been failing: new events have no copy outside the lattice.
     pub fn audit_archive_failing(engine: &HexDBEngine, since: i64, error: &str) -> Alert {
         Alert {

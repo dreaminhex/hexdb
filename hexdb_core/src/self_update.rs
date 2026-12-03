@@ -104,6 +104,32 @@ pub async fn fetch_verified(version: &str) -> Result<(String, Vec<u8>)> {
     Ok((name, archive))
 }
 
+/// A release's signed manifest (`release.json`).
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize, PartialEq)]
+pub struct Manifest {
+    pub version: String,
+    #[serde(default)]
+    pub emergency: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Download `version`'s `release.json` and check its signature. None for a release without
+/// one (before 2.8).
+pub async fn fetch_manifest(version: &str) -> Result<Option<Manifest>> {
+    let version = version.trim_start_matches('v');
+    let client = crate::crypt::http_client().user_agent(concat!("HexDB/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(60)).build()?;
+    let base = release_base(version);
+    let Ok(manifest) = download(&client, &format!("{}/release.json", base)).await else { return Ok(None) };
+    let sig = download(&client, &format!("{}/release.json.minisig", base)).await.context("release.json has no signature")?;
+    crate::release_sig::verify(&manifest, &String::from_utf8_lossy(&sig), version, "release.json")?;
+    let manifest: Manifest = serde_json::from_slice(&manifest).context("release.json can't be read")?;
+    if manifest.version.trim_start_matches('v') != version {
+        bail!("release.json names version {}, not {}", manifest.version, version);
+    }
+    Ok(Some(manifest))
+}
+
 /// The files of a verified archive that replace the installed ones: (path in the archive
 /// below its top folder, bytes). Only `hexdb_api`, `hexdb` (with `.exe` on Windows) and `ui/`.
 fn wanted_files(name: &str, archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {

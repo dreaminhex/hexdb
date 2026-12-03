@@ -143,6 +143,63 @@ async fn notify_release(engine: &HexDBEngine, config: &UpdatesConfig, latest: &s
     }
 }
 
+/// A newer release whose signed manifest marks it an emergency rolls out on its own: the
+/// Overseer emails administrators, waits `EMERGENCY_DELAY`, and starts the rolling update,
+/// once per version (`update.emergency` in the audit trail). `updates.emergency_auto` off:
+/// the email still goes out, nothing starts.
+async fn emergency_if_marked(engine: &Arc<HexDBEngine>, config: &UpdatesConfig, latest: &str) {
+    if !engine.is_writable() {
+        return;
+    }
+    let query = crate::audit::AuditQuery { action: Some("update.emergency".into()), target: Some(latest.to_string()), limit: Some(1), ..Default::default() };
+    if engine.audit_events(&query).await.is_ok_and(|(events, _)| !events.is_empty()) {
+        return;
+    }
+    let manifest = match crate::self_update::fetch_manifest(latest).await {
+        Ok(Some(m)) if m.emergency => m,
+        Ok(_) => return,
+        Err(e) => {
+            warn!("⚠️ HexDB {}'s release manifest doesn't verify: {:#}", latest, e);
+            return;
+        }
+    };
+    let auto = config.emergency_auto;
+    warn!("🚨 HexDB {} is an emergency release: {}.{}", latest, manifest.reason, if auto { " Updating the lattice in 30 minutes." } else { " updates.emergency_auto is off: update it now." });
+    engine.audit("system", "update.emergency", latest, serde_json::json!({ "reason": manifest.reason, "automatic": auto })).await;
+    let lattice = engine.config.network.lattice_name.clone();
+    let subject = format!("Emergency: HexDB {} for '{}'", latest, lattice);
+    let text = if auto {
+        format!("HexDB {} is an emergency release: {}\n\nThe lattice updates itself in 30 minutes, one hex at a time, the Overseer last, so it keeps running. Hexes that can't update themselves (Docker, Kubernetes, packages) need an operator: the dashboard shows their commands.\n\nTo stop it, set updates.emergency_auto = false on the Overseer before then.", latest, manifest.reason)
+    } else {
+        format!("HexDB {} is an emergency release: {}\n\nupdates.emergency_auto is off, so nothing starts on its own: update the lattice now from the admin UI's dashboard.", latest, manifest.reason)
+    };
+    if let Err(e) = engine.email_administrators(&subject, &text).await {
+        warn!("⚠️ Couldn't email administrators about the emergency release: {:#}", e);
+    }
+    let alert = crate::alerts::Alert::emergency_release(engine, latest, &manifest.reason, auto);
+    engine.send_alert(&alert, None).await;
+    if !auto {
+        return;
+    }
+    let (engine, config, latest) = (engine.clone(), config.clone(), latest.to_string());
+    tokio::spawn(async move {
+        tokio::time::sleep(EMERGENCY_DELAY).await;
+        if !engine.is_writable() || rollout().is_some_and(|r| r.state == "running") {
+            return;
+        }
+        match start_rollout(engine.clone(), config, "emergency").await {
+            Ok(_) => info!("🚨 The emergency update to HexDB {} started.", latest),
+            Err(e) => {
+                warn!("⚠️ The emergency update to HexDB {} couldn't start: {:#}", latest, e);
+                engine.audit("system", "update.failed", &latest, serde_json::json!({ "emergency": true, "error": format!("{:#}", e) })).await;
+            }
+        }
+    });
+}
+
+/// How long an emergency release waits after the email before it rolls out.
+pub const EMERGENCY_DELAY: Duration = Duration::from_secs(30 * 60);
+
 /// The release email in HexDB's layout: the versions, the notes' headings and first lines,
 /// and where to update.
 fn release_email_html(lattice: &str, latest: &str, running: &str, url: &str, notes: &str) -> String {
@@ -178,7 +235,7 @@ fn release_email_html(lattice: &str, latest: &str, running: &str, url: &str, not
 }
 
 /// Check once and remember the answer; announce a release newer than this hex's version.
-pub async fn check_now(engine: &HexDBEngine, config: &UpdatesConfig) -> ReleaseCheck {
+pub async fn check_now(engine: &Arc<HexDBEngine>, config: &UpdatesConfig) -> ReleaseCheck {
     let mut result = ReleaseCheck { enabled: true, checked: Some(jiff::Timestamp::now().as_millisecond()), ..Default::default() };
     match fetch(&config.url).await {
         Ok((latest, url, notes)) => {
@@ -193,6 +250,7 @@ pub async fn check_now(engine: &HexDBEngine, config: &UpdatesConfig) -> ReleaseC
             }
             if newer {
                 notify_release(engine, config, &latest, &url, &notes).await;
+                emergency_if_marked(engine, config, &latest).await;
             }
         }
         Err(e) => {

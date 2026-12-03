@@ -666,6 +666,10 @@ pub struct UpdatesConfig {
     /// through their own pipelines.
     #[serde(default = "default_true")]
     pub self_update: bool,
+    /// Roll out an emergency release (marked so in its signed manifest) on its own, 30
+    /// minutes after emailing administrators. Off: the email only.
+    #[serde(default = "default_true")]
+    pub emergency_auto: bool,
     /// Ask `url` for the newest release a minute after starting, then daily.
     #[serde(default = "default_true")]
     pub check: bool,
@@ -694,7 +698,7 @@ fn default_updates_url() -> String {
 
 impl Default for UpdatesConfig {
     fn default() -> Self {
-        UpdatesConfig { check: true, notify: true, self_update: true, url: default_updates_url(), control_url: String::new(), control_token: String::new() }
+        UpdatesConfig { check: true, notify: true, self_update: true, emergency_auto: true, url: default_updates_url(), control_url: String::new(), control_token: String::new() }
     }
 }
 
