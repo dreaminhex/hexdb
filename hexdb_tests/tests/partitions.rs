@@ -189,6 +189,10 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
         let ns: Vec<i64> = res.body["documents"].as_array().unwrap().iter().filter_map(|d| d["n"].as_i64()).collect();
         // 99 (B's 19, patched), A's 19, then 18, 18, 17, 17, ...: offset 2 skips the first two.
         assert_eq!(ns, vec![18, 18, 17, 17, 16], "{}", res.body);
+        // Each partition's part, timed, with its own plan.
+        let parts = res.body["plan"]["partitions"].as_array().cloned().unwrap_or_default();
+        assert_eq!(parts.len(), 2, "{}", res.body["plan"]);
+        assert!(parts.iter().all(|p| p["millis"].is_f64() && p["rows"] == 7 && p["plan"]["path"].is_string()), "{}", res.body["plan"]);
         let listed = server.request(Method::GET, "/orders?sort=n&limit=3", None, &[])?;
         let ns: Vec<i64> = listed.body["documents"].as_array().unwrap().iter().filter_map(|d| d["n"].as_i64()).collect();
         assert_eq!(ns, vec![0, 0, 1], "{}", listed.body);

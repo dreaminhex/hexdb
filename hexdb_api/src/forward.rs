@@ -824,10 +824,12 @@ async fn fan_out_read(engine: &Arc<HexDBEngine>, request: Request, next: &Next) 
     // This hex answers for its own partition only as that partition's Overseer with its data
     // whole; otherwise the partition's Overseer is asked, like any other partition's.
     let mine = engine.my_partition().filter(|_| engine.is_writable() && engine.rebuilding().is_none());
+    let fan_started = Instant::now();
     let asks = map.partitions.iter().map(|p| p.id).map(|partition| {
         let (parts, sub_method, sub_path, sub_body) = (&parts, &sub_method, &sub_path, &sub_body);
         async move {
-            if Some(partition) == mine {
+            let started = Instant::now();
+            let answer = if Some(partition) == mine {
                 let mut local = parts.clone();
                 local.method = sub_method.clone();
                 local.uri = sub_path.parse().unwrap_or_default();
@@ -840,12 +842,15 @@ async fn fan_out_read(engine: &Arc<HexDBEngine>, request: Request, next: &Next) 
                 Ok((partition, status, body))
             } else {
                 ask_partition(engine, partition, parts, sub_method, sub_path, sub_body).await.map(|(status, body)| (partition, status, body))
-            }
+            };
+            // The time as the client waited for it: the partition's own work and the round trip.
+            answer.map(|(partition, status, body)| (partition, status, body, started.elapsed().as_secs_f64() * 1000.0))
         }
     });
     let mut answers: Vec<serde_json::Value> = Vec::new();
+    let mut timings: Vec<serde_json::Value> = Vec::new();
     for result in futures::future::join_all(asks).await {
-        let (partition, status, body) = match result {
+        let (partition, status, body, millis) = match result {
             Ok(answer) => answer,
             Err(response) => return Ok(*response),
         };
@@ -854,11 +859,16 @@ async fn fan_out_read(engine: &Arc<HexDBEngine>, request: Request, next: &Next) 
             return Ok((status, [(header::CONTENT_TYPE, "application/json")], body).into_response());
         }
         match serde_json::from_slice::<serde_json::Value>(&body) {
-            Ok(answer) if answer_is_whole(&plan, &answer) => answers.push(answer),
+            Ok(answer) if answer_is_whole(&plan, &answer) => {
+                let returned = answer["documents"].as_array().map(Vec::len).or_else(|| answer["count"].as_u64().map(|c| c as usize));
+                timings.push(serde_json::json!({ "partition": partition, "millis": millis, "rows": returned, "plan": answer.get("plan") }));
+                answers.push(answer);
+            }
             _ => return Ok(*bad_partition_answer(partition)),
         }
     }
-    Ok(merge(plan, answers, map.partitions.len()))
+    let diagnostics = serde_json::json!({ "path": "fan-out", "millis": fan_started.elapsed().as_secs_f64() * 1000.0, "partitions": timings });
+    Ok(merge(plan, answers, map.partitions.len(), diagnostics))
 }
 
 /// True when a partition's answer has what the merge reads: a count, or the documents
@@ -911,11 +921,12 @@ async fn ask_partition(engine: &HexDBEngine, partition: u32, parts: &axum::http:
 }
 
 /// Merges the partitions' answers into one, as a one-partition lattice would answer.
-fn merge(plan: FanOut, answers: Vec<serde_json::Value>, partitions: usize) -> Response {
+/// `diagnostics` (each partition's plan and time) is the merged answer's `plan`.
+fn merge(plan: FanOut, answers: Vec<serde_json::Value>, partitions: usize, diagnostics: serde_json::Value) -> Response {
     match plan {
         FanOut::Count { .. } => {
             let count: u64 = answers.iter().map(|a| a["count"].as_u64().unwrap_or(0)).sum();
-            axum::Json(serde_json::json!({ "count": count, "partitions": partitions })).into_response()
+            axum::Json(serde_json::json!({ "count": count, "partitions": partitions, "plan": diagnostics })).into_response()
         }
         FanOut::Query { sort, limit, offset, fields, total, .. } => {
             let mut documents: Vec<serde_json::Value> = answers.iter().flat_map(|a| a["documents"].as_array().cloned().unwrap_or_default()).collect();
@@ -930,7 +941,7 @@ fn merge(plan: FanOut, answers: Vec<serde_json::Value>, partitions: usize) -> Re
                 })
                 .collect();
             let total = if total { answers.iter().map(|a| a["total"].as_u64()).sum::<Option<u64>>() } else { None };
-            axum::Json(serde_json::json!({ "documents": page, "total": total, "next": null, "partitions": partitions })).into_response()
+            axum::Json(serde_json::json!({ "documents": page, "total": total, "next": null, "partitions": partitions, "plan": diagnostics })).into_response()
         }
     }
 }

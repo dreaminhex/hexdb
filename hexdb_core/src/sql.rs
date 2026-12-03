@@ -302,12 +302,22 @@ impl SqlDelete {
 pub enum SqlStatement {
     Query(SqlQuery),
     Delete(SqlDelete),
+    /// `EXPLAIN [ANALYZE] SELECT ...`: the plan, and with ANALYZE what each step did.
+    Explain { query: SqlQuery, analyze: bool },
 }
 
 impl SqlStatement {
     /// Parse and translate one SELECT or DELETE statement.
     pub fn parse(text: &str, params: &[Value]) -> Result<SqlStatement> {
         match parse_one(text)? {
+            Statement::Explain { statement, analyze, options, .. } => {
+                // `EXPLAIN ANALYZE ...` or Postgres' `EXPLAIN (ANALYZE) ...`.
+                let analyze = analyze || options.iter().flatten().any(|o| o.name.value.eq_ignore_ascii_case("analyze"));
+                if !matches!(*statement, Statement::Query(_)) {
+                    return Err(invalid("EXPLAIN works with SELECT statements."));
+                }
+                SqlQuery::translate(&statement, text, params).map(|query| SqlStatement::Explain { query, analyze })
+            }
             Statement::Delete(delete) => {
                 let mut translator = Translator { params: Params::new(text, params)?, table: None, alias: None };
                 let translated = translator.delete(&delete)?;
@@ -1758,6 +1768,85 @@ impl HexDBEngine {
         Ok(SqlResult { columns, rows, next })
     }
 
+    /// What a statement does: the reads (with the indexes they'd use and the rows those
+    /// leave to read) and, with `analyze`, every operator's actual rows and time, from
+    /// running it (the first page of a translated statement, all of a general one).
+    pub async fn explain_sql(&self, query: &SqlQuery, analyze: bool) -> Result<crate::profile::Op> {
+        use crate::profile::Op;
+        let shown = |f: &Value| if f.is_null() || f.as_object().is_some_and(|m| m.is_empty()) { String::new() } else { format!(" where {}", f) };
+        let tess = query.tessellation.as_deref().unwrap_or_default();
+        let mut root = Op::new("Query", "");
+        let page_size = query.limit.unwrap_or(DEFAULT_SQL_PAGE_SIZE).min(DEFAULT_SQL_PAGE_SIZE);
+        match &query.body {
+            Body::General(general) => {
+                if analyze {
+                    let started = std::time::Instant::now();
+                    let (out, traced) = self.run_general_traced(general, true).await?;
+                    root = traced.unwrap_or(root);
+                    root.rows = Some(out.rows.len() as u64);
+                    root.millis = Some(started.elapsed().as_secs_f64() * 1000.0);
+                } else {
+                    for (table, filter) in general.scan_specs() {
+                        let mut read = Op::new("Scan", format!("{}{}", table, shown(&filter)));
+                        (read.estimated_rows, read.indexes) = self.read_estimate(&table, &filter).await?;
+                        root.add_child(read);
+                    }
+                }
+            }
+            Body::Documents { filter, sort, .. } => {
+                let detail = format!("{}{}{}", tess, shown(filter), if sort.is_empty() { String::new() } else { format!(" order by {}", sort.iter().map(|k| format!("{}{}", k.field, if k.descending { " desc" } else { "" })).collect::<Vec<_>>().join(", ")) });
+                let mut read = Op::new("Read documents", detail);
+                (read.estimated_rows, read.indexes) = self.read_estimate(tess, filter).await?;
+                if analyze {
+                    let request = DocumentQuery { filter: Filter::parse(filter)?, sort: sort.clone(), offset: query.offset, limit: page_size, after: None, with_total: false };
+                    let page = self.query_documents(tess, &request).await?;
+                    read.detail.push_str(&format!(" ({})", page.path));
+                    read.rows = Some(page.documents.len() as u64);
+                    read.documents_read = Some(page.scanned as u64);
+                    read.millis = Some(page.millis);
+                    read.indexes = page.indexes;
+                    root.rows = read.rows;
+                    root.millis = read.millis;
+                }
+                root.add_child(read);
+            }
+            body => {
+                let (op, filter) = match body {
+                    Body::Aggregate { filter, group_by, aggregates, count_only, .. } => {
+                        let what = if *count_only { "count".to_string() } else { format!("{} group key(s), {} aggregate(s)", group_by.len(), aggregates.len()) };
+                        (Op::new("Aggregate", format!("{}{} ({})", tess, shown(filter), what)), Some(filter))
+                    }
+                    Body::Similar { filter, field, .. } => (Op::new("Vector search", format!("{} by {}{}", tess, field, shown(filter))), Some(filter)),
+                    _ => (Op::new("Values", ""), None),
+                };
+                let mut op = op;
+                if let Some(filter) = filter {
+                    (op.estimated_rows, op.indexes) = self.read_estimate(tess, filter).await?;
+                }
+                if analyze {
+                    let started = std::time::Instant::now();
+                    let result = self.sql(query, &SqlPage { size: page_size, cursor: None }).await?;
+                    op.rows = Some(result.rows.len() as u64);
+                    op.millis = Some(started.elapsed().as_secs_f64() * 1000.0);
+                    root.rows = op.rows;
+                    root.millis = op.millis;
+                }
+                root.add_child(op);
+            }
+        }
+        Ok(root)
+    }
+
+    /// The rows a read would look at (what its indexes leave, or every document) and the
+    /// indexes it would use, without reading a document.
+    async fn read_estimate(&self, tess: &str, filter: &Value) -> Result<(Option<u64>, Vec<String>)> {
+        let (_, plan) = self.prepare_filter(tess, &Filter::parse(filter)?);
+        Ok(match plan {
+            Some(plan) => (Some(plan.candidates.len() as u64), plan.indexes),
+            None => (Some(self.cached_count(tess).await as u64), Vec::new()),
+        })
+    }
+
     /// Column names when no document came back: `*` lists the tessellation's columns.
     async fn empty_doc_names(&self, tess: &str, columns: &[DocColumn]) -> Result<Vec<String>> {
         if !columns.iter().any(|c| matches!(c, DocColumn::All)) {
@@ -1974,7 +2063,7 @@ mod tests {
     fn delete(sql: &str, params: &[Value]) -> Result<SqlDelete> {
         match SqlStatement::parse(sql, params)? {
             SqlStatement::Delete(d) => Ok(d),
-            SqlStatement::Query(_) => panic!("{} isn't a delete", sql),
+            SqlStatement::Query(_) | SqlStatement::Explain { .. } => panic!("{} isn't a delete", sql),
         }
     }
 

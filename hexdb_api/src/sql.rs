@@ -82,6 +82,24 @@ pub async fn run(State(engine): Engine, Auth(principal): Auth, method: Method, u
     let query = match SqlStatement::parse(&request.sql, &request.params)? {
         SqlStatement::Query(query) => query,
         SqlStatement::Delete(delete) => return run_delete(&engine, &principal, &method, &uri, &headers, &request, delete).await,
+        SqlStatement::Explain { query, analyze } => {
+            for tess in query.tessellations() {
+                principal.require(Permission::Read, tess)?;
+                existing_tessellation(&engine, tess)?;
+            }
+            let plan = engine.explain_sql(&query, analyze).await?;
+            // As rows of one text column, so SQL clients and drivers show it; `plan` is the tree.
+            let rows: Vec<Value> = plan.lines().into_iter().map(|line| json!([line])).collect();
+            return Ok(Json(json!({
+                "columns": [{ "name": "QUERY PLAN", "type": "string" }],
+                "rows": rows,
+                "next": null,
+                "translated": query.describe(),
+                "plan": plan,
+                "analyze": analyze,
+            }))
+            .into_response());
+        }
     };
     if request.dry_run || request.all || request.expect.is_some() {
         return Err(ApiError::invalid("dry_run, expect and all are for DELETE statements."));

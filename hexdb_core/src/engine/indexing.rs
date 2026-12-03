@@ -521,7 +521,7 @@ impl HexDBEngine {
             indexes.push(name);
         }
         let documents = documents.into_iter().skip(query.offset).take(query.limit).collect();
-        Ok(Some(crate::engine::QueryPage { documents, total, next: None, indexes, scanned, index_entries }))
+        Ok(Some(crate::engine::QueryPage { documents, total, next: None, indexes, scanned, index_entries, path: "index order", ..Default::default() }))
     }
 
     /// Bind `$text` to the tessellation's text index fields, and ask the

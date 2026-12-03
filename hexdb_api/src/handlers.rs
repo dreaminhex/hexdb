@@ -349,7 +349,14 @@ async fn run_query(
         "documents": documents,
         "total": page.total,
         "next": page.next.map(|id| id.to_string()),
-        "plan": { "indexes": page.indexes, "scanned": page.scanned, "index_entries": page.index_entries },
+        "plan": {
+            "indexes": page.indexes,
+            "scanned": page.scanned,
+            "index_entries": page.index_entries,
+            "path": page.path,
+            "estimated_rows": page.estimated_rows,
+            "millis": page.millis,
+        },
     }))
     .into_response())
 }
@@ -1044,6 +1051,44 @@ pub struct AdviceParams {
     /// Also ask Claude (needs `[ai]` and an API key in the server's environment).
     #[serde(default)]
     pub ai: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShapesParams {
+    pub limit: Option<usize>,
+}
+
+/// `GET /queries/shapes`: the query shapes that cost this hex the most time, across the
+/// tessellations the caller manages: how often each ran, its average and slowest time,
+/// documents read per match, and the indexes it used.
+pub async fn query_shapes(params: Result<Query<ShapesParams>, QueryRejection>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    let Query(params) = params?;
+    let limit = params.limit.unwrap_or(50).clamp(1, 500);
+    let shapes: Vec<Value> = engine
+        .query_stats
+        .costliest(usize::MAX)
+        .into_iter()
+        .filter(|(tess, _)| principal.can(Permission::Manage, tess) && engine.tessellation_exists(tess))
+        .take(limit)
+        .map(|(tess, s)| {
+            let runs = s.count.max(1) as f64;
+            json!({
+                "tessellation": tess,
+                "shape": s.shape,
+                "description": s.shape.describe(),
+                "count": s.count,
+                "total_millis": s.millis,
+                "avg_millis": s.millis / runs,
+                "max_millis": s.max_millis,
+                "avg_scanned": s.scanned as f64 / runs,
+                "avg_returned": s.returned as f64 / runs,
+                "indexes": s.indexes,
+                "last_seen": s.last_seen,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "hex": engine.name, "shapes": shapes })).into_response())
 }
 
 /// Index suggestions from the queries this tessellation has received.

@@ -60,7 +60,7 @@ impl Shape {
         self.equality.is_empty() && self.range.is_empty() && self.other.is_empty() && !self.text && self.sort.is_empty()
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         let mut parts = Vec::new();
         if !self.equality.is_empty() {
             parts.push(format!("{} equal to a value", self.equality.iter().cloned().collect::<Vec<_>>().join(" and ")));
@@ -91,6 +91,9 @@ pub struct ShapeStats {
     pub millis: f64,
     pub indexes: BTreeSet<String>,
     pub last_seen: i64,
+    /// The slowest single run, in milliseconds.
+    #[serde(default)]
+    pub max_millis: f64,
 }
 
 /// Recorded shapes per tessellation.
@@ -114,6 +117,7 @@ impl QueryStats {
         stats.scanned += scanned as u64;
         stats.returned += returned as u64;
         stats.millis += millis;
+        stats.max_millis = stats.max_millis.max(millis);
         stats.indexes.extend(indexes.iter().cloned());
         stats.last_seen = jiff::Timestamp::now().as_millisecond();
     }
@@ -122,6 +126,21 @@ impl QueryStats {
         let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut list: Vec<ShapeStats> = all.get(tess).map(|m| m.values().cloned().collect()).unwrap_or_default();
         list.sort_by(|a, b| b.count.cmp(&a.count).then(b.scanned.cmp(&a.scanned)));
+        list
+    }
+
+    /// The matches a shape has averaged per run on this hex, if it has run.
+    pub fn estimate(&self, tess: &str, shape: &Shape) -> Option<u64> {
+        let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        all.get(tess)?.get(shape).filter(|s| s.count > 0).map(|s| (s.returned as f64 / s.count as f64).round() as u64)
+    }
+
+    /// Every tessellation's shapes, most total time first.
+    pub fn costliest(&self, limit: usize) -> Vec<(String, ShapeStats)> {
+        let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<(String, ShapeStats)> = all.iter().flat_map(|(t, shapes)| shapes.values().map(move |s| (t.clone(), s.clone()))).collect();
+        list.sort_by(|a, b| b.1.millis.total_cmp(&a.1.millis));
+        list.truncate(limit);
         list
     }
 

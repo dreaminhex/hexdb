@@ -70,6 +70,13 @@ struct SubPlan {
     correlated: bool,
 }
 
+impl General {
+    /// Each read the statement makes: the table and the filter pushed into it.
+    pub(super) fn scan_specs(&self) -> Vec<(String, Value)> {
+        self.scans.iter().map(|s| (s.table.clone(), s.filter.clone())).collect()
+    }
+}
+
 /// One read of a tessellation: the filter pushed into it.
 #[derive(Debug, Clone)]
 struct ScanSpec {
@@ -1599,6 +1606,8 @@ fn output_names(node: &SetNode) -> Option<Vec<String>> {
 struct Loaded {
     rows: Vec<Arc<Value>>,
     columns: Vec<String>,
+    /// The read, for EXPLAIN ANALYZE.
+    op: crate::profile::Op,
 }
 
 /// A query's result: column names and rows.
@@ -1622,6 +1631,8 @@ struct Ctx<'g> {
     build_limit: usize,
     now: jiff::Timestamp,
     null: Arc<Value>,
+    /// Set for EXPLAIN ANALYZE.
+    trace: Option<&'g crate::profile::Profiler>,
 }
 
 /// What an expression is evaluated against: a row of this scope, the
@@ -1635,6 +1646,12 @@ struct Env<'a> {
 impl HexDBEngine {
     /// Run a statement compiled for the general executor: every row of its result.
     pub(super) async fn run_general(&self, plan: &General) -> Result<Output> {
+        Ok(self.run_general_traced(plan, false).await?.0)
+    }
+
+    /// As `run_general`, with the operator tree when `profile` is set (EXPLAIN ANALYZE).
+    /// The profiler is built after the reads, so the future stays `Send`.
+    pub(super) async fn run_general_traced(&self, plan: &General, profile: bool) -> Result<(Output, Option<crate::profile::Op>)> {
         let tokenized: HashMap<String, Vec<String>> = plan
             .tables
             .iter()
@@ -1659,7 +1676,7 @@ impl HexDBEngine {
             let key = (spec.table.clone(), spec.filter.to_string());
             if let Some(&i) = loaded.get(&key) {
                 let same: &Loaded = &scans[i];
-                scans.push(Loaded { rows: same.rows.clone(), columns: same.columns.clone() });
+                scans.push(Loaded { rows: same.rows.clone(), columns: same.columns.clone(), op: same.op.clone() });
                 continue;
             }
             if self.is_system_tessellation(&spec.table) {
@@ -1673,9 +1690,20 @@ impl HexDBEngine {
             let filter = Filter::parse(&spec.filter)?;
             let mut rows: Vec<Arc<Value>> = Vec::new();
             let mut after = None;
+            let started = std::time::Instant::now();
+            let pushed = if spec.filter.is_null() || spec.filter.as_object().is_some_and(|m| m.is_empty()) { String::new() } else { format!(" where {}", spec.filter) };
+            let mut op = crate::profile::Op::new("Scan", format!("{}{}", spec.table, pushed));
+            let mut read = 0u64;
             loop {
                 let request = DocumentQuery { filter: filter.clone(), sort: Vec::new(), offset: 0, limit: SQL_READ_BATCH, after, with_total: false };
                 let page = self.query_documents(&spec.table, &request).await?;
+                if after.is_none() {
+                    // Expected: the index candidates, or every document for a full scan.
+                    op.estimated_rows = Some(if page.indexes.is_empty() { self.cached_count(&spec.table).await as u64 } else { page.index_entries as u64 });
+                    op.indexes = page.indexes.clone();
+                    op.detail.push_str(&format!(" ({})", page.path));
+                }
+                read += page.scanned as u64;
                 let fetched = page.documents.len();
                 after = page.documents.last().map(|d| d.id);
                 for doc in page.documents {
@@ -1716,9 +1744,13 @@ impl HexDBEngine {
             if rows.is_empty() {
                 columns = self.sql_columns(&spec.table).await?.into_iter().map(|c| c.name).collect();
             }
+            op.rows = Some(rows.len() as u64);
+            op.documents_read = Some(read);
+            op.millis = Some(started.elapsed().as_secs_f64() * 1000.0);
             loaded.insert(key, scans.len());
-            scans.push(Loaded { rows, columns });
+            scans.push(Loaded { rows, columns, op });
         }
+        let profiler = profile.then(|| crate::profile::Profiler::new(crate::profile::Op::new("Query", "")));
         let ctx = Ctx {
             plan,
             scans,
@@ -1730,8 +1762,11 @@ impl HexDBEngine {
             build_limit: max_bytes,
             now: jiff::Timestamp::now(),
             null: Arc::new(Value::Null),
+            trace: profiler.as_ref(),
         };
-        ctx.query(&plan.root, None)
+        let out = ctx.query(&plan.root, None)?;
+        drop(ctx);
+        Ok((out, profiler.map(crate::profile::Profiler::finish)))
     }
 }
 
@@ -1935,6 +1970,14 @@ impl Tokens<'_> {
 }
 
 impl<'g> Ctx<'g> {
+    /// Runs `f` as an operator of the plan when profiling; just runs it otherwise.
+    fn traced<T>(&self, op: &str, detail: impl FnOnce() -> String, rows: impl Fn(&T) -> usize, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        match self.trace {
+            None => f(),
+            Some(p) => p.trace(op, detail(), rows, f),
+        }
+    }
+
     fn tick(&self, n: usize) -> Result<()> {
         let total = self.work.get().saturating_add(n as u64);
         self.work.set(total);
@@ -1968,19 +2011,27 @@ impl<'g> Ctx<'g> {
         };
         if !node.order.is_empty() {
             let keys = &node.order;
-            out.rows.sort_by(|a, b| {
-                for (column, descending, nulls_first) in keys {
-                    let ord = order_values(&a[*column], &b[*column], *descending, *nulls_first);
-                    if ord != Ordering::Equal {
-                        return ord;
+            out = self.traced("Sort", || format!("{} key(s)", keys.len()), |o: &Output| o.rows.len(), || {
+                out.rows.sort_by(|a, b| {
+                    for (column, descending, nulls_first) in keys {
+                        let ord = order_values(&a[*column], &b[*column], *descending, *nulls_first);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
                     }
-                }
-                Ordering::Equal
-            });
+                    Ordering::Equal
+                });
+                Ok(out)
+            })?;
         }
         if node.offset > 0 || node.limit.is_some() {
-            let rows = std::mem::take(&mut out.rows);
-            out.rows = rows.into_iter().skip(node.offset).take(node.limit.unwrap_or(usize::MAX)).collect();
+            let limit = node.limit;
+            let detail = || format!("offset {}{}", node.offset, limit.map(|l| format!(", limit {}", l)).unwrap_or_default());
+            out = self.traced("Limit", detail, |o: &Output| o.rows.len(), || {
+                let rows = std::mem::take(&mut out.rows);
+                out.rows = rows.into_iter().skip(node.offset).take(limit.unwrap_or(usize::MAX)).collect();
+                Ok(out)
+            })?;
         }
         Ok(out)
     }
@@ -1989,7 +2040,7 @@ impl<'g> Ctx<'g> {
         match node {
             SetNode::Select(select) => self.select(select, outer),
             SetNode::Query(q) => self.query(q, outer),
-            SetNode::Set { op, all, left, right } => {
+            SetNode::Set { op, all, left, right } => self.traced(&format!("{}{}", op, if *all { " ALL" } else { "" }), String::new, |o: &Output| o.rows.len(), || {
                 let left = self.set(left, outer)?;
                 let right = self.set(right, outer)?;
                 if left.names.len() != right.names.len() {
@@ -2051,7 +2102,7 @@ impl<'g> Ctx<'g> {
                     }
                 };
                 Ok(Output { names: left.names, rows })
-            }
+            }),
         }
     }
 
@@ -2064,16 +2115,19 @@ impl<'g> Ctx<'g> {
                 let (values, columns): (Vec<Arc<Value>>, Vec<String>) = match source {
                     Source::Scan(i) => {
                         let loaded = &self.scans[*i];
+                        if let Some(p) = self.trace {
+                            p.attach(loaded.op.clone());
+                        }
                         (loaded.rows.clone(), loaded.columns.clone())
                     }
                     Source::Cte(i, rename) => {
-                        let out = self.cte(*i)?;
+                        let out = self.traced("CTE", || format!("#{}", i + 1), |o: &Arc<Output>| o.rows.len(), || self.cte(*i))?;
                         let built = objects(&out, rename)?;
                         self.hold(built.0.iter().map(|v| json_size(v)).sum())?;
                         built
                     }
                     Source::Derived(query, rename) => {
-                        let out = self.query(query, None)?;
+                        let out = self.traced("Derived table", String::new, |o: &Output| o.rows.len(), || self.query(query, None))?;
                         let built = objects(&out, rename)?;
                         self.hold(built.0.iter().map(|v| json_size(v)).sum())?;
                         built
@@ -2093,7 +2147,7 @@ impl<'g> Ctx<'g> {
                     .collect();
                 Ok((rows, column_sets))
             }
-            FromNode::Join { kind, left, right, on, left_bindings, right_bindings } => {
+            FromNode::Join { kind, left, right, on, left_bindings, right_bindings } => self.traced(&format!("{:?} join", kind), String::new, |r: &(Vec<Row>, Vec<Vec<String>>)| r.0.len(), || {
                 let (left_rows, mut columns) = self.from(left, width, outer)?;
                 let (right_rows, right_columns) = self.from(right, width, outer)?;
                 for (i, c) in right_columns.into_iter().enumerate() {
@@ -2103,7 +2157,7 @@ impl<'g> Ctx<'g> {
                 }
                 let rows = self.join(*kind, left_rows, right_rows, on.as_ref(), left_bindings, right_bindings, outer)?;
                 Ok((rows, columns))
-            }
+            }),
         }
     }
 
@@ -2161,6 +2215,9 @@ impl<'g> Ctx<'g> {
             }
         };
 
+        if let Some(p) = self.trace {
+            p.detail(if keys.is_empty() { "nested loop".to_string() } else { format!("hash on {} key(s)", keys.len()) });
+        }
         let mut out = Vec::new();
         let mut right_matched = vec![false; right.len()];
         let row_cost = row_bytes(left.first().or(right.first()).map_or(0, Vec::len));
@@ -2259,7 +2316,7 @@ impl<'g> Ctx<'g> {
         // WHERE
         let rows: Vec<Row> = match &s.filter {
             None => rows,
-            Some(cond) => {
+            Some(cond) => self.traced("Filter", || "WHERE".to_string(), Vec::len, || {
                 let mut kept = Vec::with_capacity(rows.len());
                 for row in rows {
                     let env = Env { row: &row, aggs: None, parent: outer };
@@ -2267,8 +2324,8 @@ impl<'g> Ctx<'g> {
                         kept.push(row);
                     }
                 }
-                kept
-            }
+                Ok(kept)
+            })?,
         };
         self.tick(rows.len())?;
 
@@ -2314,6 +2371,9 @@ impl<'g> Ctx<'g> {
         };
 
         if s.grouped {
+            let detail = || format!("{} key(s), {} aggregate(s){}", s.group_keys.len(), s.aggregates.len(), if s.having.is_some() { ", HAVING" } else { "" });
+            produced = self.traced("Aggregate", detail, Vec::len, || {
+            let mut produced = Vec::new();
             let mut groups: Vec<(Row, Vec<Accumulator>)> = Vec::new();
             let mut index: HashMap<String, usize> = HashMap::new();
             for row in &rows {
@@ -2355,6 +2415,8 @@ impl<'g> Ctx<'g> {
                 }
                 produced.push(project(&env)?);
             }
+            Ok(produced)
+            })?;
         } else {
             for row in &rows {
                 let env = Env { row, aggs: None, parent: outer };
@@ -2363,19 +2425,25 @@ impl<'g> Ctx<'g> {
         }
 
         if s.distinct {
-            let mut seen = HashSet::new();
-            produced.retain(|(values, _)| seen.insert(values.iter().map(canonical).collect::<Vec<_>>().join("\u{1}")));
+            produced = self.traced("Distinct", String::new, Vec::len, || {
+                let mut seen = HashSet::new();
+                produced.retain(|(values, _)| seen.insert(values.iter().map(canonical).collect::<Vec<_>>().join("\u{1}")));
+                Ok(produced)
+            })?;
         }
         if !s.order.is_empty() {
-            produced.sort_by(|(_, a), (_, b)| {
-                for (i, (_, descending, nulls_first)) in s.order.iter().enumerate() {
-                    let ord = order_values(&a[i], &b[i], *descending, *nulls_first);
-                    if ord != Ordering::Equal {
-                        return ord;
+            produced = self.traced("Sort", || format!("{} key(s)", s.order.len()), Vec::len, || {
+                produced.sort_by(|(_, a), (_, b)| {
+                    for (i, (_, descending, nulls_first)) in s.order.iter().enumerate() {
+                        let ord = order_values(&a[i], &b[i], *descending, *nulls_first);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
                     }
-                }
-                Ordering::Equal
-            });
+                    Ordering::Equal
+                });
+                Ok(produced)
+            })?;
         }
         Ok(Output { names, rows: produced.into_iter().map(|(v, _)| v).collect() })
     }
@@ -2383,6 +2451,11 @@ impl<'g> Ctx<'g> {
     // -- Subqueries ----------------------------------------------------------
 
     fn subquery(&self, index: usize, env: &Env) -> Result<Arc<Output>> {
+        let label = if self.plan.subqueries[index].correlated { "Correlated subquery" } else { "Subquery" };
+        self.traced(label, || format!("#{}", index + 1), |o: &Arc<Output>| o.rows.len(), || self.subquery_untraced(index, env))
+    }
+
+    fn subquery_untraced(&self, index: usize, env: &Env) -> Result<Arc<Output>> {
         let sub = &self.plan.subqueries[index];
         if !sub.correlated {
             if let Some(out) = self.sub_cache.borrow().get(&index) {

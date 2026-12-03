@@ -514,3 +514,81 @@ fn statements_hold_only_the_fields_they_read() -> Result<()> {
     assert!(res.body.to_string().contains("ambiguous"), "{}", res.body);
     Ok(())
 }
+
+/// Every node of a plan tree, depth first.
+fn plan_nodes(plan: &Value) -> Vec<Value> {
+    let mut out = vec![plan.clone()];
+    for child in plan["children"].as_array().cloned().unwrap_or_default() {
+        out.extend(plan_nodes(&child));
+    }
+    out
+}
+
+fn node<'a>(nodes: &'a [Value], op: &str) -> &'a Value {
+    nodes.iter().find(|n| n["op"] == op).unwrap_or_else(|| panic!("no {} in {:?}", op, nodes))
+}
+
+#[test]
+fn explain_shows_the_plan_and_explain_analyze_what_it_did() -> Result<()> {
+    let server = TestServer::start()?;
+    seed_shop(&server)?;
+
+    // EXPLAIN: the reads and what they'd look at, without running anything.
+    let join = "SELECT c.name, SUM(p.total) AS spent FROM customers c JOIN purchases p ON p.customer = c.code WHERE p.total > 30 GROUP BY c.name ORDER BY spent DESC";
+    let res = sql(&server, json!({ "sql": format!("EXPLAIN {}", join) }))?;
+    assert_eq!(res.status.as_u16(), 200, "{}", res.body);
+    assert_eq!(res.body["columns"][0]["name"], "QUERY PLAN");
+    assert_eq!(res.body["analyze"], false);
+    let nodes = plan_nodes(&res.body["plan"]);
+    let scans: Vec<&Value> = nodes.iter().filter(|n| n["op"] == "Scan").collect();
+    assert_eq!(scans.len(), 2, "{}", res.body["plan"]);
+    assert!(scans.iter().all(|s| s["estimated_rows"].is_u64() && s["rows"].is_null()), "{}", res.body["plan"]);
+
+    // EXPLAIN ANALYZE: every operator, with its rows and time.
+    let res = sql(&server, json!({ "sql": format!("EXPLAIN ANALYZE {}", join) }))?;
+    assert_eq!(res.status.as_u16(), 200, "{}", res.body);
+    let plan = &res.body["plan"];
+    let nodes = plan_nodes(plan);
+    let joined = node(&nodes, "Inner join");
+    assert_eq!(joined["detail"], "hash on 1 key(s)", "{}", plan);
+    assert_eq!(joined["rows"], 3, "{}", plan);
+    // Ada (120 and 80) and Bo (40); the WHERE runs in the read or after the join.
+    assert_eq!(node(&nodes, "Aggregate")["rows"], 2, "{}", plan);
+    assert!(node(&nodes, "Sort")["millis"].is_f64(), "{}", plan);
+    let purchases = nodes.iter().find(|n| n["op"] == "Scan" && n["detail"].as_str().unwrap_or_default().starts_with("purchases")).expect("a purchases scan");
+    assert!(matches!(purchases["rows"].as_u64(), Some(3 | 4)), "{}", plan);
+    assert_eq!(plan["rows"], 2, "{}", plan);
+    let lines = rows(&res);
+    assert!(lines[0][0].as_str().unwrap().starts_with("Query"), "{}", lines);
+    assert!(lines.as_array().unwrap().iter().any(|l| l[0].as_str().unwrap().contains("-> Inner join hash on 1 key(s)")), "{}", lines);
+
+    // A correlated subquery is one node that ran once per outer row.
+    let res = sql(&server, json!({ "sql": "EXPLAIN ANALYZE SELECT c.name, (SELECT COUNT(*) FROM purchases p WHERE p.customer = c.code) AS n FROM customers c" }))?;
+    assert_eq!(res.status.as_u16(), 200, "{}", res.body);
+    let nodes = plan_nodes(&res.body["plan"]);
+    assert_eq!(node(&nodes, "Correlated subquery")["loops"], 3, "{}", res.body["plan"]);
+
+    // A statement the translation answers: the read, its path and its documents.
+    let res = sql(&server, json!({ "sql": "EXPLAIN ANALYZE SELECT * FROM purchases WHERE total > 50" }))?;
+    assert_eq!(res.status.as_u16(), 200, "{}", res.body);
+    let read = node(&plan_nodes(&res.body["plan"]), "Read documents").clone();
+    assert_eq!((read["rows"].as_u64(), read["documents_read"].as_u64()), (Some(2), Some(4)), "{}", read);
+    assert!(read["detail"].as_str().unwrap().ends_with("(full scan)"), "{}", read);
+
+    // EXPLAIN is for SELECT.
+    assert_eq!(sql(&server, json!({ "sql": "EXPLAIN DELETE FROM purchases WHERE total > 50" }))?.status.as_u16(), 400);
+
+    // Document queries: how they were answered, the estimate from the shape's history, and
+    // the costliest shapes across tessellations.
+    let query = json!({ "filter": { "total": { "$gt": 50 } } });
+    let first = server.request(Method::POST, "/purchases/_query", Some(&query), &[])?;
+    assert_eq!(first.body["plan"]["path"], "full scan", "{}", first.body);
+    assert!(first.body["plan"]["millis"].is_f64(), "{}", first.body);
+    let second = server.request(Method::POST, "/purchases/_query", Some(&query), &[])?;
+    assert_eq!(second.body["plan"]["estimated_rows"], 2, "{}", second.body);
+    let shapes = server.request(Method::GET, "/queries/shapes", None, &[])?;
+    assert_eq!(shapes.status.as_u16(), 200, "{}", shapes.body);
+    let ours = shapes.body["shapes"].as_array().unwrap().iter().find(|s| s["tessellation"] == "purchases" && s["description"] == "total in a range").cloned().expect("the purchases shape");
+    assert!(ours["count"].as_u64().unwrap() >= 2 && ours["max_millis"].is_f64(), "{}", ours);
+    Ok(())
+}

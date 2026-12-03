@@ -166,7 +166,7 @@ impl Document {
 }
 
 /// One page of query results.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct QueryPage {
     pub documents: Vec<Document>,
     /// Number of documents matching the filter, across all pages
@@ -181,6 +181,13 @@ pub struct QueryPage {
     /// Index entries the query looked at (candidates from its indexes, or entries walked
     /// in sort order), apart from the documents read: 0 without an index.
     pub index_entries: usize,
+    /// How the query was answered: "id order", "index lookup", "index order", "full scan",
+    /// "vector index".
+    pub path: &'static str,
+    /// Matches expected from this query shape's history on this hex (None: not seen yet).
+    pub estimated_rows: Option<u64>,
+    /// Time the query took on this hex, in milliseconds.
+    pub millis: f64,
 }
 
 /// One operation in an atomic commit.
@@ -343,10 +350,14 @@ impl HexDBEngine {
             page.scanned = page.total.unwrap_or(page.documents.len());
             page
         };
+        let mut page = page;
+        page.millis = started.elapsed().as_secs_f64() * 1000.0;
         if !tess.starts_with('_') && !self.is_system_tessellation(tess) {
             let shape = crate::advisor::Shape::of(&query.filter, &query.sort);
+            // The estimate comes from earlier runs of the shape, before this one counts.
+            page.estimated_rows = if shape.is_empty() { Some(self.cached_count(tess).await as u64) } else { self.query_stats.estimate(tess, &shape) };
             let matched = page.total.unwrap_or(page.documents.len());
-            self.query_stats.record(tess, shape, page.scanned, matched, started.elapsed().as_secs_f64() * 1000.0, &page.indexes);
+            self.query_stats.record(tess, shape, page.scanned, matched, page.millis, &page.indexes);
         }
         Ok(page)
     }
@@ -375,7 +386,7 @@ impl HexDBEngine {
             }
             let next = if more { documents.last().map(|d| d.id) } else { None };
             let total = if query.with_total { Some(self.count_documents(tess).await?) } else { None };
-            return Ok(QueryPage { documents, total, next, indexes: Vec::new(), scanned, index_entries: 0 });
+            return Ok(QueryPage { documents, total, next, indexes: Vec::new(), scanned, index_entries: 0, path: "id order", ..Default::default() });
         }
 
         let (filter, plan) = self.prepare_filter(tess, &query.filter);
@@ -410,7 +421,8 @@ impl HexDBEngine {
             let more = matched.len() > query.offset + query.limit;
             let documents: Vec<Document> = matched.into_iter().skip(query.offset).take(query.limit).collect();
             let next = if more { documents.last().map(|d| d.id) } else { None };
-            return Ok(QueryPage { documents, total: None, next, indexes, scanned, index_entries });
+            let path = if indexes.is_empty() { "full scan" } else { "index lookup" };
+            return Ok(QueryPage { documents, total: None, next, indexes, scanned, index_entries, path, ..Default::default() });
         }
 
         let indexes = plan.as_ref().map(|p| p.indexes.clone()).unwrap_or_default();
@@ -442,7 +454,8 @@ impl HexDBEngine {
         } else {
             None
         };
-        Ok(QueryPage { documents, total: Some(total), next, indexes, scanned, index_entries })
+        let path = if indexes.is_empty() { "full scan" } else { "index lookup" };
+        Ok(QueryPage { documents, total: Some(total), next, indexes, scanned, index_entries, path, ..Default::default() })
     }
 
     /// IDs to read for a query, in ID order: the planner's candidates, or

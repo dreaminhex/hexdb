@@ -197,6 +197,7 @@ pub fn app_router(
         .route("/tessellations/{name}/detokenize", post(detokenize))
         .route("/tessellations/{name}/indexes/{index}", axum::routing::delete(drop_index))
         .route("/tessellations/{name}/advice", get(advice))
+        .route("/queries/shapes", get(query_shapes))
         .route("/tessellations/{name}/schemas", get(get_schemas).post(add_schema).delete(drop_schemas))
         .route("/tessellations/{name}/schemas/check", post(check_schema))
         .route("/tessellations/{name}/schemas/infer", get(infer_schema))
