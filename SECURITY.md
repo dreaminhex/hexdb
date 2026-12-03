@@ -95,3 +95,20 @@ The defaults are safe for most deployments; these tighten them further. Each is 
 ## Security design
 
 How HexDB authenticates and authorizes requests, encrypts data at rest and between hexes, and audits access is described in the manual's [Security](MANUAL.md#19-security) chapter. It's a good place to start before testing, and it says what HexDB protects against and what it doesn't.
+
+## Verifying a release
+
+Since 2.8, each GitHub release's `SHA256SUMS` and `release.json` are signed with HexDB's release key (minisign, Ed25519; key ID `0B5D1046AF056849`):
+
+```
+RWRJaAWvRhBdC4KxSmsWuyilQEN/KA0MHYHI502i1Nbozm9uq+wkHbt+
+```
+
+Check a download with [minisign](https://jedisct1.github.io/minisign/):
+
+```bash
+minisign -Vm SHA256SUMS -P RWRJaAWvRhBdC4KxSmsWuyilQEN/KA0MHYHI502i1Nbozm9uq+wkHbt+
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+The signature's trusted comment names the version and file (`HexDB 2.8.0 SHA256SUMS`). HexDB checks the same before it updates itself, and refuses anything else.
