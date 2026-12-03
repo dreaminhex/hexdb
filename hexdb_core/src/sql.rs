@@ -1784,7 +1784,12 @@ impl HexDBEngine {
                     let (out, traced) = self.run_general_traced(general, true).await?;
                     root = traced.unwrap_or(root);
                     root.rows = Some(out.rows.len() as u64);
-                    root.millis = Some(started.elapsed().as_secs_f64() * 1000.0);
+                    if general.tables().iter().all(|t| self.caller_sees_all(t)) {
+                        root.millis = Some(started.elapsed().as_secs_f64() * 1000.0);
+                    } else {
+                        // Every step's time grows with rows a narrower role can't see.
+                        strip_times(&mut root);
+                    }
                 } else {
                     for (table, filter) in general.scan_specs() {
                         let mut read = Op::new("Scan", format!("{}{}", table, shown(&filter)));
@@ -1803,7 +1808,7 @@ impl HexDBEngine {
                     read.detail.push_str(&format!(" ({})", page.path));
                     read.rows = Some(page.documents.len() as u64);
                     read.documents_read = Some(page.scanned as u64);
-                    read.millis = Some(page.millis);
+                    read.millis = page.millis;
                     read.indexes = page.indexes;
                     root.rows = read.rows;
                     root.millis = read.millis;
@@ -1827,7 +1832,7 @@ impl HexDBEngine {
                     let started = std::time::Instant::now();
                     let result = self.sql(query, &SqlPage { size: page_size, cursor: None }).await?;
                     op.rows = Some(result.rows.len() as u64);
-                    op.millis = Some(started.elapsed().as_secs_f64() * 1000.0);
+                    op.millis = (tess.is_empty() || self.caller_sees_all(tess)).then(|| started.elapsed().as_secs_f64() * 1000.0);
                     root.rows = op.rows;
                     root.millis = op.millis;
                 }
@@ -1841,6 +1846,10 @@ impl HexDBEngine {
     /// indexes it would use, without reading a document.
     async fn read_estimate(&self, tess: &str, filter: &Value) -> Result<(Option<u64>, Vec<String>)> {
         let (_, plan) = self.prepare_filter(tess, &Filter::parse(filter)?);
+        if !self.caller_sees_all(tess) {
+            // Counts over every row would tell a narrower role about rows it can't see.
+            return Ok((None, plan.map(|p| p.indexes).unwrap_or_default()));
+        }
         Ok(match plan {
             Some(plan) => (Some(plan.candidates.len() as u64), plan.indexes),
             None => (Some(self.cached_count(tess).await as u64), Vec::new()),
@@ -1854,6 +1863,14 @@ impl HexDBEngine {
         }
         let known: Map<String, Value> = self.sql_columns(tess).await?.into_iter().map(|c| (c.name, Value::Null)).collect();
         Ok(doc_names(columns, &[Value::Object(known)]))
+    }
+}
+
+/// Drops every step's time from a plan.
+fn strip_times(op: &mut crate::profile::Op) {
+    op.millis = None;
+    for child in &mut op.children {
+        strip_times(child);
     }
 }
 

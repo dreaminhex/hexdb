@@ -947,6 +947,7 @@ Query  (rows=2, time=1.912 ms)
 - Steps are listed in the order they run, each under the step that uses its rows. The reads come first, so a scan's time is its read and a join's time is the join alone; other steps' time includes the steps under them. A step that runs more than once, such as a correlated subquery, is shown once with `loops` and its rows and time summed.
 - A statement the translation answers (one tessellation, no join) shows one read: its `path`, the documents read and the rows returned, for its first page.
 - EXPLAIN works with SELECT statements, needs the same read permissions, and is answered by the hex it's sent to.
+- A caller whose role sees only some rows or fields of a tessellation gets no estimates and no times for it, in EXPLAIN or in a query's `plan`: both grow with the rows it can't see.
 - The Queries page in the admin UI has an Explain button that runs EXPLAIN ANALYZE and shows the plan as a table, marking steps whose rows are ten times off the estimate.
 
 ### Deleting with SQL

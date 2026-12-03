@@ -1698,8 +1698,11 @@ impl HexDBEngine {
                 let request = DocumentQuery { filter: filter.clone(), sort: Vec::new(), offset: 0, limit: SQL_READ_BATCH, after, with_total: false };
                 let page = self.query_documents(&spec.table, &request).await?;
                 if after.is_none() {
-                    // Expected: the index candidates, or every document for a full scan.
-                    op.estimated_rows = Some(if page.indexes.is_empty() { self.cached_count(&spec.table).await as u64 } else { page.index_entries as u64 });
+                    // Expected: the index candidates, or every document for a full scan (only
+                    // for a caller who sees every row: it counts the rows a narrower role can't).
+                    if self.caller_sees_all(&spec.table) {
+                        op.estimated_rows = Some(if page.indexes.is_empty() { self.cached_count(&spec.table).await as u64 } else { page.index_entries as u64 });
+                    }
                     op.indexes = page.indexes.clone();
                     op.detail.push_str(&format!(" ({})", page.path));
                 }

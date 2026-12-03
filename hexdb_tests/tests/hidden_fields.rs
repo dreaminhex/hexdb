@@ -164,6 +164,11 @@ fn hidden_fields_and_filtered_rows_cannot_be_inferred() -> Result<()> {
     }
     let after = answer(&server, &reader, Method::POST, q, Some(&json!({})))?;
     assert_eq!(before, after, "adding rows the reader can't see changed what it sees");
+    // Nor in EXPLAIN: no estimates or times, which count rows a narrower role can't see.
+    let (status, explain) = answer(&server, &reader, Method::POST, "/sql", Some(&json!({ "sql": "EXPLAIN ANALYZE SELECT * FROM notes" })))?;
+    assert_eq!(status, 200, "{}", explain);
+    let text = explain["plan"].to_string();
+    assert!(!text.contains("estimated_rows") && !text.contains("millis"), "{}", text);
     Ok(())
 }
 

@@ -186,8 +186,9 @@ pub struct QueryPage {
     pub path: &'static str,
     /// Matches expected from this query shape's history on this hex (None: not seen yet).
     pub estimated_rows: Option<u64>,
-    /// Time the query took on this hex, in milliseconds.
-    pub millis: f64,
+    /// Time the query took on this hex, in milliseconds (None for a caller who sees only some
+    /// rows or fields: it grows with what they can't see).
+    pub millis: Option<f64>,
 }
 
 /// One operation in an atomic commit.
@@ -351,14 +352,19 @@ impl HexDBEngine {
             page
         };
         let mut page = page;
-        page.millis = started.elapsed().as_secs_f64() * 1000.0;
+        let millis = started.elapsed().as_secs_f64() * 1000.0;
         if !tess.starts_with('_') && !self.is_system_tessellation(tess) {
             let shape = crate::advisor::Shape::of(&query.filter, &query.sort);
-            // The estimate comes from earlier runs of the shape, before this one counts.
-            page.estimated_rows = if shape.is_empty() { Some(self.cached_count(tess).await as u64) } else { self.query_stats.estimate(tess, &shape) };
+            // The estimate comes from earlier runs of the shape, before this one counts. Only a
+            // caller who sees every row and field gets it and the time: both count rows they
+            // can't see (and the history, other callers' queries).
+            if scope.is_full() {
+                page.estimated_rows = if shape.is_empty() { Some(self.cached_count(tess).await as u64) } else { self.query_stats.estimate(tess, &shape) };
+            }
             let matched = page.total.unwrap_or(page.documents.len());
-            self.query_stats.record(tess, shape, page.scanned, matched, page.millis, &page.indexes);
+            self.query_stats.record(tess, shape, page.scanned, matched, millis, &page.indexes);
         }
+        page.millis = scope.is_full().then_some(millis);
         Ok(page)
     }
 
@@ -1533,6 +1539,12 @@ impl HexDBEngine {
     /// Sequence number of a document's newest version (0 if it never existed).
     /// The caller's row filter and field mask on a user tessellation (full
     /// for internal work and system tessellations); see `crate::access`.
+    /// True when the caller's role reads every row and field of `tess`: only then do plans
+    /// carry estimates and times, which count what a narrower role can't see.
+    pub(crate) fn caller_sees_all(&self, tess: &str) -> bool {
+        self.caller_scope(tess, Action::Read).is_full()
+    }
+
     pub(crate) fn caller_scope(&self, tess: &str, action: Action) -> crate::access::Scope {
         if tess.starts_with('_') || self.is_system_tessellation(tess) {
             return crate::access::Scope::full();
