@@ -304,6 +304,27 @@ jobs:
           path: dist
       - name: Checksums
         run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      # The release manifest and the checksums, signed with the release key (minisign,
+      # Ed25519): hexes verify both before an update replaces anything, and only a signed
+      # manifest can mark a release an emergency (its notes start with "EMERGENCY:").
+      - name: Sign the release
+        env:
+          SIGNING_KEY: ${{ secrets.HEXDB_RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          sudo apt-get install -y -qq minisign >/dev/null
+          version="${GITHUB_REF_NAME#v}"
+          first=$(head -n 1 release-notes.md || true)
+          case "$first" in EMERGENCY:*) emergency=true; reason="${first#EMERGENCY:}";; *) emergency=false; reason="";; esac
+          python3 -c 'import json,sys; print(json.dumps({"version": sys.argv[1], "emergency": sys.argv[2] == "true", "reason": sys.argv[3].strip()}, indent=2))' "$version" "$emergency" "$reason" > dist/release.json
+          cat dist/release.json
+          umask 077
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/release.key"
+          for f in SHA256SUMS release.json; do
+            minisign -S -s "$RUNNER_TEMP/release.key" -m "dist/$f" -t "HexDB $version $f" >/dev/null
+          done
+          rm -f "$RUNNER_TEMP/release.key"
+          ls dist/*.minisig
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           files: dist/*
