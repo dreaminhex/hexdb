@@ -25,7 +25,7 @@ use crate::{
     hex::DocKey,
     wal::{WalOp, WalRecord},
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use crate::clock::UtcTime;
 use futures::future::BoxFuture;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -802,7 +802,7 @@ impl HexDBEngine {
     /// `_schema` stamp) so the response shows exactly what is stored. The
     /// commit applies it again, which changes nothing.
     async fn stored_forms(&self, mut items: Vec<BatchItem>) -> Result<(Vec<BatchItem>, Vec<Document>)> {
-        self.guard_file_writes(&mut items).await?;
+        self.guard_file_writes(&mut items).await.context("checking file writes")?;
         self.apply_schemas(&mut items).await?;
         // Answers (and idempotency records) show tokens, as stored, never the values.
         self.tokenize_items(&mut items).await?;
@@ -1193,8 +1193,8 @@ impl HexDBEngine {
         let mut items = items;
         let mut seen_children = HashSet::new();
         if !replicated {
-            seen_children = self.trash_deletes(&mut items).await?;
-            self.guard_file_writes(&mut items).await?;
+            seen_children = self.trash_deletes(&mut items).await.context("trashing the deleted documents")?;
+            self.guard_file_writes(&mut items).await.context("checking file writes")?;
             if !super::deletes::is_restoring() {
                 self.apply_schemas(&mut items).await?;
             }
@@ -1327,7 +1327,7 @@ impl HexDBEngine {
 
             // Queue to the WAL first so nothing is applied if the WAL is unavailable.
             let created_seqs = created.iter().map(|i| first + *i as u64).collect();
-            let ack = self.wal.append(WalRecord { seq: first, op, time: jiff::Timestamp::now().as_millisecond(), created: created_seqs, origin }).await?;
+            let ack = self.wal.append(WalRecord { seq: first, op, time: jiff::Timestamp::now().as_millisecond(), created: created_seqs, origin }).await.context("queueing the write to the write-ahead log")?;
             state.next_seq += count;
             let changes = (changes, count);
             for (i, (key, bytes, ttl)) in prepared.iter().enumerate() {
@@ -1372,7 +1372,7 @@ impl HexDBEngine {
         // consumes its numbers, so the feed is told about the range either way.
         let completer = self.changes.completer();
         let completion = tokio::spawn(async move {
-            match ack.wait().await {
+            match ack.wait().await.context("writing to the write-ahead log") {
                 Ok(()) => {
                     completer.complete(first, count, changes);
                     Ok(())

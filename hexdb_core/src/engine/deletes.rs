@@ -45,7 +45,7 @@ use crate::{
     schema::{OnDelete, ParentLink, SchemaInput},
     wal::WalOp,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1048,7 +1048,7 @@ impl HexDBEngine {
         self.ensure_system_tessellation(TRASH_TESSELLATION)?;
         self.ensure_system_tessellation(DELETES_TESSELLATION)?;
         for field in ["batch", "from", "doc_id"] {
-            self.ensure_internal_index(TRASH_TESSELLATION, IndexDef { fields: vec![field.into()], ..Default::default() }).await?;
+            self.ensure_internal_index(TRASH_TESSELLATION, IndexDef { fields: vec![field.into()], ..Default::default() }).await.with_context(|| format!("indexing the trash by {}", field))?;
         }
         self.ensure_internal_index(DELETES_TESSELLATION, IndexDef { fields: vec!["time".into()], ..Default::default() }).await?;
         Ok(())
