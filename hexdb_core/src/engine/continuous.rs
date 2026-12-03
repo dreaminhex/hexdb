@@ -232,14 +232,16 @@ impl HexDBEngine {
         let text = |key: &str| self.config_value(key).as_str().map(str::trim).unwrap_or_default().to_string();
         let number = |key: &str, default: u64| self.config_value(key).as_u64().unwrap_or(default);
         let (endpoint, bucket) = (text("backup.continuous.endpoint"), text("backup.continuous.bucket"));
-        let secret = self.config_secret("backup.continuous.secret_access_key")?;
-        if endpoint.is_empty() || bucket.is_empty() {
+        // No access key: the hex's own AWS identity (an IAM role) signs instead.
+        let access_key_id = text("backup.continuous.access_key_id");
+        let secret = self.config_secret("backup.continuous.secret_access_key").map(|s| s.expose().to_string()).unwrap_or_default();
+        if endpoint.is_empty() || bucket.is_empty() || (!access_key_id.is_empty() && secret.is_empty()) {
             return None;
         }
         let region = Some(text("backup.continuous.region")).filter(|r| !r.is_empty()).unwrap_or_else(|| "us-east-1".into());
         let prefix = Some(text("backup.continuous.prefix")).filter(|p| !p.is_empty()).unwrap_or_else(|| self.config.network.lattice_name.clone());
         Some(ContinuousConfig {
-            store: StoreConfig { endpoint, bucket, region, access_key_id: text("backup.continuous.access_key_id"), secret_access_key: secret.expose().to_string() },
+            store: StoreConfig { endpoint, bucket, region, access_key_id, secret_access_key: secret },
             // Each partition of a partitioned lattice ships under its own folder, so a restore
             // never mixes partitions (`hexdb restore --prefix <prefix>/partition-N`).
             prefix: match (self.partition_map().is_single(), self.my_partition()) {

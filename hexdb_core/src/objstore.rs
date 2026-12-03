@@ -90,11 +90,22 @@ impl ObjectStore {
         let host = self.base.split("://").nth(1).unwrap_or_default().to_string();
         let payload_hash = payload_hash(&body);
         let now = crate::sigv4::amz_date_now();
-        let headers = vec![("host".to_string(), host), ("x-amz-content-sha256".to_string(), payload_hash.clone()), ("x-amz-date".to_string(), now.clone())];
-        let authorization = authorization(&self.config, method.as_str(), path, query, &headers, &payload_hash, &now);
+        let mut headers = vec![("host".to_string(), host), ("x-amz-content-sha256".to_string(), payload_hash.clone()), ("x-amz-date".to_string(), now.clone())];
+        let ambient = self.ambient_credentials().await?;
+        if let Some(token) = ambient.as_ref().and_then(|c| c.session_token.clone()) {
+            headers.push(("x-amz-security-token".to_string(), token));
+        }
+        let (id, secret) = match &ambient {
+            Some(c) => (c.access_key_id.as_str(), c.secret_access_key.as_str()),
+            None => (self.config.access_key_id.as_str(), self.config.secret_access_key.as_str()),
+        };
+        let authorization = authorization(id, secret, &self.config.region, method.as_str(), path, query, &headers, &payload_hash, &now);
         let query_string = canonical_query(query);
         let url = if query_string.is_empty() { format!("{}{}", self.base, path) } else { format!("{}{}?{}", self.base, path, query_string) };
         let mut request = self.client.request(method.clone(), &url).header("x-amz-content-sha256", payload_hash).header("x-amz-date", now).header("authorization", authorization);
+        if let Some(token) = ambient.and_then(|c| c.session_token) {
+            request = request.header("x-amz-security-token", token);
+        }
         if method == reqwest::Method::PUT && !body.is_empty() {
             // Required by buckets with Object Lock, accepted by every store.
             use base64::Engine as _;
@@ -105,6 +116,19 @@ impl ObjectStore {
             request = request.body(body);
         }
         request.send().await.with_context(|| format!("couldn't reach the object store at {}", self.base))
+    }
+
+    /// With no access key set, the hex's own AWS identity (an IAM role: EC2 instance profile,
+    /// ECS task role, EKS service account), for AWS endpoints only: other stores don't take
+    /// AWS role credentials, and nothing is signed with them for a host that isn't AWS's.
+    async fn ambient_credentials(&self) -> Result<Option<crate::cloud_identity::AwsCredentials>> {
+        if !self.config.access_key_id.trim().is_empty() {
+            return Ok(None);
+        }
+        if !uses_workload_identity_host(&self.config.endpoint) {
+            bail!("no access key is set for {}; without one, HexDB uses this hex's AWS identity, which works with AWS S3 endpoints (*.amazonaws.com) only", self.config.endpoint);
+        }
+        crate::cloud_identity::aws_credentials().await.map(Some)
     }
 
     /// Create the bucket if it doesn't exist yet (stores that make buckets elsewhere, as most
@@ -237,9 +261,16 @@ fn parse_listing(body: &[u8]) -> Result<(Vec<ObjectInfo>, Option<String>)> {
     Ok((objects, if truncated { next } else { None }))
 }
 
+/// True for an AWS S3 endpoint (`https://s3.<region>.amazonaws.com` and the like): the only
+/// stores the hex's own AWS identity is used with.
+pub fn uses_workload_identity_host(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint.trim()).ok().is_some_and(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| h.ends_with(".amazonaws.com") || h.ends_with(".amazonaws.com.cn")))
+}
+
 /// The `Authorization` header for an S3 request (AWS Signature Version 4).
-fn authorization(config: &StoreConfig, method: &str, path: &str, query: &[(&str, String)], headers: &[(String, String)], payload_hash: &str, amz_date: &str) -> String {
-    let signer = Signer { access_key_id: &config.access_key_id, secret_access_key: &config.secret_access_key, region: &config.region, service: "s3" };
+#[allow(clippy::too_many_arguments)]
+fn authorization(access_key_id: &str, secret_access_key: &str, region: &str, method: &str, path: &str, query: &[(&str, String)], headers: &[(String, String)], payload_hash: &str, amz_date: &str) -> String {
+    let signer = Signer { access_key_id, secret_access_key, region, service: "s3" };
     signer.authorization(method, path, query, headers, payload_hash, amz_date)
 }
 
@@ -255,6 +286,20 @@ mod tests {
         assert_eq!(parse_object_lock(no_rule).unwrap(), ObjectLock { enabled: true, mode: String::new(), days: 0 });
         let governance = br#"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>90</Days></DefaultRetention></Rule></ObjectLockConfiguration>"#;
         assert_eq!(parse_object_lock(governance).unwrap().mode, "GOVERNANCE");
+    }
+
+    fn sign_example(method: &str, path: &str, query: &[(&str, String)], headers: &[(String, String)], payload_hash: &str, amz_date: &str) -> String {
+        let e = example();
+        authorization(&e.access_key_id, &e.secret_access_key, &e.region, method, path, query, headers, payload_hash, amz_date)
+    }
+
+    #[test]
+    fn workload_identity_is_for_aws_endpoints_only() {
+        assert!(uses_workload_identity_host("https://s3.us-east-1.amazonaws.com"));
+        assert!(uses_workload_identity_host("https://s3.cn-north-1.amazonaws.com.cn/"));
+        for other in ["https://s3.us-west-002.backblazeb2.com", "http://s3.us-east-1.amazonaws.com", "https://amazonaws.com.evil.example", "https://evil.example/.amazonaws.com", "not a url"] {
+            assert!(!uses_workload_identity_host(other), "{}", other);
+        }
     }
 
     fn example() -> StoreConfig {
@@ -276,7 +321,7 @@ mod tests {
             ("x-amz-content-sha256".to_string(), EMPTY_SHA256.to_string()),
             ("x-amz-date".to_string(), "20130524T000000Z".to_string()),
         ];
-        let auth = authorization(&example(), "GET", "/test.txt", &[], &headers, EMPTY_SHA256, "20130524T000000Z");
+        let auth = sign_example("GET", "/test.txt", &[], &headers, EMPTY_SHA256, "20130524T000000Z");
         assert_eq!(
             auth,
             "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
@@ -291,7 +336,7 @@ mod tests {
             ("x-amz-date".to_string(), "20130524T000000Z".to_string()),
         ];
         let query = [("max-keys", "2".to_string()), ("prefix", "J".to_string())];
-        let auth = authorization(&example(), "GET", "/", &query, &headers, EMPTY_SHA256, "20130524T000000Z");
+        let auth = sign_example("GET", "/", &query, &headers, EMPTY_SHA256, "20130524T000000Z");
         assert!(auth.ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"), "{}", auth);
     }
 

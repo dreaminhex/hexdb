@@ -1,5 +1,6 @@
 pub mod access;
 pub mod clock;
+pub mod cloud_identity;
 pub mod config;
 pub mod logging;
 pub mod engine;

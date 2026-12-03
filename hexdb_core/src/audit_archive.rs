@@ -151,8 +151,10 @@ impl HexDBEngine {
             return None;
         }
         let (endpoint, bucket) = (text("security.audit_archive.endpoint"), text("security.audit_archive.bucket"));
-        let secret = self.config_secret("security.audit_archive.secret_access_key")?;
-        if endpoint.is_empty() || bucket.is_empty() {
+        // No access key: the hex's own AWS identity (an IAM role) signs instead.
+        let access_key_id = text("security.audit_archive.access_key_id");
+        let secret = self.config_secret("security.audit_archive.secret_access_key").map(|s| s.expose().to_string()).unwrap_or_default();
+        if endpoint.is_empty() || bucket.is_empty() || (!access_key_id.is_empty() && secret.is_empty()) {
             return None;
         }
         let region = Some(text("security.audit_archive.region")).filter(|r| !r.is_empty()).unwrap_or_else(|| "us-east-1".into());
@@ -161,7 +163,7 @@ impl HexDBEngine {
         let prefix = if self.partition_map().is_single() { prefix.trim_matches('/').to_string() } else { format!("{}/hex-{}", prefix.trim_matches('/'), self.name) };
         Some(ArchiveConfig {
             provider,
-            store: StoreConfig { endpoint, bucket, region, access_key_id: text("security.audit_archive.access_key_id"), secret_access_key: secret.expose().to_string() },
+            store: StoreConfig { endpoint, bucket, region, access_key_id, secret_access_key: secret },
             prefix,
         })
     }

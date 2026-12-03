@@ -177,7 +177,8 @@ enum Commands {
     },
     /// Rebuild a data folder as the lattice was at a moment, from what point-in-time restore
     /// shipped to an S3-compatible store (credentials: HEXDB_S3_ACCESS_KEY_ID and
-    /// HEXDB_S3_SECRET_ACCESS_KEY, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)
+    /// HEXDB_S3_SECRET_ACCESS_KEY, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY; with none,
+    /// this machine's AWS identity for an AWS S3 endpoint)
     Restore {
         /// The store's endpoint, e.g. https://s3.us-east-1.amazonaws.com
         #[arg(long)]
@@ -852,8 +853,13 @@ async fn run() -> Result<()> {
             let config = load_unwrapped(config_path).await?;
             let keys = config.key_ring().context("The lattice's storage key (storage.encryption_key or [storage.key]) is needed to read what was shipped")?;
             let env = |names: [&str; 2]| names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
-            let access_key_id = env(["HEXDB_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"]).context("Set HEXDB_S3_ACCESS_KEY_ID (or AWS_ACCESS_KEY_ID)")?;
-            let secret_access_key = env(["HEXDB_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"]).context("Set HEXDB_S3_SECRET_ACCESS_KEY (or AWS_SECRET_ACCESS_KEY)")?;
+            // Neither set: the machine's AWS identity (an IAM role) signs, for AWS S3 endpoints.
+            let access_key_id = env(["HEXDB_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"]).unwrap_or_default();
+            let secret_access_key = match env(["HEXDB_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"]) {
+                Some(secret) => secret,
+                None if access_key_id.is_empty() => String::new(),
+                None => anyhow::bail!("Set HEXDB_S3_SECRET_ACCESS_KEY (or AWS_SECRET_ACCESS_KEY) with the access key ID"),
+            };
             let prefix = match prefix {
                 Some(p) => p,
                 None => hexdb_core::network::discovery::resolve_lattice_name(&config, &keys)?.0,

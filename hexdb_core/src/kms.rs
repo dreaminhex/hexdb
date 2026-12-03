@@ -6,7 +6,7 @@
 // again every `check_minutes`: a definite refusal means the key was revoked.
 // See design/customer-managed-keys.md.
 
-use crate::sigv4::{payload_hash, uri_encode, Signer};
+use crate::sigv4::{payload_hash, Signer};
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -212,9 +212,9 @@ impl KeyService {
 
     /// One AWS KMS call (JSON 1.1 protocol, SigV4-signed).
     async fn aws(&self, action: &str, body: &Value) -> std::result::Result<Value, KmsError> {
-        let access_key_id = env("AWS_ACCESS_KEY_ID").ok_or_else(|| KmsError::Refused("AWS_ACCESS_KEY_ID is not set".into()))?;
-        let secret = env("AWS_SECRET_ACCESS_KEY").ok_or_else(|| KmsError::Refused("AWS_SECRET_ACCESS_KEY is not set".into()))?;
-        let token = env("AWS_SESSION_TOKEN");
+        // Not having credentials isn't a refusal of the key: it never fences the hex.
+        let credentials = crate::cloud_identity::aws_credentials().await.map_err(|e| KmsError::Unreachable(format!("AWS credentials: {:#}", e)))?;
+        let (access_key_id, secret, token) = (credentials.access_key_id, credentials.secret_access_key, credentials.session_token);
         let region = aws_region(&self.key_id).ok_or_else(|| KmsError::Refused("storage.key.key_id isn't a KMS key ARN; use the ARN or set AWS_REGION".into()))?;
         let base = env("HEXDB_AWS_KMS_ENDPOINT").unwrap_or_else(|| format!("https://kms.{}.amazonaws.com", region));
         let base = base.trim_end_matches('/').to_string();
@@ -276,36 +276,10 @@ impl KeyService {
         Err(classify_http(status.as_u16(), detail))
     }
 
-    /// An access token for Key Vault, from the client-credentials flow.
+    /// An access token for Key Vault: a client secret, workload identity or a managed identity.
     async fn azure_token(&self) -> std::result::Result<String, KmsError> {
-        let tenant = env("AZURE_TENANT_ID").ok_or_else(|| KmsError::Refused("AZURE_TENANT_ID is not set".into()))?;
-        let client_id = env("AZURE_CLIENT_ID").ok_or_else(|| KmsError::Refused("AZURE_CLIENT_ID is not set".into()))?;
-        let secret = env("AZURE_CLIENT_SECRET").ok_or_else(|| KmsError::Refused("AZURE_CLIENT_SECRET is not set".into()))?;
-        let authority = env("AZURE_AUTHORITY_HOST").unwrap_or_else(|| "https://login.microsoftonline.com".into());
-        let url = format!("{}/{}/oauth2/v2.0/token", authority.trim_end_matches('/'), uri_encode(&tenant));
-        let form = format!(
-            "grant_type=client_credentials&client_id={}&client_secret={}&scope={}",
-            uri_encode(&client_id),
-            uri_encode(&secret),
-            uri_encode("https://vault.azure.net/.default")
-        );
-        let response = self
-            .client
-            .post(&url)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(form)
-            .send()
-            .await
-            .map_err(|e| KmsError::Unreachable(format!("Entra ID: {}", e)))?;
-        let status = response.status();
-        let text = response.text().await.map_err(|e| KmsError::Unreachable(format!("Entra ID: {}", e)))?;
-        let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if status.is_success() {
-            return json["access_token"].as_str().map(str::to_string).ok_or_else(|| KmsError::Unreachable("Entra ID answered without an access token".into()));
-        }
-        let code = json["error"].as_str().unwrap_or_default();
-        let message = json["error_description"].as_str().unwrap_or(text.as_str());
-        Err(classify_http(status.as_u16(), format!("Entra ID answered {} {}: {}", status.as_u16(), code, message.chars().take(300).collect::<String>())))
+        // Not getting a token isn't a refusal of the key: it never fences the hex.
+        crate::cloud_identity::azure_token("https://vault.azure.net").await.map_err(|e| KmsError::Unreachable(format!("Azure credentials: {:#}", e)))
     }
 }
 
