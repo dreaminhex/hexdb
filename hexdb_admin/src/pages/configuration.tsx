@@ -465,7 +465,7 @@ const GROUPS: { id: string; title: string; description: string; prefixes: string
   { id: "ai", title: "AI", description: "AI features use this lattice's own provider and key, never anyone else's. Everything is off until you turn it on.", prefixes: ["ai."] },
   { id: "review", title: "Security reviews", description: "An AI reads the audit trail on a schedule and reports anything worth a look (the Security reviews page lists them).", prefixes: ["security.review."] },
   { id: "alerts", title: "Alert channels", description: "Where critical alerts and flagged reviews go besides email: PagerDuty, SMS, chat webhooks, a signed webhook.", prefixes: ["alerts."] },
-  { id: "backup", title: "Point-in-time restore", description: "Continuous shipping to an S3-compatible store, so the lattice can be restored to any moment in the retention window.", prefixes: ["backup."] },
+  { id: "backup", title: "Backups", description: "The restore drill, which proves each hex's newest backup restores, and continuous shipping to an S3-compatible store for point-in-time restore.", prefixes: ["backup."] },
   { id: "updates", title: "Updates", description: "How rolling updates move Fly.io Machines to a new release (other hexes move themselves or show a command).", prefixes: ["updates."] },
   { id: "files", title: "Files", description: "Malware scanning of uploads. Which scanners run (ClamAV, YARA rules) is set on each hex, under files.scan.", prefixes: ["files."] },
   { id: "quotas", title: "Quotas", description: "How much each user may upload. A user's own quota (Users page) comes first; 0 means no limit.", prefixes: ["quotas."] },

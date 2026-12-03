@@ -487,6 +487,74 @@ function ContinuousCard() {
   )
 }
 
+/** The restore drill on this hex: whether its newest backup was last proven to restore. */
+function DrillCard() {
+  const { me } = useAuth()
+  const allowed = has(me, "maintenance")
+  const state = usePoll(() => (allowed ? api.backupDrill() : Promise.resolve(null)), 15_000, [allowed])
+  const d = state.data
+  if (!d || (!d.last && !d.running)) return null
+  const last = d.last
+  const when = (ms?: number | null) => (ms ? new Date(ms).toLocaleString() : "not yet")
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <IconShieldCheck className="text-muted-foreground size-5" /> Restore drill
+        </CardTitle>
+        <CardDescription>
+          This hex opens a copy of its newest backup as a hex and reads everything back
+          {d.every_days > 0 ? `, every ${d.every_days} day${d.every_days === 1 ? "" : "s"}` : " (scheduled drills are off: backup.drill.every_days)"}.
+        </CardDescription>
+        <CardAction>
+          {d.running ? (
+            <Badge variant="outline" className="gap-1">
+              <IconLoader2 className="size-3.5 animate-spin" /> Checking
+            </Badge>
+          ) : last?.outcome === "ok" ? (
+            <Badge variant="outline" className="gap-1">
+              <IconCircleCheck className="text-status-good size-3.5" /> Restores
+            </Badge>
+          ) : (
+            <Badge variant="outline" className="gap-1">
+              <IconAlertTriangle className="text-status-warning size-3.5" /> {last?.outcome === "failed" ? "Doesn't restore" : "Skipped"}
+            </Badge>
+          )}
+        </CardAction>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-2 text-sm">
+        {last?.reason && (
+          <p className="flex items-start gap-2 text-amber-600 dark:text-amber-400">
+            <IconAlertTriangle className="mt-0.5 size-4 shrink-0" /> {last.reason}
+          </p>
+        )}
+        <div className="text-muted-foreground flex flex-wrap items-center gap-x-8 gap-y-1">
+          <span>Last drill: {when(last?.at)}{last ? ` (backup ${last.backup})` : ""}</span>
+          <span>Last proven: {when(d.last_ok)}</span>
+          {d.next != null && <span>Next: {when(Math.max(d.next, Date.now()))}</span>}
+          <Button
+            size="sm"
+            variant="outline"
+            className="ml-auto"
+            disabled={d.running}
+            onClick={async () => {
+              try {
+                await api.runBackupDrill()
+                toast.success("Checking the newest backup.")
+                await state.refresh()
+              } catch (e) {
+                toast.error(errorMessage(e))
+              }
+            }}
+          >
+            Run now
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
 /** Malware scanning of uploads: the engines and their versions, a warning when it's weaker than it should be, and the quarantine. */
 function ScanCard({ status }: { status: Status }) {
   const { me } = useAuth()
@@ -991,6 +1059,7 @@ export function OverviewPage() {
       <div className="px-4 lg:px-6 empty:hidden">
         <AuditArchiveWarning />
         <ContinuousCard />
+        <DrillCard />
       </div>
       <div className="px-4 lg:px-6">
         <TessellationTable status={status.data} />

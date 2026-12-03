@@ -1193,6 +1193,16 @@ export interface AuditArchive {
   status?: { last_shipped?: number | null; last_error?: string | null; failing_since?: number | null; object_lock?: string | null }
 }
 
+/** This hex's restore drill (GET /backups/drill). */
+export interface BackupDrill {
+  last: { at: number; backup: string; outcome: "ok" | "failed" | "skipped"; reason: string | null; report: unknown } | null
+  last_ok: number | null
+  skipped_in_row: number
+  running: boolean
+  every_days: number
+  next: number | null
+}
+
 export interface ContinuousBackups {
   enabled: boolean
   endpoint?: string
@@ -1363,6 +1373,9 @@ export const api = {
   flush: () => request<{ entries: number; tessellations: number }>("POST", "/flush"),
   /** Continuous shipping for point-in-time restore (GET /backups/continuous). */
   continuousBackups: () => request<ContinuousBackups>("GET", "/backups/continuous"),
+  /** This hex's restore drill, and starting one now. */
+  backupDrill: () => request<BackupDrill>("GET", "/backups/drill"),
+  runBackupDrill: () => request<{ started: boolean }>("POST", "/backups/drill"),
   /** The audit archive's configuration and shipping (administrators). */
   auditArchive: () => request<AuditArchive>("GET", "/audit/archive"),
   /** Send the daily digest now (administrators). */
