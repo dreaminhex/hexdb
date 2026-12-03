@@ -107,6 +107,9 @@ fn ships_and_restores_to_a_moment() -> Result<()> {
     assert_eq!(code.as_u16(), 200);
     assert!(bytes == first, "the first file, byte for byte");
     assert_eq!(then.get_bytes("/media/_files/second.bin", &[])?.0.as_u16(), 404);
+    // A restored lattice ships into the same prefix under a history of its own, and the newest
+    // moment is the most recently proven history's. Stopped here, so it's the original's below.
+    drop(then);
 
     // The newest moment: everything.
     let now = restored(&config, &prefix, None)?;
