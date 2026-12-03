@@ -7,7 +7,7 @@ use reqwest::Method;
 use serde_json::json;
 
 #[test]
-fn updates_report_the_version_and_refuse_a_rollout_without_hosting() -> Result<()> {
+fn updates_report_the_version_and_refuse_a_rollout_without_a_release() -> Result<()> {
     let server = TestServer::start()?;
     let updates = server.request(Method::GET, "/updates", None, &[])?;
     assert_eq!(updates.status, 200, "{}", updates.body);
@@ -22,7 +22,7 @@ fn updates_report_the_version_and_refuse_a_rollout_without_hosting() -> Result<(
 
     let refused = server.request(Method::POST, "/updates/rollout", None, &[])?;
     assert_eq!(refused.status, 409, "{}", refused.body);
-    assert!(refused.body.to_string().contains("isn't hosted"), "{}", refused.body);
+    assert!(refused.body.to_string().contains("no release check has succeeded yet"), "{}", refused.body);
 
     // Administrators only.
     let reader = server.user_with_roles("rita", json!([{ "name": "reader", "tessellations": ["*"] }]))?;
