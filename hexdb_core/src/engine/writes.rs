@@ -25,7 +25,7 @@ use crate::{
     hex::DocKey,
     wal::{WalOp, WalRecord},
 };
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use crate::clock::UtcTime;
 use futures::future::BoxFuture;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -802,7 +802,7 @@ impl HexDBEngine {
     /// `_schema` stamp) so the response shows exactly what is stored. The
     /// commit applies it again, which changes nothing.
     async fn stored_forms(&self, mut items: Vec<BatchItem>) -> Result<(Vec<BatchItem>, Vec<Document>)> {
-        self.guard_file_writes(&mut items).await.context("checking file writes")?;
+        self.guard_file_writes(&mut items).await.map_err(|e| at_stage(e, "checking file writes"))?;
         self.apply_schemas(&mut items).await?;
         // Answers (and idempotency records) show tokens, as stored, never the values.
         self.tokenize_items(&mut items).await?;
@@ -1193,8 +1193,8 @@ impl HexDBEngine {
         let mut items = items;
         let mut seen_children = HashSet::new();
         if !replicated {
-            seen_children = self.trash_deletes(&mut items).await.context("trashing the deleted documents")?;
-            self.guard_file_writes(&mut items).await.context("checking file writes")?;
+            seen_children = self.trash_deletes(&mut items).await.map_err(|e| at_stage(e, "trashing the deleted documents"))?;
+            self.guard_file_writes(&mut items).await.map_err(|e| at_stage(e, "checking file writes"))?;
             if !super::deletes::is_restoring() {
                 self.apply_schemas(&mut items).await?;
             }
@@ -1327,7 +1327,7 @@ impl HexDBEngine {
 
             // Queue to the WAL first so nothing is applied if the WAL is unavailable.
             let created_seqs = created.iter().map(|i| first + *i as u64).collect();
-            let ack = self.wal.append(WalRecord { seq: first, op, time: jiff::Timestamp::now().as_millisecond(), created: created_seqs, origin }).await.context("queueing the write to the write-ahead log")?;
+            let ack = self.wal.append(WalRecord { seq: first, op, time: jiff::Timestamp::now().as_millisecond(), created: created_seqs, origin }).await.map_err(|e| at_stage(e, "queueing the write to the write-ahead log"))?;
             state.next_seq += count;
             let changes = (changes, count);
             for (i, (key, bytes, ttl)) in prepared.iter().enumerate() {
@@ -1372,7 +1372,7 @@ impl HexDBEngine {
         // consumes its numbers, so the feed is told about the range either way.
         let completer = self.changes.completer();
         let completion = tokio::spawn(async move {
-            match ack.wait().await.context("writing to the write-ahead log") {
+            match ack.wait().await.map_err(|e| at_stage(e, "writing to the write-ahead log")) {
                 Ok(()) => {
                     completer.complete(first, count, changes);
                     Ok(())
@@ -1614,3 +1614,13 @@ impl HexDBEngine {
 
 /// A write ready for the WAL: its key, serialized document (None to delete), and TTL.
 type Prepared = (DocKey, Option<Vec<u8>>, Option<i64>);
+
+/// Label an unexpected error with the commit stage it came from (a bare I/O error says nothing
+/// about where it happened). HexDB's own errors, refusals and conflicts, keep their message.
+pub(crate) fn at_stage(e: anyhow::Error, stage: &str) -> anyhow::Error {
+    if e.downcast_ref::<EngineError>().is_some() {
+        e
+    } else {
+        e.context(stage.to_string())
+    }
+}
