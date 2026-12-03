@@ -8,7 +8,7 @@ Pushing a tag such as `v1.0.1` runs [.github/workflows/release.yml](../.github/w
 | --- | --- | --- | --- | --- |
 | Release files | download from GitHub | GitHub Releases | nothing | none |
 | Windows installer | `hexdb-windows-x64.msi` | GitHub Releases | nothing (signing optional) | none |
-| macOS installer | `hexdb-macos-universal.dmg` | GitHub Releases | nothing (signing optional) | `MACOS_*`, `APPLE_*` for signing |
+| macOS installer | `hexdb-macos-universal.dmg` | GitHub Releases | nothing (signing optional) | `MACOS_SIGNING` for signing |
 | curl script | `curl -fsSL .../install.sh \| sh` | GitHub (raw file) | nothing | none |
 | Docker | `docker run ghcr.io/dreaminhex/hexdb` | GitHub Container Registry | make the package public | none |
 | Docker Hub | `docker run dreaminhex/hexdb` | hub.docker.com | an account (or organization) and an access token | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` (+ variable `DOCKERHUB_NAMESPACE`) |
@@ -150,9 +150,23 @@ To remove the macOS warning, join the Apple Developer Program ($99 a year), then
 
 1. In Xcode (**Settings > Accounts > Manage Certificates**) or at developer.apple.com, create a **Developer ID Application** and a **Developer ID Installer** certificate.
 2. In Keychain Access, select both certificates with their private keys, **Export** them into one `.p12` file with a password.
-3. Add the secrets: `MACOS_CERTS_P12` (the output of `base64 -i certs.p12`), `MACOS_CERTS_PASSWORD`, `MACOS_APP_IDENTITY` (for example `Developer ID Application: Your Name (ABCDE12345)`, exactly as Keychain shows it), `MACOS_INSTALLER_IDENTITY` (the `Developer ID Installer: ...` name), `APPLE_ID` (your Apple ID email), `APPLE_TEAM_ID` (the 10-character team ID), and `APPLE_APP_PASSWORD` (an app-specific password from https://account.apple.com).
+3. Set the one secret `MACOS_SIGNING` to a JSON object with all of it (it exists as `{}`, which builds unsigned):
 
-The `dmg` job then signs the binaries, signs and notarizes the package, and staples the ticket. This path hasn't run yet, so watch the first signed build.
+   ```json
+   {
+     "certs_p12": "<the output of base64 -i certs.p12>",
+     "certs_password": "<the .p12's password>",
+     "app_identity": "Developer ID Application: Your Name (ABCDE12345)",
+     "installer_identity": "Developer ID Installer: Your Name (ABCDE12345)",
+     "apple_id": "<your Apple ID email>",
+     "team_id": "ABCDE12345",
+     "app_password": "<an app-specific password from https://account.apple.com>"
+   }
+   ```
+
+   The identities exactly as Keychain shows them. `gh secret set MACOS_SIGNING < signing.json`, then delete the file.
+
+The `macos` job then signs the binaries, signs and notarizes the package, and staples the ticket; its log says "signed" or "unsigned". This path hasn't run yet, so watch the first signed build.
 
 For Windows, the usual choice is Azure Trusted Signing (about $10 a month, after Microsoft verifies the publisher) or an OV certificate from a certificate authority. The workflow doesn't sign Windows files yet; that's a follow-up once you have one.
 
