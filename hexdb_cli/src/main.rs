@@ -9,6 +9,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -194,6 +195,19 @@ enum Commands {
         /// An empty folder for the restored data
         #[arg(long)]
         to: PathBuf,
+        /// Then open the restored folder as a hex, offline, and read everything back
+        #[arg(long)]
+        check: bool,
+    },
+    /// Prove a backup restores: check its files against the list it keeps, open a copy as a
+    /// hex (offline, with this config's keys), read everything back, then delete the copy.
+    /// Exits with an error unless everything matched.
+    VerifyBackup {
+        /// The backup folder (one of those `hexdb backup --list` shows)
+        folder: PathBuf,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Upload files to a files tessellation (needs a token with write access)
     Put {
@@ -828,7 +842,13 @@ async fn run() -> Result<()> {
             let (base, config) = base_url(config_path, url)?;
             files::ls(&config, &base, token, &tessellation, &folder, search.as_deref()).await
         }
-        Commands::Restore { endpoint, bucket, prefix, region, until, to } => {
+        Commands::VerifyBackup { folder, json } => {
+            let config = load_unwrapped(config_path).await?;
+            let keys = config.key_ring().context("The lattice's storage key (storage.encryption_key or [storage.key]) is needed to read the backup")?;
+            let report = hexdb_core::verify::verify_backup(&folder, &config, Arc::new(keys)).await?;
+            print_verify_report(&report, json)
+        }
+        Commands::Restore { endpoint, bucket, prefix, region, until, to, check } => {
             let config = load_unwrapped(config_path).await?;
             let keys = config.key_ring().context("The lattice's storage key (storage.encryption_key or [storage.key]) is needed to read what was shipped")?;
             let env = |names: [&str; 2]| names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
@@ -842,6 +862,7 @@ async fn run() -> Result<()> {
                 Some(t) => Some(t.parse::<jiff::Timestamp>().with_context(|| format!("--until '{}' isn't an RFC 3339 time", t))?.as_millisecond()),
                 None => None,
             };
+            let bucket_name = bucket.clone();
             let store = hexdb_core::objstore::StoreConfig { endpoint, bucket, region, access_key_id, secret_access_key };
             let report = hexdb_core::restore::restore(store, &prefix, until, &to, &keys).await?;
             let when = |ms: i64| jiff::Timestamp::from_millisecond(ms).map(|t| t.to_string()).unwrap_or_default();
@@ -857,6 +878,11 @@ async fn run() -> Result<()> {
             );
             if !report.verified {
                 println!("That base was shipped by HexDB 2.7.0: its files and segments weren't checked against an index, and catalog changes made after it (indexes, schemas, drops) aren't restored.");
+            }
+            if check {
+                let source = format!("{}/{} at {}", bucket_name, prefix, report.target.map(when).unwrap_or_else(|| "the newest moment".into()));
+                let verified = hexdb_core::verify::verify_restored(&to, source, &config, Arc::new(keys)).await?;
+                print_verify_report(&verified, false)?;
             }
             println!("To start it: point storage.path at that folder (with the same storage key) and start the hex.");
             Ok(())
@@ -1351,6 +1377,37 @@ fn spawn_hint(server: &Path) -> String {
 // ---------------------------------------------------------------------------
 // HTTP helpers
 // ---------------------------------------------------------------------------
+
+/// A restore check's report, as text or JSON; an error unless everything matched.
+fn print_verify_report(report: &hexdb_core::verify::VerifyReport, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        let c = &report.content;
+        println!("Checked {} ({}) in {} ms:", report.source, report.kind, report.millis);
+        if let Some(files) = report.files_listed {
+            println!("  {} file(s) against the backup's list", files);
+        }
+        match report.expected_sequence {
+            Some(expected) => println!("  recovery reached sequence {} (the backup holds everything up to {})", c.sequence, expected),
+            None => println!("  recovery reached sequence {}", c.sequence),
+        }
+        println!("  {} document(s) in {} tessellation(s), {} file chunk(s) read", c.documents, c.tessellations.len(), c.chunks);
+        for error in &c.errors {
+            println!("  problem: {}", error);
+        }
+        if c.failures > c.errors.len() {
+            println!("  ...and {} more", c.failures - c.errors.len());
+        }
+    }
+    if !report.ok {
+        bail!("{} problem(s): this doesn't restore as it should", report.content.failures);
+    }
+    if !json {
+        println!("It restores: everything read back.");
+    }
+    Ok(())
+}
 
 fn load(config_path: Option<&Path>) -> Result<HexConfig> {
     load_config_from(config_path).map_err(|e| anyhow!("Failed to load configuration: {}", e))

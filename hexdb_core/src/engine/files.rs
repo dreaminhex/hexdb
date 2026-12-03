@@ -1609,6 +1609,35 @@ impl HexDBEngine {
         Ok(missing)
     }
 
+    /// Read every chunk the file documents reference from this hex's own store (never another
+    /// hex), each authenticated as it's decrypted: how many were read, and what failed.
+    pub(crate) async fn check_file_chunks(&self) -> (usize, Vec<String>) {
+        let (mut read, mut errors) = (0, Vec::new());
+        let (manifests, thumbnails) = match self.file_references().await {
+            Ok(refs) => refs,
+            Err(e) => return (0, vec![format!("the file documents can't be listed: {:#}", e)]),
+        };
+        let mut chunks: Vec<ChunkId> = thumbnails.into_iter().collect();
+        for manifest in manifests {
+            match self.read_local_chunk(manifest).await.and_then(|bytes| Manifest::decode(&bytes)) {
+                Ok(m) => {
+                    read += 1;
+                    chunks.extend(m.chunks.into_iter().map(|(id, _)| id));
+                }
+                Err(e) => errors.push(format!("a file's chunk list {}: {:#}", hex::encode(manifest), e)),
+            }
+        }
+        chunks.sort();
+        chunks.dedup();
+        for chunk in chunks {
+            match self.read_local_chunk(chunk).await {
+                Ok(_) => read += 1,
+                Err(e) => errors.push(format!("chunk {}: {:#}", hex::encode(chunk), e)),
+            }
+        }
+        (read, errors)
+    }
+
     /// Remove chunks no file document (current, earlier version or trashed) references.
     pub async fn collect_file_garbage(&self) -> Result<SweepReport> {
         let _gc = self.file_gc_lock.lock().await;

@@ -71,6 +71,7 @@ pub mod system_follower;
 pub mod sigv4;
 pub mod kms;
 pub mod restore;
+pub mod verify;
 pub mod files;
 pub mod extract;
 pub mod network {
