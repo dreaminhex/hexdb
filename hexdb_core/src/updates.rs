@@ -95,26 +95,93 @@ pub fn is_newer(latest: &str, running: &str) -> bool {
 }
 
 /// Ask `url` for the newest release: GitHub's `{"tag_name", "html_url"}`.
-async fn fetch(url: &str) -> anyhow::Result<(String, String)> {
+async fn fetch(url: &str) -> anyhow::Result<(String, String, String)> {
     #[derive(serde::Deserialize)]
     struct Release {
         tag_name: String,
         #[serde(default)]
         html_url: String,
+        #[serde(default)]
+        body: Option<String>,
     }
     let client = crate::crypt::http_client()
         .user_agent(concat!("HexDB/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(20))
         .build()?;
     let release: Release = client.get(url).header("Accept", "application/vnd.github+json").send().await?.error_for_status()?.json().await?;
-    Ok((release.tag_name.trim_start_matches('v').to_string(), release.html_url))
+    Ok((release.tag_name.trim_start_matches('v').to_string(), release.html_url, release.body.unwrap_or_default()))
+}
+
+/// Email administrators that `latest` is out, once per version per lattice: on the Overseer,
+/// and only if no `update.notified` event names that version yet (it survives restarts and
+/// failovers, unlike the announcement in memory).
+async fn notify_release(engine: &HexDBEngine, config: &UpdatesConfig, latest: &str, url: &str, notes: &str) {
+    if !config.notify || !engine.is_writable() || !crate::email::configured(engine) {
+        return;
+    }
+    let query = crate::audit::AuditQuery { action: Some("update.notified".into()), target: Some(latest.to_string()), limit: Some(1), ..Default::default() };
+    if engine.audit_events(&query).await.is_ok_and(|(events, _)| !events.is_empty()) {
+        return;
+    }
+    let lattice = &engine.config.network.lattice_name;
+    let subject = format!("HexDB {} is available for '{}'", latest, lattice);
+    let text = format!(
+        "HexDB {} is out; this lattice runs {}.\n\nRelease notes: {}\n\n{}\n\nTo update, an administrator opens the admin UI's Updates page and presses Update: the hexes are updated one at a time, the Overseer last, so the lattice keeps running.",
+        latest,
+        engine.version,
+        url,
+        notes.chars().take(4000).collect::<String>()
+    );
+    let html = release_email_html(lattice, latest, &engine.version, url, notes);
+    let to = match engine.administrator_emails().await {
+        Ok(to) if !to.is_empty() => to,
+        _ => return,
+    };
+    match crate::email::send_html(engine, &to, &subject, &text, &html).await {
+        Ok(()) => engine.audit("system", "update.notified", latest, serde_json::json!({ "running": engine.version, "to": to.len() })).await,
+        Err(e) => warn!("⚠️ Couldn't email administrators about HexDB {}: {:#}", latest, e),
+    }
+}
+
+/// The release email in HexDB's layout: the versions, the notes' headings and first lines,
+/// and where to update.
+fn release_email_html(lattice: &str, latest: &str, running: &str, url: &str, notes: &str) -> String {
+    use crate::email_layout as l;
+    let mut body = l::banner(l::Tone::Info, &format!("HexDB {} is available", latest), &l::para(&format!("This lattice runs {}.", running)));
+    // The notes are Markdown: show the first paragraph and the section headings with their first point.
+    let mut summary = Vec::new();
+    for line in notes.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if summary.len() >= 14 {
+            break;
+        }
+        let plain = line.trim_start_matches('#').trim_start_matches("- ").replace("**", "").replace('`', "");
+        if line.starts_with('#') {
+            summary.push(format!(r#"<div style="font-weight:700;margin:10px 0 2px 0">{}</div>"#, l::esc(&plain)));
+        } else if summary.is_empty() || line.starts_with("- ") {
+            let short: String = plain.chars().take(220).collect();
+            summary.push(l::para(&if short.len() < plain.len() { format!("{}...", short) } else { short }));
+        }
+    }
+    if !summary.is_empty() {
+        body.push_str(&l::section("What's new", &summary.concat()));
+    }
+    body.push_str(&l::section(
+        "Updating",
+        &format!(
+            r#"{}<p style="margin:14px 0 6px 0"><a href="{}" style="display:inline-block;background:{};color:#ffffff;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:6px;font-family:sans-serif;font-size:14px">Read the release notes</a></p>"#,
+            l::para("An administrator opens the admin UI's Updates page and presses Update. The hexes are updated one at a time, the Overseer last, so the lattice keeps running."),
+            l::esc(url),
+            l::BRAND
+        ),
+    ));
+    l::page(lattice, &format!("HexDB {} is available", latest), &format!("This lattice runs {}.", running), &body)
 }
 
 /// Check once and remember the answer; announce a release newer than this hex's version.
 pub async fn check_now(engine: &HexDBEngine, config: &UpdatesConfig) -> ReleaseCheck {
     let mut result = ReleaseCheck { enabled: true, checked: Some(jiff::Timestamp::now().as_millisecond()), ..Default::default() };
     match fetch(&config.url).await {
-        Ok((latest, url)) => {
+        Ok((latest, url, notes)) => {
             result.latest = Some(latest.clone());
             result.url = Some(url.clone());
             let newer = is_newer(&latest, &engine.version);
@@ -123,6 +190,9 @@ pub async fn check_now(engine: &HexDBEngine, config: &UpdatesConfig) -> ReleaseC
                 *ANNOUNCED.lock().unwrap() = Some(latest.clone());
                 warn!("⬆️  HexDB {} is available; this hex runs {}. Release notes: {}", latest, engine.version, url);
                 engine.audit("system", "update.available", &latest, serde_json::json!({ "running": engine.version, "latest": latest, "url": url })).await;
+            }
+            if newer {
+                notify_release(engine, config, &latest, &url, &notes).await;
             }
         }
         Err(e) => {
@@ -554,6 +624,16 @@ async fn step_down(engine: &HexDBEngine) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_release_email_shows_versions_and_notes() {
+        let notes = "HexDB 2.8.0: updates from the admin UI.\n\n## Updates\n\n- **One button.** Every hex, one at a time.\n- Signed releases.\n";
+        let html = release_email_html("lab", "2.8.0", "2.7.2", "https://github.com/dreaminhex/hexdb/releases/tag/v2.8.0", notes);
+        for expected in ["HexDB 2.8.0 is available", "This lattice runs 2.7.2", "What&#39;s new", "Updates", "One button. Every hex", "releases/tag/v2.8.0", "hexdb-logo.png"] {
+            assert!(html.contains(expected), "missing {:?}", expected);
+        }
+        assert!(!html.contains("**"), "Markdown emphasis is stripped");
+    }
 
     #[test]
     fn versions_compare_by_number_and_pre_release() {

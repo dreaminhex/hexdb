@@ -658,6 +658,9 @@ impl Default for GeoipConfig {
 /// Checking for new HexDB releases (see `crate::updates`).
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct UpdatesConfig {
+    /// Email administrators once when a newer release is out (needs outbound email).
+    #[serde(default = "default_true")]
+    pub notify: bool,
     /// Ask `url` for the newest release a minute after starting, then daily.
     #[serde(default = "default_true")]
     pub check: bool,
@@ -686,7 +689,7 @@ fn default_updates_url() -> String {
 
 impl Default for UpdatesConfig {
     fn default() -> Self {
-        UpdatesConfig { check: true, url: default_updates_url(), control_url: String::new(), control_token: String::new() }
+        UpdatesConfig { check: true, notify: true, url: default_updates_url(), control_url: String::new(), control_token: String::new() }
     }
 }
 
