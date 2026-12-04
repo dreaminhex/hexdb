@@ -126,6 +126,15 @@ jobs:
           cargo build --locked -p hexdb_api -p hexdb_cli
           cargo test --locked -p hexdb_core --lib objstore
           cargo test --locked -p hexdb_tests --test point_in_time
+      # The same object store against AWS S3 itself, which checks what RustFS doesn't. Skips
+      # itself without the secrets (forks, Dependabot).
+      - name: Test against AWS S3
+        env:
+          HEXDB_REAL_S3_BUCKET: ${{ secrets.HEXDB_REAL_S3_BUCKET }}
+          HEXDB_REAL_S3_REGION: ${{ secrets.HEXDB_REAL_S3_REGION }}
+          HEXDB_REAL_S3_KEY: ${{ secrets.HEXDB_REAL_S3_KEY }}
+          HEXDB_REAL_S3_SECRET: ${{ secrets.HEXDB_REAL_S3_SECRET }}
+        run: cargo test --locked -p hexdb_tests --test real_s3
 
   drivers:
     name: Drivers
