@@ -251,6 +251,18 @@ impl HexDBEngine {
     /// request is refused). Fails if the caller may not change a document the
     /// delete would reach, or if it would remove more than MAX_DELETE.
     pub(crate) async fn plan_cascade(&self, roots: &[DocKey], written: &HashSet<DocKey>) -> Result<CascadePlan> {
+        // On a split lattice, children can be in any partition and this one only sees its own:
+        // a cascade, detach or restrict would miss the others. Refused before anything is
+        // written until cross-partition transactions (design/partitioning-stage-3.md).
+        if !self.partition_map().is_single() {
+            if let Some(root) = roots.iter().find(|k| !self.child_links(&k.tessellation).is_empty()) {
+                return Err(EngineError::Conflict(format!(
+                    "cross_partition: documents in '{}' have linked children, which can be in any partition of a split lattice; deleting them isn't available yet. Nothing was written.",
+                    root.tessellation
+                ))
+                .into());
+            }
+        }
         let mut plan = CascadePlan::default();
         let mut going: HashSet<DocKey> = roots.iter().cloned().collect();
         let mut detach: HashMap<DocKey, (Document, u64, String)> = HashMap::new();
@@ -877,6 +889,17 @@ impl HexDBEngine {
                 if !self.tessellation_exists(&link.tessellation) {
                     return Err(missing(&format!("names {}, but '{}' doesn't exist", id, link.tessellation)));
                 }
+                // A parent in another partition can't be checked (or held) from here.
+                let map = self.partition_map();
+                if !map.is_single() && Some(map.partition_of(&link.tessellation, id)) != self.my_partition() {
+                    return Err(EngineError::Conflict(format!(
+                        "cross_partition: '{}' names {}, which is in partition {}; an enforced link to another partition isn't available yet. Nothing was written.",
+                        field,
+                        id,
+                        map.partition_of(&link.tessellation, id)
+                    ))
+                    .into());
+                }
                 let (found, seq) = self.read_latest(&parent).await?;
                 if found.is_none() {
                     return Err(missing(&format!("names {}, which doesn't exist", id)));
@@ -1460,6 +1483,46 @@ mod tests {
         let refused = engine.transaction(&ops, None).await.unwrap_err();
         assert!(matches!(kind(&refused), Some(EngineError::ParentMissing(_)) | Some(EngineError::Invalid(_))), "{:#}", refused);
         assert!(exists(&engine, "customers", &ulid::Ulid::from_string(&ada).unwrap()).await);
+        engine.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On a split lattice, children and parents can be in any partition, and a hex only
+    /// sees its own: deletes with linked children, and enforced links to a parent in
+    /// another partition, are refused before anything is written (until stage 3).
+    #[tokio::test]
+    async fn split_lattices_refuse_links_across_partitions() {
+        use crate::partitioning::{Partition, PartitionMap};
+        let (engine, dir) = crate::engine::test_engine().await;
+        engine.create_tessellation("customers", "user").unwrap();
+        link(&engine, "messages", json!({ "customer_id": { "type": "string", "nullable": true, "parent": { "tessellation": "customers", "on_delete": "cascade", "enforce": true } } })).await;
+        engine.create_tessellation("notes", "user").unwrap();
+        let ada = engine.insert_json("customers", json!({ "name": "Ada" }), None).await.unwrap().id;
+        let low: crate::slicing::SliceMask = (1u64 << 32) - 1;
+        engine.set_partition_map_for_test(PartitionMap {
+            epoch: 2,
+            partitions: vec![Partition { id: 0, slices: low, hexes: vec![engine.id.to_string()] }, Partition { id: 1, slices: !low, hexes: vec!["b0".into()] }],
+        });
+        let map = engine.partition_map();
+        let conflict = |e: &anyhow::Error| matches!(kind(e), Some(EngineError::Conflict(m)) if m.starts_with("cross_partition"));
+
+        // A parent with linked children: refused, and still there.
+        let refused = engine.delete_document("customers", &ada.to_string(), None).await.unwrap_err();
+        assert!(conflict(&refused), "{:#}", refused);
+        assert!(exists(&engine, "customers", &ada).await);
+        // A tessellation without children deletes as usual.
+        let note = engine.insert_json("notes", json!({ "text": "x" }), None).await.unwrap().id;
+        assert!(engine.delete_document("notes", &note.to_string(), None).await.unwrap().value);
+
+        // An enforced link to a parent in the other partition: refused before it's looked up.
+        let elsewhere = std::iter::repeat_with(ulid::Ulid::generate).find(|id| map.partition_of("customers", *id) == 1).unwrap();
+        let refused = engine.insert_json("messages", json!({ "customer_id": elsewhere.to_string() }), None).await.unwrap_err();
+        assert!(conflict(&refused), "{:#}", refused);
+        // One in this partition is checked as before.
+        if map.partition_of("customers", ada) == 0 {
+            engine.insert_json("messages", json!({ "customer_id": ada.to_string() }), None).await.unwrap();
+        }
+        engine.set_partition_map_for_test(PartitionMap::default());
         engine.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

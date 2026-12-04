@@ -1,6 +1,6 @@
 # Design: partitioned writes, stage 3 (two-phase commit)
 
-Status: proposal for review (2026-12-04), before any code. It builds on design/partitioning.md (decisions 2026-11-19) and design/partitioning-stage-2.md (accepted 2026-11-23, built and released as a preview in 2.7).
+Status: accepted 2026-12-04 (decisions below), before any code. It builds on design/partitioning.md (decisions 2026-11-19) and design/partitioning-stage-2.md (accepted 2026-11-23, built and released as a preview in 2.7).
 
 Stage 3: writes that span partitions commit atomically. That covers transactions, bulk writes with an `Idempotency-Key`, upserts by key fields, unique indexes, enforced parent links, cascading deletes and dead-lettering to a queue in another partition. Everything stays behind `partitioning.enabled`, and a one-partition lattice behaves exactly as today: every cross-partition path starts with "is the map single?" and takes today's code if it is.
 
@@ -144,3 +144,10 @@ Each step is testable alone. Steps 1 and 2 change nothing outside a split lattic
 4. **Merged reads**: aggregations, SQL, GraphQL, `near`, `after` cursors and live change streams.
    - (Recommended) A separate stage after 3, since they're read paths with no effect on safety.
    - Or folded into stage 3.
+
+## Decisions (2026-12-04)
+
+1. **The cascade gap** is closed now, in 2.8.3: on a split lattice, deletes whose tessellation has child links, and enforced-link writes whose parent is in another partition, are refused before anything is written. Stage 3 replaces the refusal with cross-partition cascades.
+2. **Acknowledged after every participant applied it.**
+3. **The coordinator of a request with an `Idempotency-Key` is chosen by the key's hash**, and its record lives there.
+4. **Merged reads are a separate stage after 3.**
