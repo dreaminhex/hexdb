@@ -16,7 +16,7 @@ import {
   IconRefresh,
   IconShieldCheck,
 } from "@tabler/icons-react"
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { JoinDialog } from "@/components/join-dialog"
 import { Badge } from "@/components/ui/badge"
@@ -446,6 +446,8 @@ function ContinuousCard() {
   if (!c || !c.enabled) return null
   const when = (ms?: number | null) => (ms ? new Date(ms).toLocaleString() : "not yet")
   const failing = !!c.failing_since
+  // The first pass ships a whole base and can take minutes; until it's done nothing else is known.
+  const firstPass = !c.last_pass && !failing ? c.in_progress : null
   return (
     <Card>
       <CardHeader>
@@ -462,6 +464,8 @@ function ContinuousCard() {
             <Badge variant="outline" className="gap-1">
               <IconAlertTriangle className="text-status-warning size-3.5" /> Failing
             </Badge>
+          ) : firstPass ? (
+            <Badge variant="outline">First pass running</Badge>
           ) : (
             <Badge variant="outline" className="gap-1">
               <IconCircleCheck className="text-status-good size-3.5" /> Shipping
@@ -471,6 +475,12 @@ function ContinuousCard() {
       </CardHeader>
       <CardContent className="flex flex-col gap-2 text-sm">
         {c.waiting && <p className="text-muted-foreground">{c.waiting}</p>}
+        {firstPass && (
+          <p className="text-muted-foreground">
+            First pass running since {when(firstPass.since)}, now at: {firstPass.step}. A large lattice's first base can take several minutes;
+            restorable moments show once it's done.
+          </p>
+        )}
         {c.last_error && (
           <p className="flex items-start gap-2 text-amber-600 dark:text-amber-400">
             <IconAlertTriangle className="mt-0.5 size-4 shrink-0" /> Failing since {when(c.failing_since)}: {c.last_error.message}

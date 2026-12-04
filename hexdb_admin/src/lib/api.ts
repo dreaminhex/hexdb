@@ -1223,6 +1223,8 @@ export interface ContinuousBackups {
   failing_since?: number | null
   /** Why this hex doesn't ship right now (null: it ships). */
   waiting?: string | null
+  /** The pass running now: when it started and its step (base backup, file content, changes, retention). */
+  in_progress?: { since: number; step: string } | null
 }
 
 export interface NewUser {

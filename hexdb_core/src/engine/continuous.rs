@@ -160,6 +160,9 @@ pub struct Runtime {
     journaling: std::sync::atomic::AtomicBool,
     /// Journaling was off for a while: catalog changes then are only in a new base.
     journal_gap: std::sync::atomic::AtomicBool,
+    /// The pass running now: when it started and its step. A first pass with a large base
+    /// takes minutes, and the status would otherwise show nothing until it's done.
+    pass: Mutex<Option<(i64, &'static str)>>,
 }
 
 impl Default for Runtime {
@@ -173,6 +176,7 @@ impl Default for Runtime {
             waiting: Default::default(),
             unshipped_from: Default::default(),
             failing_since: Default::default(),
+            pass: Default::default(),
             alerted: Default::default(),
             journal_counter: Default::default(),
             journaling: std::sync::atomic::AtomicBool::new(true),
@@ -334,6 +338,7 @@ impl HexDBEngine {
             "last_error": error.map(|(at, message)| json!({ "at": at, "message": message })),
             "failing_since": *self.continuous.failing_since.lock().unwrap(),
             "waiting": *self.continuous.waiting.lock().unwrap(),
+            "in_progress": self.continuous.pass.lock().unwrap().map(|(since, step)| json!({ "since": since, "step": step })),
         })
     }
 
@@ -359,7 +364,10 @@ impl HexDBEngine {
         if blocked.is_some() {
             return;
         }
-        match self.ship_pass(&config).await {
+        *self.continuous.pass.lock().unwrap() = Some((now_ms(), "starting"));
+        let outcome = self.ship_pass(&config).await;
+        *self.continuous.pass.lock().unwrap() = None;
+        match outcome {
             Ok(()) => {
                 *self.continuous.last_error.lock().unwrap() = None;
                 let was_failing = self.continuous.failing_since.lock().unwrap().take();
@@ -387,6 +395,12 @@ impl HexDBEngine {
         }
     }
 
+    fn pass_step(&self, step: &'static str) {
+        if let Some((_, current)) = self.continuous.pass.lock().unwrap().as_mut() {
+            *current = step;
+        }
+    }
+
     async fn ship_pass(&self, config: &ContinuousConfig) -> Result<()> {
         let store = ObjectStore::new(config.store.clone())?;
         let history = self.catalog.lock().unwrap().history_id.clone();
@@ -404,6 +418,7 @@ impl HexDBEngine {
         let indexed_base = state.bases.iter().rev().find(|b| b.indexed).map(|b| b.created);
         let first_base = state.bases.is_empty();
         if first_base {
+            self.pass_step("base backup");
             self.ship_base(&store, &root, &mut state).await?;
             // The boundary came before the base: the base itself proves its own moment.
             state.proven_until = state.proven_until.max(state.bases.last().map(|b| b.created).unwrap_or(0));
@@ -412,9 +427,11 @@ impl HexDBEngine {
         // closed segments refer to. Garbage collection waits for it.
         {
             let _gc = self.file_gc_lock.lock().await;
+            self.pass_step("file content");
             self.ship_packs(&store, &root, &mut state).await?;
         }
         // 3. Catalog changes, 4. the closed segments.
+        self.pass_step("changes");
         self.ship_journal(&store, &root).await?;
         self.ship_segments(&store, &root, &mut state).await?;
         if let Some(b) = boundary {
@@ -425,6 +442,7 @@ impl HexDBEngine {
         let mut pruned_for_base = first_base;
         let gap = self.continuous.journal_gap.load(Ordering::Acquire);
         if !first_base && (gap || indexed_base.is_none_or(|created| now_ms() - created > config.base_hours as i64 * 3_600_000)) {
+            self.pass_step("base backup");
             self.ship_base(&store, &root, &mut state).await?;
             pruned_for_base = true;
         }
@@ -435,6 +453,7 @@ impl HexDBEngine {
         // 6. Retention, every few minutes or after a base, not every pass.
         let prune_due = pruned_for_base || self.continuous.last_prune.lock().unwrap().is_none_or(|at| at.elapsed() >= PRUNE_EVERY);
         if prune_due {
+            self.pass_step("retention");
             self.prune_shipped(&store, &root, &mut state, config).await?;
             *self.continuous.last_prune.lock().unwrap() = Some(Instant::now());
         }
