@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { IconCopy, IconLoader2, IconShieldCheck, IconShieldOff } from "@tabler/icons-react"
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { QrCode } from "@/components/qr-code"
 import { Badge } from "@/components/ui/badge"

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState } from "react"
 import { IconEye, IconEyeOff, IconFileDescription, IconFolders, IconHexagon, IconKey, IconLoader2, IconLock, IconPlus, IconTrash } from "@tabler/icons-react"
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { IndexesDialog } from "@/components/indexes-dialog"

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { IconAlertTriangle, IconLoader2, IconMail, IconPlayerPlay, IconShieldCheck } from "@tabler/icons-react"
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { AlertChannelsCard } from "@/components/alert-channels-card"
 import { Badge } from "@/components/ui/badge"

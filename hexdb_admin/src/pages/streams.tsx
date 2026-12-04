@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { IconArrowRight, IconLoader2, IconPencil, IconPlayerPause, IconPlayerPlay, IconPlus, IconSend, IconTrash } from "@tabler/icons-react"
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { CodeSnippets } from "@/components/code-snippets"
 import { ConfirmDialog } from "@/components/confirm-dialog"

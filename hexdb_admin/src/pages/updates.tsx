@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { IconCircleArrowUp, IconExternalLink, IconLoader2 } from "@tabler/icons-react"
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { RolloutProgress } from "@/components/rollout-progress"

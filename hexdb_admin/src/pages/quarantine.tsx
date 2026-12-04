@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { IconAlertTriangle, IconLoader2, IconRefresh, IconRestore, IconShieldCheck, IconTrash } from "@tabler/icons-react"
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Badge } from "@/components/ui/badge"

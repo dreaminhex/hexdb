@@ -1,4 +1,4 @@
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { api, errorMessage } from "@/lib/api"
 import { formatNumber } from "@/lib/format"

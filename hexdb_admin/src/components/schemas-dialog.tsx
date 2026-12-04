@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { type Completion } from "@codemirror/autocomplete"
 import { IconArrowBackUp, IconCheck, IconClockPause, IconEdit, IconLoader2, IconPlayerPlay, IconTrash } from "@tabler/icons-react"
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { JsonEditor, parseJson } from "@/components/json-editor"
 import { Badge } from "@/components/ui/badge"

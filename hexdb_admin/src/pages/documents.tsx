@@ -13,7 +13,7 @@ import {
   IconPlus,
   IconTrash,
 } from "@tabler/icons-react"
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { CodeEditor } from "@/components/code-editor"
 import { ConfirmDialog } from "@/components/confirm-dialog"

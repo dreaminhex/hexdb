@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { IconCopy, IconKey, IconLoader2, IconTrash } from "@tabler/icons-react"
-import { toast } from "sonner"
+import { toast } from "@/lib/toast"
 
 import { MfaCard } from "@/components/mfa-card"
 import { Badge } from "@/components/ui/badge"
