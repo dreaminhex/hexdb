@@ -1,0 +1,146 @@
+# Design: partitioned writes, stage 3 (two-phase commit)
+
+Status: proposal for review (2026-12-04), before any code. It builds on design/partitioning.md (decisions 2026-11-19) and design/partitioning-stage-2.md (accepted 2026-11-23, built and released as a preview in 2.7).
+
+Stage 3: writes that span partitions commit atomically. That covers transactions, bulk writes with an `Idempotency-Key`, upserts by key fields, unique indexes, enforced parent links, cascading deletes and dead-lettering to a queue in another partition. Everything stays behind `partitioning.enabled`, and a one-partition lattice behaves exactly as today: every cross-partition path starts with "is the map single?" and takes today's code if it is.
+
+## What the code does today
+
+A survey of the 2.8.2 code found the following. Each point shapes a rule below.
+
+1. **Transactions are optimistic, with no locks.** `run_transaction` (transactions.rs:301) plans the transaction, then commits with `commit_checked`/`commit_with`. These validate every touched document's version under the commit lock and plan again if one changed (up to `MAX_WRITE_RETRIES`). Nothing holds a document between the plan and the commit. Two-phase commit needs a hold that survives across two round trips and a failover, so stage 3 adds one: the prepared set below.
+2. **The WAL has three operations:** `Put`, `Delete` and `Batch` (wal.rs:64). Replication, snapshots, backups and point-in-time restore all understand exactly these.
+3. **Inserts never cross partitions.** `new_document_id` draws a new ID until it falls in the receiving hex's partition (partitioning.rs:297). A transaction's inserts all land in the partition that coordinates it.
+4. **Refusals in place:**
+   - Transactions naming a document in another partition, and `delete_where` inside a transaction (transactions.rs:267).
+   - Upserts by key fields (writes.rs:596).
+   - Creating a unique index on a split lattice (indexing.rs:39).
+   - Aggregations, SQL, GraphQL, `near` and live change streams across partitions (forward.rs:709). These are reads, so they aren't stage 3's work; see the decisions.
+5. **A gap in stage 2: cascades and parent links aren't refused across partitions.** The stage 2 note says they are, but neither path checks partitions:
+   - `plan_cascade` (deletes.rs:253) finds children with `matching_documents`, which reads only this partition. On a split lattice, children in another partition are left in place, pointing at a deleted parent. A `restrict` child in another partition doesn't block the delete.
+   - `parent_checks` (deletes.rs:836) reads the parent locally. A child whose parent is in another partition is refused as "parent missing". That's safe, but wrong.
+
+   Partitioning is a preview, and multi-partition maps are only allowed on empty lattices, so this affects test data at most. It still breaks a stated guarantee. See decision 1.
+
+## The approach: records as documents, not new WAL operations
+
+Every record two-phase commit needs is an ordinary system document, written with `Put` in an ordinary commit. That gives three things for free:
+- Replication with `min_acks`.
+- Failover: a new Overseer has every record its predecessor acknowledged.
+- Backups and point-in-time restore. There's no new WAL operation, so every tool that reads the WAL, and every older replica, keeps working.
+
+Two new partition-local system tessellations, added to `PARTITION_LOCAL_TESSELLATIONS`:
+
+- **`_tx`, in the coordinator's partition: the decision.**
+  - `{id, participants: [partition...], state: preparing | committed | aborted, created, idempotency, result}`.
+  - Writing `state: committed` with `min_acks` is the commit point.
+- **`_tx_prepared`, in each participant's partition: what it promised.**
+  - `{tx, coordinator, items: [the batch it will commit: puts and deletes with their expected versions], created}`.
+  - Writing it with `min_acks` is the yes vote.
+
+## The protocol
+
+The hex that receives a cross-partition write forwards it to its own partition's Overseer, which **coordinates** (a request with an `Idempotency-Key` may go elsewhere: decision 3). Inserts land in the receiving hex's partition (3).
+
+1. **Plan.** The coordinator plans the transaction as today.
+   - Operations on documents in other partitions are read from those partitions' Overseers: a strong read with the version.
+   - The plan splits into one batch per partition, each with its version checks.
+   - A plan that touches one partition commits there as today. That's the fast path, and nothing below happens.
+2. **Begin.** The coordinator writes `_tx {state: preparing}` with `min_acks`.
+3. **Prepare.** Each participant (the coordinator included) checks its batch under its commit lock:
+   - versions;
+   - `if_match`;
+   - schemas, write permissions and row security, for the calling user, whose identity travels signed on the internal request as forwarding does now;
+   - that none of its keys is already prepared.
+
+   If every check passes, it commits `_tx_prepared` with `min_acks`, adds the batch's keys to its **prepared set**, and votes yes. Otherwise it votes no and writes nothing.
+4. **Decide.**
+   - All yes: the coordinator commits `_tx {state: committed}` with `min_acks`.
+   - Any no, or no answer within `transactions.prepare_timeout` (default 10 s): it commits `aborted`.
+5. **Apply.** Each participant commits, in one batch:
+   - its prepared items;
+   - the deletion of its `_tx_prepared` record;
+   - its idempotency record, if the request had a key.
+
+   It then removes the keys from its prepared set. On abort, it deletes the record and releases the keys. These commits go on each partition's change feed as ordinary changes, tagged with the transaction's ID.
+6. **Answer.** The coordinator answers once every participant has applied (decision 2), then deletes its `_tx` record. The decision stays in the WAL and in backups.
+
+### The prepared set
+
+- It's an in-memory set of keys on each partition Overseer, rebuilt from `_tx_prepared` when a hex becomes Overseer, before it takes writes.
+- `commit_inner` checks every item against it under the commit lock. That's the one place every write passes through: single-document writes, bulk writes, transactions, cascades, `update_where` and TTL expiry.
+- A write to a prepared key waits for the transaction to finish (up to the request's deadline, as writes are held during a handover), then goes ahead or gets 409.
+- Reads aren't blocked. They see the last committed version, never a prepared one.
+
+### Failures
+
+Each step is safe to crash at, because each durable record is written before anything acts on it:
+
+- **The coordinator's Overseer fails.** Its successor reads `_tx` on taking over:
+  - `preparing`: it decides `aborted`. No participant has applied anything, because none applies without a decision.
+  - `committed`: it tells every participant to apply. Applying is idempotent: a participant with no `_tx_prepared` record for the transaction has already applied it.
+- **A participant's Overseer fails after voting yes.** Its successor rebuilds the prepared set from `_tx_prepared` and asks the coordinator for the decision. It never decides on its own.
+- **A participant fails before voting.** The coordinator times out and aborts.
+- **A partition loses quorum while it holds prepared keys.** Writes to those keys wait, as all its writes do. The other partitions' writes don't.
+- **Orphans.** A `_tx_prepared` record older than 2 x `prepare_timeout` makes its partition ask the coordinator. A coordinator that has no `_tx` record for it answers `aborted`: a transaction is begun before anything is prepared, so a missing record means it never committed.
+
+## What uses it
+
+- **Transactions.** The refusals at transactions.rs:267 go. `delete_where` in a transaction:
+  - fans out to find its documents;
+  - adds each as an operation with its version;
+  - runs as above.
+
+  This gives the same isolation as a one-partition `delete_where` today: documents that match after planning aren't included.
+- **Bulk writes with `Idempotency-Key`** run as a transaction. The idempotency record goes in the coordinator's partition with the decision, where a retry looks for it. Which partition coordinates a request with a key is decision 3.
+- **Unique indexes, with reservation documents.**
+  - A new system tessellation `_unique` holds one document per (tessellation, index, value), naming the document that holds the value.
+  - It's placed by the hash of (tessellation, index, value), a new `Placement::ByKey`, not by who wrote it.
+  - A write that sets, changes or clears a unique value is a transaction over the document's partition and the reservations' partitions. A delete releases its reservations.
+  - Creating a unique index on a split lattice builds the reservations partition by partition, and refuses if two documents share a value.
+  - Single-partition lattices keep today's index check. No reservations, no cost.
+- **Upserts by key fields** look the key up in `_unique`. The key fields must be a unique index on a split lattice, and the refusal says so if they aren't. The upsert then runs as a transaction on that document, or as an insert plus a reservation.
+- **Enforced parent links.** `parent_checks` reads the parent from its partition and adds it to the transaction as a `check` operation with its version. The parent can't be deleted while the child is being written, and vice versa.
+- **Cascading deletes and restrict links.** `plan_cascade` finds children through the fan-out query instead of `matching_documents`. `restrict` children anywhere block the delete. The whole cascade (deletes, detaches and the `_deletes` batch record) is one transaction. A large cascade becomes a transaction with many participants, so it's bounded by `transactions.max_partitions` and `MAX_TRANSACTION_OPS`: a cascade over either is refused before anything is written.
+- **Dead-lettering to a queue in another partition** is a two-operation transaction: remove from the source, add to the dead-letter queue.
+
+## Limits and costs
+
+- A cross-partition write costs two round trips between Overseers and three replicated commits more than a one-partition write. Single-partition writes cost nothing extra: they check the prepared set, an in-memory lookup.
+- At most `transactions.max_partitions` (default 16) participants. Over `MAX_TRANSACTION_OPS` is refused, as now.
+- Mixed versions: cross-partition writes are refused (409 `cross_partition`, as in stage 2) until every hex reports a version that understands them. That's the same rule as the epoch.
+- Backups: a backup of each partition can still land between one partition's apply and another's. A consistent cut across partitions is stage 5. Until then, restoring a split lattice can show half of a cross-partition transaction, and the preview's warning stays.
+
+## Order of work
+
+Each step is testable alone. Steps 1 and 2 change nothing outside a split lattice.
+
+1. Close the cascade gap (5) as decision 1 says.
+2. `_tx`, `_tx_prepared`, the prepared set in `commit_inner`, and rebuilding it on becoming Overseer.
+   - Tests: a prepared key blocks a single-document write, and survives a failover of the participant's Overseer.
+3. The coordinator: plan across partitions, begin, prepare, decide, apply, recovery on takeover.
+   - Tests: fault injection before and after each durable record, in both the coordinator and a participant, with `min_acks`. Every run ends with the transaction entirely applied or entirely absent, and no key left prepared.
+4. Transactions and idempotent bulk writes across partitions; `delete_where` in transactions.
+5. Parent links, cascades and restrict across partitions.
+6. `_unique` reservations, unique indexes on split lattices, upserts by key.
+7. Cross-partition dead-lettering.
+8. A randomized workload in CI on a schedule, on a 2x3 lattice:
+   - transfers between accounts in different partitions, with failovers in each group;
+   - check: the total balance never changes, and no transfer is applied twice or half.
+
+   Then the manual, release notes, and the preview's list of limits updated.
+
+## Decisions needed
+
+1. **The cascade gap in the stage 2 preview.**
+   - (Recommended) Refuse, now in a 2.8.x patch, deletes whose tessellation has child links and enforced-link writes whose parent is in another partition, as the stage 2 note promised.
+   - Or leave it until stage 3 fixes it properly.
+2. **When a cross-partition write is acknowledged.**
+   - (Recommended) Once every participant has applied it. A read right after the answer sees the whole write, at the cost of waiting out a participant's failover (up to the 30 s handover hold) before answering.
+   - Or once the decision is durable. That's faster, but a read in another partition can briefly miss it.
+3. **Where an idempotent request's record lives.**
+   - (Recommended) In the coordinator's partition, with the coordinator chosen by the key's hash rather than by the receiving hex, so a retry that arrives at a different hex still finds it.
+   - Or the receiving hex's partition. That's simpler, but a retry through another hex could apply the write twice.
+4. **Merged reads**: aggregations, SQL, GraphQL, `near`, `after` cursors and live change streams.
+   - (Recommended) A separate stage after 3, since they're read paths with no effect on safety.
+   - Or folded into stage 3.
