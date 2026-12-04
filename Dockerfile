@@ -80,8 +80,8 @@ RUN apk upgrade --no-cache \
  && apk add --no-cache ca-certificates-bundle setpriv \
  && addgroup -S -g 10001 hexdb \
  && adduser -S -D -H -u 10001 -G hexdb -h /var/lib/hexdb -s /sbin/nologin hexdb \
- && mkdir -p /var/lib/hexdb /etc/hexdb \
- && chown hexdb:hexdb /var/lib/hexdb
+ && mkdir -p /var/lib/hexdb /var/lib/backups /etc/hexdb \
+ && chown hexdb:hexdb /var/lib/hexdb /var/lib/backups
 COPY --from=binaries /usr/local/bin/hexdb_api /usr/local/bin/hexdb /usr/local/bin/
 COPY --from=binaries /usr/share/hexdb/ui /usr/share/hexdb/ui
 COPY docker/hexdb.toml /etc/hexdb/hexdb.toml
