@@ -95,6 +95,16 @@ impl ObjectStore {
         if let Some(token) = ambient.as_ref().and_then(|c| c.session_token.clone()) {
             headers.push(("x-amz-security-token".to_string(), token));
         }
+        // Required by buckets with Object Lock, accepted by every store. Signed: AWS S3 refuses
+        // a request with a Content-MD5 it can't check against the signature.
+        let content_md5 = (method == reqwest::Method::PUT && !body.is_empty()).then(|| {
+            use base64::Engine as _;
+            use md5::Digest as _;
+            base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body))
+        });
+        if let Some(md5) = &content_md5 {
+            headers.push(("content-md5".to_string(), md5.clone()));
+        }
         let (id, secret) = match &ambient {
             Some(c) => (c.access_key_id.as_str(), c.secret_access_key.as_str()),
             None => (self.config.access_key_id.as_str(), self.config.secret_access_key.as_str()),
@@ -106,11 +116,8 @@ impl ObjectStore {
         if let Some(token) = ambient.and_then(|c| c.session_token) {
             request = request.header("x-amz-security-token", token);
         }
-        if method == reqwest::Method::PUT && !body.is_empty() {
-            // Required by buckets with Object Lock, accepted by every store.
-            use base64::Engine as _;
-            use md5::Digest as _;
-            request = request.header("content-md5", base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body)));
+        if let Some(md5) = content_md5 {
+            request = request.header("content-md5", md5);
         }
         if !body.is_empty() {
             request = request.body(body);
