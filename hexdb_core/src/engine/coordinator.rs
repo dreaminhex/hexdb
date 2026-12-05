@@ -507,6 +507,8 @@ mod tests {
 
     /// A transfer of 30 from an account in partition 0 to one in partition 1.
     async fn transfer(net: &Net, a: Ulid, b: Ulid) -> Result<bool> {
+        // A vote timeout no slow machine reaches, so the outcome is the injected fault's.
+        net.engines[0].prepared.set_timeout(Duration::from_secs(30));
         let (_, va) = balance(&net.engines[0], a).await;
         let (_, vb) = balance(&net.engines[1], b).await;
         let mut parts = BTreeMap::new();
@@ -584,6 +586,9 @@ mod tests {
             assert!(first.is_err(), "{}: the failure is reported, got {:?}", case, first);
 
             // Recovery, after the records are old enough.
+            for engine in &net.engines {
+                engine.prepared.set_timeout(Duration::from_millis(100));
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
             for engine in &net.engines {
                 engine.resolve_prepared(&net).await.unwrap();
