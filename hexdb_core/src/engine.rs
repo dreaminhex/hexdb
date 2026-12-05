@@ -56,6 +56,7 @@ pub use replica::{is_local_only, ReplicaCursor, ReplicaWrite, LOCAL_ONLY_TESSELL
 pub use schemas::MigrationStatus;
 pub use history::ChangeReader;
 mod transactions;
+pub(crate) mod coordinator;
 pub(crate) mod prepared;
 mod sealing;
 mod vectors;

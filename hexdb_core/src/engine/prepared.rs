@@ -16,7 +16,7 @@
 use super::{writes::BatchItem, EngineError, HexDBEngine};
 use crate::{changes::{Change, ChangeKind}, document::Document, hex::DocKey, wal::WalOp};
 use anyhow::{anyhow, bail, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +30,8 @@ pub const TX_TESSELLATION: &str = "_tx";
 pub const TX_PREPARED_TESSELLATION: &str = "_tx_prepared";
 /// How long a write to a held document waits for its transaction to finish.
 const PREPARED_WAIT: Duration = Duration::from_secs(10);
+/// How long the coordinator waits for the participants' votes (`transactions.prepare_timeout`).
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The record's one field: the whole record as JSON text, so it comes back exactly.
 const RECORD_FIELD: &str = "record";
 
@@ -49,6 +51,11 @@ pub(crate) struct PreparedState {
     loaded: AtomicBool,
     /// How long a write to a held document waits, in milliseconds.
     wait_ms: AtomicU64,
+    /// How long the coordinator waits for votes, in milliseconds.
+    timeout_ms: AtomicU64,
+    /// Tests: the step at which the coordinator "crashes" (returns an error, leaving its records).
+    #[cfg(test)]
+    crash_at: Mutex<Option<&'static str>>,
 }
 
 impl Default for PreparedState {
@@ -58,6 +65,9 @@ impl Default for PreparedState {
             released: tokio::sync::Notify::new(),
             loaded: AtomicBool::new(false),
             wait_ms: AtomicU64::new(PREPARED_WAIT.as_millis() as u64),
+            timeout_ms: AtomicU64::new(PREPARE_TIMEOUT.as_millis() as u64),
+            #[cfg(test)]
+            crash_at: Mutex::new(None),
         }
     }
 }
@@ -72,10 +82,58 @@ impl PreparedState {
         Duration::from_millis(self.wait_ms.load(Ordering::Relaxed))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3c) calls it.
+    pub(crate) fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_count(&self) -> usize {
+        self.held.lock().unwrap().len()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_wait(&self, wait: Duration) {
         self.wait_ms.store(wait.as_millis() as u64, Ordering::Relaxed);
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_timeout(&self, timeout: Duration) {
+        self.timeout_ms.store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn crash_at(&self, step: &'static str) {
+        *self.crash_at.lock().unwrap() = Some(step);
+    }
+
+    /// Tests: fail here, once, if a test asked to.
+    #[cfg_attr(not(test), allow(unused_variables, dead_code))]
+    pub(crate) fn crash_point(&self, step: &'static str) -> Result<()> {
+        #[cfg(test)]
+        {
+            let mut at = self.crash_at.lock().unwrap();
+            if *at == Some(step) {
+                *at = None;
+                bail!("crashed at {}", step);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A transaction record as a document: the record as JSON text in one field, so it comes
+/// back exactly.
+pub(crate) fn record_document<T: Serialize>(tessellation: &str, id: Ulid, record: &T) -> Result<Document> {
+    let mut map = Map::new();
+    map.insert(RECORD_FIELD.into(), Value::String(serde_json::to_string(record)?));
+    Ok(Document { id, tessellation: tessellation.into(), data: crate::document::infer_fields_from_json(&Value::Object(map)), ttl: None })
+}
+
+pub(crate) fn record_of<T: DeserializeOwned>(doc: &Document) -> Result<T> {
+    let data = doc.data_json();
+    let text = data.get(RECORD_FIELD).and_then(Value::as_str).ok_or_else(|| anyhow!("transaction record {} has no record", doc.id))?;
+    Ok(serde_json::from_str(text)?)
 }
 
 /// One document a participant promised to write or delete.
@@ -105,17 +163,12 @@ impl PreparedRecord {
         self.items.iter().map(|i| DocKey::new(&i.tessellation, i.id))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
     fn to_document(&self) -> Result<Document> {
-        let mut map = Map::new();
-        map.insert(RECORD_FIELD.into(), Value::String(serde_json::to_string(self)?));
-        Ok(Document { id: self.tx, tessellation: TX_PREPARED_TESSELLATION.into(), data: crate::document::infer_fields_from_json(&Value::Object(map)), ttl: None })
+        record_document(TX_PREPARED_TESSELLATION, self.tx, self)
     }
 
     pub fn from_document(doc: &Document) -> Result<Self> {
-        let data = doc.data_json();
-        let text = data.get(RECORD_FIELD).and_then(Value::as_str).ok_or_else(|| anyhow!("prepared record {} has no record", doc.id))?;
-        let record: PreparedRecord = serde_json::from_str(text)?;
+        let record: PreparedRecord = record_of(doc)?;
         if record.tx != doc.id {
             bail!("prepared record {} names transaction {}", doc.id, record.tx);
         }
@@ -203,19 +256,9 @@ impl HexDBEngine {
             return Ok(());
         }
         let mut found: HashMap<DocKey, Ulid> = HashMap::new();
-        if self.tessellation_exists(TX_PREPARED_TESSELLATION) {
-            let mut after = None;
-            loop {
-                let page = self.list_documents(TX_PREPARED_TESSELLATION, after, 1000).await?;
-                for doc in &page.documents {
-                    let record = PreparedRecord::from_document(doc)?;
-                    found.extend(record.keys().map(|k| (k, record.tx)));
-                }
-                match page.next {
-                    Some(next) => after = Some(next),
-                    None => break,
-                }
-            }
+        for doc in self.all_documents(TX_PREPARED_TESSELLATION).await? {
+            let record = PreparedRecord::from_document(&doc)?;
+            found.extend(record.keys().map(|k| (k, record.tx)));
         }
         // Under the commit lock, so no commit changes the records meanwhile.
         let _state = self.state.lock().await;
@@ -228,6 +271,23 @@ impl HexDBEngine {
             }
         }
         Ok(())
+    }
+
+    /// Every document in a (small, system) tessellation; none if it doesn't exist.
+    pub(crate) async fn all_documents(&self, tessellation: &str) -> Result<Vec<Document>> {
+        let mut out = Vec::new();
+        if !self.tessellation_exists(tessellation) {
+            return Ok(out);
+        }
+        let mut after = None;
+        loop {
+            let page = self.list_documents(tessellation, after, 1000).await?;
+            out.extend(page.documents);
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return Ok(out),
+            }
+        }
     }
 
     /// Prepare this partition's part of a transaction: run the batch through the write
@@ -266,10 +326,19 @@ impl HexDBEngine {
         Ok(self.commit_checked(vec![item], &checks).await?.is_some())
     }
 
+    /// Apply (`commit`) or drop this partition's part of a transaction, and release its
+    /// holds. Idempotent: with no record, it's already finished (or was never prepared), and
+    /// this only waits for that to be replicated.
     #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
     pub(crate) async fn finish_prepared(&self, tx: Ulid, commit: bool) -> Result<()> {
         let key = DocKey::new(TX_PREPARED_TESSELLATION, tx);
-        let (Some(doc), seq) = self.read_latest(&key).await? else { return Ok(()) };
+        let (doc, seq) = self.read_latest(&key).await?;
+        let Some(doc) = doc else {
+            if seq > 0 {
+                self.wait_for_acks(seq, &[TX_PREPARED_TESSELLATION]).await?;
+            }
+            return Ok(());
+        };
         let record = PreparedRecord::from_document(&doc)?;
         let mut items = vec![BatchItem { key, op: WalOp::Delete { tessellation: TX_PREPARED_TESSELLATION.into(), id: tx }, expected_seq: Some(seq) }];
         if commit {

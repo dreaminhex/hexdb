@@ -162,6 +162,12 @@ Each step is testable alone. Steps 1 and 2 change nothing outside a split lattic
   - `commit_inner` checks it under the commit lock. A write to a held document waits outside the lock (10 s, then 409 `prepared`). A prepare that overlaps another transaction is refused at once.
   - `prepare_local` and `finish_prepared` are what the coordinator calls.
   - Tests: holds block and release writes, an overlapping prepare is refused, a stale version votes no, and holds survive a restart.
+- **Step 3a** (done): a participant runs the write pipeline (trash, file guards, schemas, tokenization, parent checks, sealing) when it prepares, and stores the processed batch; it's applied as stored.
+- **Step 3b** (done): `hexdb_core::engine::coordinator`.
+  - `coordinate` begins, prepares in parallel within `prepare_timeout`, decides (a decision already recorded by recovery stands), finishes everywhere, then deletes `_tx`.
+  - `recover_transactions` (coordinator's partition) aborts a record still preparing after the timeout and sends a decided one again, once the decision is replicated.
+  - `resolve_prepared` (each participant) asks the coordinator about records older than 2 x the timeout; `tx_decision` answers, with no record meaning aborted.
+  - Participants are reached through a trait. Tests run two engines in-process: failures before and after begin, prepare, decide and finish, in the coordinator and a participant, all end entirely applied or entirely absent with nothing left prepared; a late prepare is dropped.
 - **For step 3**, found while building step 2:
   - A prepared batch is stored before the write pipeline runs (schemas, tokenization, sealing of masked fields), which happens when it's applied. So a masked field is in the record in plain text, encrypted at rest but not sealed. Step 3 runs the pipeline at prepare and stores the result, applied as is.
   - A record holds a whole partition's batch in one document, so it's bounded by the document size limit. Large transactions need the record split, or that limit raised for `_tx_prepared`.
