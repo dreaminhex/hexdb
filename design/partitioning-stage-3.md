@@ -173,6 +173,12 @@ Each step is testable alone. Steps 1 and 2 change nothing outside a split lattic
   - `LatticeParticipants` sends them to each partition's Overseer, and calls this hex directly for its own partition.
   - A background task on every Overseer runs both kinds of recovery every `partitioning.prepare_timeout_ms` (default 10 s; the setting is under `[partitioning]` rather than a new `[transactions]` section).
   - Not yet: the calling user's identity on a prepare (permissions and row security are checked where the write is planned, in step 4), and nothing calls `coordinate` until step 4 wires transactions to it, which also brings the end-to-end test over HTTP.
+- **Step 4a** (done): transactions across partitions.
+  - The planner reads a document of another partition from its Overseer (`POST /lattice/tx/read`). Row security, field masks and preconditions are checked where the transaction is planned; each participant checks that the versions are unchanged, so those checks still hold when it commits.
+  - A plan touching another partition is split per partition (writes and reads) and committed by `coordinate`. A participant holds what it only read as well as what it writes (`reads` in the prepared record), so the transaction stays serializable.
+  - `finish` returns the version each document got, so results carry versions as on one partition.
+  - Tested in-process (reads, writes, a failed precondition in the other partition, a held read) and over HTTP between two partitions in `hexdb_tests/tests/partitions.rs`.
+  - Still refused across partitions: an `Idempotency-Key` (4b) and `delete_where` (4c).
 - **For step 3**, found while building step 2:
   - A prepared batch is stored before the write pipeline runs (schemas, tokenization, sealing of masked fields), which happens when it's applied. So a masked field is in the record in plain text, encrypted at rest but not sealed. Step 3 runs the pipeline at prepare and stores the result, applied as is.
   - A record holds a whole partition's batch in one document, so it's bounded by the document size limit. Large transactions need the record split, or that limit raised for `_tx_prepared`.

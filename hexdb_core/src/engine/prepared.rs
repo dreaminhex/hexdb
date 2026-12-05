@@ -154,6 +154,10 @@ pub struct PreparedRecord {
     /// When it was prepared (Unix milliseconds).
     pub created: i64,
     pub items: Vec<PreparedItem>,
+    /// Documents the transaction only read here: held too, so none changes before the
+    /// decision (the transaction's reads stay valid until it commits).
+    #[serde(default)]
+    pub reads: Vec<(String, Ulid)>,
 }
 
 impl PreparedItem {
@@ -177,8 +181,9 @@ impl PreparedItem {
 }
 
 impl PreparedRecord {
+    /// Every document it holds: those it writes and those it read.
     pub fn keys(&self) -> impl Iterator<Item = DocKey> + '_ {
-        self.items.iter().map(|i| DocKey::new(&i.tessellation, i.id))
+        self.items.iter().map(|i| DocKey::new(&i.tessellation, i.id)).chain(self.reads.iter().map(|(t, id)| DocKey::new(t, *id)))
     }
 
     fn to_document(&self) -> Result<Document> {
@@ -312,6 +317,7 @@ impl HexDBEngine {
             coordinator,
             created: jiff::Timestamp::now().as_millisecond(),
             items: items.iter().map(PreparedItem::from_batch).collect::<Result<_>>()?,
+            reads: reads.iter().map(|(k, _)| (k.tessellation.clone(), k.id)).collect(),
         };
         let mut checks: Vec<(DocKey, u64)> = record.items.iter().filter_map(|i| i.expected.map(|e| (DocKey::new(&i.tessellation, i.id), e))).collect();
         checks.extend(reads.iter().cloned());
@@ -322,16 +328,17 @@ impl HexDBEngine {
     }
 
     /// Apply (`commit`) or drop this partition's part of a transaction, and release its
-    /// holds. Idempotent: with no record, it's already finished (or was never prepared), and
-    /// this only waits for that to be replicated.
-    pub(crate) async fn finish_prepared(&self, tx: Ulid, commit: bool) -> Result<()> {
+    /// holds. Returns the version each document written got (none when aborting, or when
+    /// it had already finished). Idempotent: with no record, it's already finished (or was
+    /// never prepared), and this only waits for that to be replicated.
+    pub(crate) async fn finish_prepared(&self, tx: Ulid, commit: bool) -> Result<Vec<(DocKey, u64)>> {
         let key = DocKey::new(TX_PREPARED_TESSELLATION, tx);
         let (doc, seq) = self.read_latest(&key).await?;
         let Some(doc) = doc else {
             if seq > 0 {
                 self.wait_for_acks(seq, &[TX_PREPARED_TESSELLATION]).await?;
             }
-            return Ok(());
+            return Ok(Vec::new());
         };
         let record = PreparedRecord::from_document(&doc)?;
         let mut items = vec![BatchItem { key, op: WalOp::Delete { tessellation: TX_PREPARED_TESSELLATION.into(), id: tx }, expected_seq: Some(seq) }];
@@ -339,10 +346,12 @@ impl HexDBEngine {
             items.extend(record.batch());
         }
         match APPLYING.scope(tx, self.commit_prepared(items)).await? {
-            Some(_) => Ok(()),
+            // The record's deletion takes `first`; its items follow in order.
+            Some(first) if commit => Ok(record.items.iter().enumerate().map(|(i, item)| (DocKey::new(&item.tessellation, item.id), first + 1 + i as u64)).collect()),
+            Some(_) => Ok(Vec::new()),
             // The documents were held, so their versions can't have changed; the record can,
             // if this was finished concurrently.
-            None if self.read_latest(&DocKey::new(TX_PREPARED_TESSELLATION, tx)).await?.0.is_none() => Ok(()),
+            None if self.read_latest(&DocKey::new(TX_PREPARED_TESSELLATION, tx)).await?.0.is_none() => Ok(Vec::new()),
             None => Err(anyhow!("prepared transaction {} couldn't be applied: a held document changed", tx)),
         }
     }

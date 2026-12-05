@@ -24,12 +24,12 @@ use super::{
     writes::BatchItem,
     EngineError, HexDBEngine,
 };
-use crate::{hex::DocKey, wal::WalOp};
+use crate::{document::Document, hex::DocKey, wal::WalOp};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use ulid::Ulid;
 
@@ -38,8 +38,11 @@ use ulid::Ulid;
 pub(crate) trait Participants: Send + Sync {
     /// Prepare a part (see `HexDBEngine::prepare_local`): Ok(true) votes yes, Ok(false) no.
     async fn prepare(&self, partition: u32, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: Vec<(DocKey, u64)>) -> Result<bool>;
-    /// Apply (`commit`) or drop a part (see `HexDBEngine::finish_prepared`).
-    async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<()>;
+    /// Apply (`commit`) or drop a part (see `HexDBEngine::finish_prepared`): the versions
+    /// the documents written got.
+    async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<Vec<(DocKey, u64)>>;
+    /// The latest committed state and version of documents in `partition`, from its Overseer.
+    async fn read(&self, partition: u32, keys: Vec<DocKey>) -> Result<Vec<(Option<Document>, u64)>>;
     /// Ask the coordinator's partition for its decision (see `HexDBEngine::tx_decision`).
     async fn decision(&self, partition: u32, tx: Ulid) -> Result<Option<bool>>;
 }
@@ -63,7 +66,6 @@ pub struct TxRecord {
 }
 
 /// One partition's part of a transaction: its batch, and the versions of what it read.
-#[cfg_attr(not(test), allow(dead_code))] // Transactions across partitions (stage 3, step 4) build it.
 pub(crate) struct Part {
     pub items: Vec<BatchItem>,
     pub reads: Vec<(DocKey, u64)>,
@@ -75,12 +77,11 @@ fn now_ms() -> i64 {
 
 impl HexDBEngine {
     /// Run a transaction across partitions, coordinated by this hex, the Overseer of
-    /// partition `me`. Ok(true) once every partition has applied it; Ok(false) if a version
-    /// changed (nothing was written). An error if a participant refused the batch (its
-    /// error), didn't answer in time, or the transaction was decided but not yet applied
-    /// everywhere (recovery finishes it).
-    #[cfg_attr(not(test), allow(dead_code))] // Transactions across partitions (stage 3, step 4) call it.
-    pub(crate) async fn coordinate(&self, me: u32, parts: BTreeMap<u32, Part>, net: &dyn Participants) -> Result<bool> {
+    /// partition `me`. Some(the version of each document written) once every partition has
+    /// applied it; None if a version changed (nothing was written). An error if a
+    /// participant refused the batch (its error), didn't answer in time, or the transaction
+    /// was decided but not yet applied everywhere (recovery finishes it).
+    pub(crate) async fn coordinate(&self, me: u32, parts: BTreeMap<u32, Part>, net: &dyn Participants) -> Result<Option<HashMap<DocKey, u64>>> {
         self.ensure_system_tessellation(TX_TESSELLATION)?;
         let tx = Ulid::generate();
         let mut record = TxRecord { tx, participants: parts.keys().copied().collect(), state: TxState::Preparing, created: now_ms() };
@@ -125,11 +126,11 @@ impl HexDBEngine {
         }
         self.prepared.crash_point("decided")?;
 
-        self.finish_everywhere(&record, net).await?;
+        let versions = self.finish_everywhere(&record, net).await?;
         match (record.state, refusal) {
-            (TxState::Committed, _) => Ok(true),
+            (TxState::Committed, _) => Ok(Some(versions)),
             (_, Some(e)) => Err(e),
-            _ => Ok(false),
+            _ => Ok(None),
         }
     }
 
@@ -155,12 +156,20 @@ impl HexDBEngine {
         }
     }
 
-    /// Tell every participant the decision, then delete the record. An error, leaving the
-    /// record for recovery, if any participant didn't confirm.
-    async fn finish_everywhere(&self, record: &TxRecord, net: &dyn Participants) -> Result<()> {
+    /// Tell every participant the decision, then delete the record; the versions the
+    /// documents written got. An error, leaving the record for recovery, if any participant
+    /// didn't confirm.
+    async fn finish_everywhere(&self, record: &TxRecord, net: &dyn Participants) -> Result<HashMap<DocKey, u64>> {
         let commit = record.state == TxState::Committed;
         let results = futures::future::join_all(record.participants.iter().map(|p| async move { (*p, net.finish(*p, record.tx, commit).await) })).await;
-        let failed: Vec<String> = results.into_iter().filter_map(|(p, r)| r.err().map(|e| format!("partition {}: {:#}", p, e))).collect();
+        let mut versions = HashMap::new();
+        let mut failed = Vec::new();
+        for (p, result) in results {
+            match result {
+                Ok(applied) => versions.extend(applied),
+                Err(e) => failed.push(format!("partition {}: {:#}", p, e)),
+            }
+        }
         if !failed.is_empty() {
             return Err(EngineError::ReplicationTimeout(format!(
                 "transaction {} was {}, but not every partition has confirmed it yet ({}). It will be finished automatically.",
@@ -176,7 +185,7 @@ impl HexDBEngine {
             // Fails harmlessly if recovery deleted it first.
             self.commit(vec![BatchItem { key, op: WalOp::Delete { tessellation: TX_TESSELLATION.into(), id: record.tx }, expected_seq: Some(seq) }]).await?;
         }
-        Ok(())
+        Ok(versions)
     }
 
     /// On the coordinator's partition: finish what a crashed or failed coordinator left.
@@ -199,7 +208,7 @@ impl HexDBEngine {
                 self.wait_for_acks(seq, &[TX_TESSELLATION]).await?;
             }
             match self.finish_everywhere(&record, net).await {
-                Ok(()) => finished += 1,
+                Ok(_) => finished += 1,
                 Err(e) => tracing::warn!("⚠️ Transaction {} isn't finished yet: {:#}", record.tx, e),
             }
         }
@@ -264,6 +273,9 @@ struct TxCall {
     reads: Vec<(String, Ulid, u64)>,
     #[serde(default)]
     commit: bool,
+    /// A read: the documents wanted.
+    #[serde(default)]
+    keys: Vec<(String, Ulid)>,
 }
 
 /// The answer to a `TxCall`. Sent with 200 even for a refusal, so the refusal (a schema
@@ -275,6 +287,12 @@ struct TxAnswer {
     /// A decision call: absent while the transaction is being decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decided: Option<bool>,
+    /// A finish: (tessellation, ID, version) of each document written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<(String, Ulid, u64)>,
+    /// A read: each document asked for (None if it doesn't exist) and its version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    documents: Vec<(Option<Document>, u64)>,
     /// (kind, message).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<(String, String)>,
@@ -319,8 +337,8 @@ fn error_from_wire(kind: &str, message: String) -> anyhow::Error {
 }
 
 impl HexDBEngine {
-    /// Answer a lattice call about a transaction (`path`: `/lattice/tx/prepare`, `/finish`
-    /// or `/decision`), already authenticated as coming from a hex of this lattice and
+    /// Answer a lattice call about a transaction (`path`: `/lattice/tx/prepare`, `/finish`,
+    /// `/decision` or `/read`), already authenticated as coming from a hex of this lattice and
     /// reaching an Overseer.
     pub async fn answer_tx_call(&self, path: &str, body: &[u8]) -> Value {
         let answer = match self.tx_call(path, body).await {
@@ -344,8 +362,15 @@ impl HexDBEngine {
                 Ok(TxAnswer { vote: Some(vote), ..Default::default() })
             }
             "finish" => {
-                self.finish_prepared(call.tx, call.commit).await?;
-                Ok(TxAnswer::default())
+                let versions = self.finish_prepared(call.tx, call.commit).await?;
+                Ok(TxAnswer { versions: versions.into_iter().map(|(k, v)| (k.tessellation, k.id, v)).collect(), ..Default::default() })
+            }
+            "read" => {
+                let mut documents = Vec::with_capacity(call.keys.len());
+                for (tessellation, id) in &call.keys {
+                    documents.push(self.read_latest(&DocKey::new(tessellation, *id)).await?);
+                }
+                Ok(TxAnswer { documents, ..Default::default() })
             }
             "decision" => Ok(TxAnswer { decided: self.tx_decision(call.tx).await?, ..Default::default() }),
             other => Err(EngineError::NotFound(format!("No transaction call '{}'.", other)).into()),
@@ -395,7 +420,7 @@ impl LatticeParticipants<'_> {
     }
 
     fn base(partition: u32, tx: Ulid) -> TxCall {
-        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false }
+        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new() }
     }
 }
 
@@ -414,11 +439,29 @@ impl Participants for LatticeParticipants<'_> {
         self.call("/lattice/tx/prepare", &call).await?.vote.ok_or_else(|| anyhow!("partition {} answered a prepare without a vote", partition))
     }
 
-    async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<()> {
+    async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<Vec<(DocKey, u64)>> {
         if self.is_mine(partition) {
             return self.0.finish_prepared(tx, commit).await;
         }
-        self.call("/lattice/tx/finish", &TxCall { commit, ..Self::base(partition, tx) }).await.map(|_| ())
+        let answer = self.call("/lattice/tx/finish", &TxCall { commit, ..Self::base(partition, tx) }).await?;
+        Ok(answer.versions.into_iter().map(|(t, id, v)| (DocKey::new(&t, id), v)).collect())
+    }
+
+    async fn read(&self, partition: u32, keys: Vec<DocKey>) -> Result<Vec<(Option<Document>, u64)>> {
+        if self.is_mine(partition) {
+            let mut out = Vec::with_capacity(keys.len());
+            for key in &keys {
+                out.push(self.0.read_latest(key).await?);
+            }
+            return Ok(out);
+        }
+        let wanted = keys.len();
+        let call = TxCall { keys: keys.into_iter().map(|k| (k.tessellation, k.id)).collect(), ..Self::base(partition, Ulid::nil()) };
+        let documents = self.call("/lattice/tx/read", &call).await?.documents;
+        if documents.len() != wanted {
+            return Err(anyhow!("partition {} answered {} of {} documents", partition, documents.len(), wanted));
+        }
+        Ok(documents)
     }
 
     async fn decision(&self, partition: u32, tx: Ulid) -> Result<Option<bool>> {
@@ -432,7 +475,6 @@ impl Participants for LatticeParticipants<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::Document;
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -466,16 +508,24 @@ mod tests {
             vote
         }
 
-        async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<()> {
+        async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<Vec<(DocKey, u64)>> {
             let fault = self.fault("finish", partition);
             if fault == Some(false) {
                 return Err(anyhow!("unreachable"));
             }
-            self.engines[partition as usize].finish_prepared(tx, commit).await?;
+            let versions = self.engines[partition as usize].finish_prepared(tx, commit).await?;
             if fault == Some(true) {
                 return Err(anyhow!("reply lost"));
             }
-            Ok(())
+            Ok(versions)
+        }
+
+        async fn read(&self, partition: u32, keys: Vec<DocKey>) -> Result<Vec<(Option<Document>, u64)>> {
+            let mut out = Vec::new();
+            for key in &keys {
+                out.push(self.engines[partition as usize].read_latest(key).await?);
+            }
+            Ok(out)
         }
 
         async fn decision(&self, partition: u32, tx: Ulid) -> Result<Option<bool>> {
@@ -506,7 +556,7 @@ mod tests {
     }
 
     /// A transfer of 30 from an account in partition 0 to one in partition 1.
-    async fn transfer(net: &Net, a: Ulid, b: Ulid) -> Result<bool> {
+    async fn transfer(net: &Net, a: Ulid, b: Ulid) -> Result<Option<HashMap<DocKey, u64>>> {
         // A vote timeout no slow machine reaches, so the outcome is the injected fault's.
         net.engines[0].prepared.set_timeout(Duration::from_secs(30));
         let (_, va) = balance(&net.engines[0], a).await;
@@ -532,8 +582,10 @@ mod tests {
         let (net, dirs) = two_partitions().await;
         let a = net.engines[0].insert_json("accounts", json!({ "balance": 100 }), None).await.unwrap().id;
         let b = net.engines[1].insert_json("accounts", json!({ "balance": 0 }), None).await.unwrap().id;
-        assert!(transfer(&net, a, b).await.unwrap());
-        assert_eq!((balance(&net.engines[0], a).await.0, balance(&net.engines[1], b).await.0), (json!(70), json!(30)));
+        let versions = transfer(&net, a, b).await.unwrap().unwrap();
+        let ((ba, va), (bb, vb)) = (balance(&net.engines[0], a).await, balance(&net.engines[1], b).await);
+        assert_eq!((ba, bb), (json!(70), json!(30)));
+        assert_eq!((versions[&DocKey::new("accounts", a)], versions[&DocKey::new("accounts", b)]), (va, vb), "each document's version, as stored");
         assert_eq!(leftovers(&net).await, 0);
 
         // A version that changes before partition 1 prepares: it votes no, nothing is written.
@@ -543,7 +595,7 @@ mod tests {
         let mut parts = BTreeMap::new();
         parts.insert(0, Part { items: vec![set_balance(a, 0, va)], reads: vec![] });
         parts.insert(1, Part { items: vec![set_balance(b, 100, vb)], reads: vec![] });
-        assert!(!net.engines[0].coordinate(0, parts, &net).await.unwrap());
+        assert!(net.engines[0].coordinate(0, parts, &net).await.unwrap().is_none());
         assert_eq!((balance(&net.engines[0], a).await.0, balance(&net.engines[1], b).await.0), (json!(70), json!(30)));
         assert_eq!(leftovers(&net).await, 0);
         for dir in dirs {
@@ -608,6 +660,85 @@ mod tests {
             for dir in dirs {
                 let _ = std::fs::remove_dir_all(dir);
             }
+        }
+    }
+
+    /// Two engines as the two partitions of one split lattice.
+    fn split(net: &Net) -> crate::partitioning::PartitionMap {
+        use crate::partitioning::{Partition, PartitionMap};
+        let low: crate::slicing::SliceMask = (1u64 << 32) - 1;
+        let map = PartitionMap {
+            epoch: 2,
+            partitions: vec![
+                Partition { id: 0, slices: low, hexes: vec![net.engines[0].id.to_string()] },
+                Partition { id: 1, slices: !low, hexes: vec![net.engines[1].id.to_string()] },
+            ],
+        };
+        for engine in &net.engines {
+            engine.set_partition_map_for_test(map.clone());
+        }
+        map
+    }
+
+    fn op(kind: crate::engine::transactions::TxOpKind, tessellation: &str, id: Option<Ulid>, data: Option<Value>, if_match: Option<Value>) -> crate::engine::transactions::TxOperation {
+        crate::engine::transactions::TxOperation {
+            kind,
+            tessellation: tessellation.into(),
+            id,
+            data,
+            ttl: None,
+            if_version: None,
+            if_match: if_match.map(|f| crate::filter::Filter::parse(&f).unwrap()),
+            filter: None,
+        }
+    }
+
+    /// A transaction on a split lattice, naming documents in both partitions: read from the
+    /// other partition, committed in both, with each document's version in the results.
+    #[tokio::test]
+    async fn a_transaction_spans_partitions() {
+        use crate::engine::transactions::TxOpKind::{Get, Insert, Patch};
+        let (net, dirs) = two_partitions().await;
+        let map = split(&net);
+        let a = net.engines[0].insert_json("accounts", json!({ "balance": 100 }), None).await.unwrap().id;
+        let b = net.engines[1].insert_json("accounts", json!({ "balance": 0 }), None).await.unwrap().id;
+        assert_eq!((map.partition_of("accounts", a), map.partition_of("accounts", b)), (0, 1));
+        net.engines[1].ensure_tessellation("accounts").unwrap();
+        net.engines[0].ensure_tessellation("accounts").unwrap();
+        let ops = vec![
+            op(Get, "accounts", Some(b), None, None),
+            op(Patch, "accounts", Some(a), Some(json!({ "balance": 70 })), Some(json!({ "balance": { "$gte": 30 } }))),
+            op(Patch, "accounts", Some(b), Some(json!({ "balance": 30 })), None),
+            op(Insert, "accounts", None, Some(json!({ "balance": 0, "memo": "ledger" })), None),
+        ];
+        let result = net.engines[0].run_transaction(&ops, None, &net).await.unwrap().value;
+        assert_eq!(result.results[0].document.as_ref().unwrap()["balance"], json!(0), "read from partition 1");
+        let ((ba, va), (bb, vb)) = (balance(&net.engines[0], a).await, balance(&net.engines[1], b).await);
+        assert_eq!((ba, bb), (json!(70), json!(30)));
+        assert_eq!((result.results[1].version, result.results[2].version), (Some(va), Some(vb)));
+        assert_eq!(result.writes, 3);
+        assert_eq!(leftovers(&net).await, 0);
+
+        // A failed precondition in the other partition's document: nothing written anywhere.
+        let ops = vec![
+            op(Patch, "accounts", Some(a), Some(json!({ "balance": 0 })), None),
+            op(Patch, "accounts", Some(b), Some(json!({ "balance": 100 })), Some(json!({ "balance": { "$gte": 1000 } }))),
+        ];
+        assert!(net.engines[0].run_transaction(&ops, None, &net).await.is_err());
+        assert_eq!((balance(&net.engines[0], a).await.0, balance(&net.engines[1], b).await.0), (json!(70), json!(30)));
+
+        // A document only read is held until the transaction finishes.
+        let tx = Ulid::generate();
+        let (_, vb) = balance(&net.engines[1], b).await;
+        assert!(net.engines[1].prepare_local(tx, 0, vec![], &[(DocKey::new("accounts", b), vb)]).await.unwrap());
+        net.engines[1].prepared.set_wait(Duration::from_millis(100));
+        assert!(net.engines[1].patch_documents("accounts", vec![(b.to_string(), json!({ "balance": 5 }))], None, None).await.is_err());
+        net.engines[1].finish_prepared(tx, false).await.unwrap();
+        for engine in &net.engines {
+            engine.set_partition_map_for_test(crate::partitioning::PartitionMap::default());
+        }
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

@@ -103,11 +103,12 @@ fn a_lattice_is_split_only_while_empty_and_then_writes_only_its_own_slices() -> 
     let res = server.request(Method::PUT, &format!("/orders/{}", theirs), Some(&json!({ "n": 1 })), &[])?;
     assert_eq!(res.status, 503, "{}", res.body);
     assert_eq!(res.body["error"]["code"], "partition_unavailable", "{}", res.body);
-    // A transaction naming it is refused as crossing partitions, and so are upserts.
+    // A transaction naming it can't read it from partition 1, which has no Overseer: refused,
+    // with nothing written. Upserts are refused as crossing partitions.
     let tx = json!({ "operations": [{ "op": "insert", "tessellation": "orders", "data": { "n": 1 } }, { "op": "replace", "tessellation": "orders", "id": theirs.to_string(), "data": { "n": 2 } }] });
     let res = server.request(Method::POST, "/transactions", Some(&tx), &[])?;
-    assert_eq!(res.status, 409, "{}", res.body);
-    assert!(res.body.to_string().contains("cross_partition"), "{}", res.body);
+    assert_eq!(res.status, 503, "{}", res.body);
+    assert_eq!(res.body["error"]["code"], "partition_unavailable", "{}", res.body);
     let res = server.request(Method::POST, "/orders/_upsert", Some(&json!({ "key": ["n"], "documents": [{ "n": 1 }] })), &[])?;
     assert_eq!(res.status, 409, "{}", res.body);
     assert_eq!(local_count(&server, "orders")?, 40);
@@ -202,8 +203,8 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     assert_eq!(start.status, 200, "{}", start.body);
     let cursor = start.body["cursor"].as_str().unwrap_or_default().to_string();
     assert!(cursor.contains("0:") && cursor.contains("1:"), "{}", start.body);
-    a.request(Method::POST, "/orders", Some(&json!({ "n": 500 })), &[])?;
-    b.request(Method::POST, "/orders", Some(&json!({ "n": 501 })), &[])?;
+    let in_a = a.request(Method::POST, "/orders", Some(&json!({ "n": 500 })), &[])?.body["id"].as_str().unwrap_or_default().to_string();
+    let in_b = b.request(Method::POST, "/orders", Some(&json!({ "n": 501 })), &[])?.body["id"].as_str().unwrap_or_default().to_string();
     let feed = b.request(Method::GET, &format!("/changes?after={}&tessellation=orders&wait=5", cursor), None, &[])?;
     assert_eq!(feed.status, 200, "{}", feed.body);
     let seen: Vec<(i64, i64)> = feed.body["changes"].as_array().unwrap().iter().filter_map(|c| Some((c["document"]["n"].as_i64()?, c["partition"].as_i64()?))).collect();
@@ -214,6 +215,27 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     assert_eq!(res.status, 409, "{}", res.body);
     // Back to the documents: the two just added are counted everywhere.
     assert_eq!(a.request(Method::GET, "/orders/count", None, &[])?.body["count"], 42);
+
+    // A transaction across both partitions, sent to partition 0: two-phase commit over the
+    // lattice calls. Both documents change, with their versions in the results.
+    let tx = json!({ "operations": [
+        { "op": "patch", "tessellation": "orders", "id": in_a, "data": { "n": 600 }, "if_match": { "n": 500 } },
+        { "op": "patch", "tessellation": "orders", "id": in_b, "data": { "n": 601 }, "if_match": { "n": 501 } },
+    ] });
+    let res = a.request(Method::POST, "/transactions", Some(&tx), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    for (i, (id, n)) in [(&in_a, 600), (&in_b, 601)].into_iter().enumerate() {
+        let doc = b.request(Method::GET, &format!("/orders/{}", id), None, &[])?;
+        assert_eq!(doc.body["n"], n, "{}", doc.body);
+        assert!(res.body["results"][i]["version"].as_u64().is_some(), "{}", res.body);
+    }
+    // One whose precondition fails in partition 1 changes neither.
+    let tx = json!({ "operations": [
+        { "op": "patch", "tessellation": "orders", "id": in_a, "data": { "n": 700 } },
+        { "op": "patch", "tessellation": "orders", "id": in_b, "data": { "n": 701 }, "if_match": { "n": 501 } },
+    ] });
+    assert_eq!(a.request(Method::POST, "/transactions", Some(&tx), &[])?.status, 409);
+    assert_eq!(a.request(Method::GET, &format!("/orders/{}", in_a), None, &[])?.body["n"], 600);
 
     // No hex holds a partitioned lattice whole: a lattice backup is refused, partition by partition instead.
     let res = a.request(Method::POST, "/backup", None, &[])?;

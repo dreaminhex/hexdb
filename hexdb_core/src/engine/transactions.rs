@@ -32,6 +32,7 @@
 // Versions: each result carries the document's version after the commit.
 // Pass it as `if_version` later for optimistic concurrency.
 
+use super::coordinator::{Part, Participants};
 use super::{writes::BatchItem, EngineError, HexDBEngine, MAX_WRITE_RETRIES};
 use crate::auth::Action;
 use crate::{
@@ -44,7 +45,7 @@ use crate::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use ulid::Ulid;
 
 use super::writes::{IdempotencyKey, Outcome};
@@ -264,28 +265,12 @@ impl HexDBEngine {
                 return Err(EngineError::NotFound(format!("Tessellation '{}' not found.", op.tessellation)).into());
             }
         }
-        // On a partitioned lattice a transaction stays within this hex's partition until
-        // two-phase commit (stage 3): one naming a document of another partition, or
-        // deleting by filter (its documents can't be placed up front), is refused untouched.
-        let map = self.partition_map();
-        if !map.is_single() {
-            let mine = self.my_partition();
-            for op in ops {
-                if op.kind == TxOpKind::DeleteWhere {
-                    return Err(EngineError::Conflict("cross_partition: delete_where isn't available in transactions on a partitioned lattice yet; nothing was written.".into()).into());
-                }
-                if let Some(id) = op.id {
-                    if Some(map.partition_of(&op.tessellation, id)) != mine {
-                        return Err(EngineError::Conflict(format!(
-                            "cross_partition: {}/{} belongs to partition {}, and a transaction can't span partitions yet; nothing was written.",
-                            op.tessellation,
-                            id,
-                            map.partition_of(&op.tessellation, id)
-                        ))
-                        .into());
-                    }
-                }
-            }
+        // On a partitioned lattice, a transaction naming documents of other partitions reads
+        // them from those partitions' Overseers and commits through two-phase commit (see
+        // engine::coordinator). Deleting by filter isn't available there yet: its documents
+        // can't be placed up front.
+        if !self.partition_map().is_single() && ops.iter().any(|op| op.kind == TxOpKind::DeleteWhere) {
+            return Err(EngineError::Conflict("cross_partition: delete_where isn't available in transactions on a partitioned lattice yet; nothing was written.".into()).into());
         }
         // Inserts create their tessellation, as single-document inserts do.
         for op in ops.iter().filter(|op| op.kind == TxOpKind::Insert) {
@@ -295,10 +280,11 @@ impl HexDBEngine {
         if context.kind.is_empty() {
             context.kind = "transaction".into();
         }
-        super::deletes::with_delete_context(context, self.run_transaction(ops, idem)).await
+        let net = super::coordinator::LatticeParticipants(self);
+        super::deletes::with_delete_context(context, self.run_transaction(ops, idem, &net)).await
     }
 
-    async fn run_transaction(&self, ops: &[TxOperation], idem: Option<IdempotencyKey>) -> Result<Outcome<TransactionResult>> {
+    pub(crate) async fn run_transaction(&self, ops: &[TxOperation], idem: Option<IdempotencyKey>, net: &dyn Participants) -> Result<Outcome<TransactionResult>> {
         let _guard = match &idem {
             Some(k) => {
                 self.ensure_system_tessellation(super::writes::IDEMPOTENCY_TESSELLATION)?;
@@ -315,9 +301,38 @@ impl HexDBEngine {
                 }
             }
 
-            let mut plan = self.plan_transaction(ops).await?;
+            let mut plan = self.plan_transaction(ops, net).await?;
             let writes = plan.items.len();
             let items = std::mem::take(&mut plan.items);
+
+            // Documents in other partitions: two-phase commit, coordinated here.
+            let map = self.partition_map();
+            let me = self.my_partition().unwrap_or(0);
+            let partition_of = |key: &DocKey| map.partition_of(&key.tessellation, key.id);
+            if !map.is_single() && (items.iter().any(|i| partition_of(&i.key) != me) || plan.checks.iter().any(|(k, _)| partition_of(k) != me)) {
+                if idem.is_some() {
+                    return Err(EngineError::Conflict("cross_partition: an Idempotency-Key isn't available yet for a transaction across partitions; nothing was written.".into()).into());
+                }
+                let keys: Vec<DocKey> = items.iter().map(|i| i.key.clone()).collect();
+                let mut parts: BTreeMap<u32, Part> = BTreeMap::new();
+                for item in items {
+                    parts.entry(partition_of(&item.key)).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new() }).items.push(item);
+                }
+                for (key, seq) in std::mem::take(&mut plan.checks) {
+                    parts.entry(partition_of(&key)).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new() }).reads.push((key, seq));
+                }
+                if let Some(versions) = self.coordinate(me, parts, net).await? {
+                    let mut results = plan.results.clone();
+                    for (i, result) in results.iter_mut().enumerate() {
+                        result.version = match (plan.write_index[i], plan.read_version[i]) {
+                            (Some(index), _) => versions.get(&keys[index]).copied(),
+                            (None, base) => base,
+                        };
+                    }
+                    return Ok(Outcome { value: TransactionResult { results, writes }, replayed: false });
+                }
+                continue;
+            }
             let finished = |first: u64| -> TransactionResult {
                 let mut results = plan.results.clone();
                 for (i, result) in results.iter_mut().enumerate() {
@@ -345,7 +360,18 @@ impl HexDBEngine {
         Err(conflict("The documents in this transaction are being modified concurrently; try again."))
     }
 
-    async fn plan_transaction(&self, ops: &[TxOperation]) -> Result<Plan> {
+    /// A document's latest state and version, from the Overseer of the partition holding it.
+    async fn plan_read(&self, key: &DocKey, net: &dyn Participants) -> Result<(Option<Document>, u64)> {
+        let map = self.partition_map();
+        let partition = map.partition_of(&key.tessellation, key.id);
+        if map.is_single() || Some(partition) == self.my_partition() {
+            return self.read_latest(key).await;
+        }
+        let mut found = net.read(partition, vec![key.clone()]).await?;
+        found.pop().ok_or_else(|| anyhow::anyhow!("partition {} didn't answer for {}/{}", partition, key.tessellation, key.id))
+    }
+
+    async fn plan_transaction(&self, ops: &[TxOperation], net: &dyn Participants) -> Result<Plan> {
         let mut slots: HashMap<DocKey, Slot> = HashMap::new();
         // Keys in first-touched order, so the batch is deterministic.
         let mut order: Vec<DocKey> = Vec::new();
@@ -408,7 +434,7 @@ impl HexDBEngine {
                 self.check_scope_fields(&op.tessellation, &read, filter, &[])?;
             }
             if !slots.contains_key(&key) {
-                let (current, base_seq) = if op.id.is_some() { self.read_latest(&key).await? } else { (None, 0) };
+                let (current, base_seq) = if op.id.is_some() { self.plan_read(&key, net).await? } else { (None, 0) };
                 let hidden = current.as_ref().is_some_and(|d| !read.allows(d));
                 let current = if hidden { None } else { current };
                 slots.insert(key.clone(), Slot { base_seq, current, written: false, hidden });
