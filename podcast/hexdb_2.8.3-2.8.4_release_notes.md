@@ -11,7 +11,7 @@ The thread: when a database can't do something correctly yet, the right answer i
 - A HexDB lattice is a group of hexes (servers). Normally every document has one home: the Overseer, which takes the writes, while replicas keep copies.
 - Partitioning, a preview since 2.7, splits a lattice into groups. Each partition owns some of the data and has its own Overseer, so writes spread across more machines.
 - It's off by default, and a lattice can only be split while it's empty.
-- The catch: a hex only sees its own partition's documents. Anything that has to touch documents in two partitions at once is hard.
+- The catch: a hex only sees its own partition's documents, and each partition's Overseer commits its own writes independently. Nothing yet makes two partitions commit together, so a write that touches both can't be all or nothing: one half could succeed while the other fails, or a crash could land in between. Until that exists (2.9), such writes have to be refused.
 
 ## 2.8.3: deletes and links across partitions
 
