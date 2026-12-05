@@ -191,6 +191,17 @@ pub struct QueryPage {
     pub millis: Option<f64>,
 }
 
+/// How a batch reaches `commit_inner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitMode {
+    /// A write on this hex: through the whole pipeline.
+    Local,
+    /// From the Overseer: applied as it was committed there.
+    Replicated,
+    /// A prepared transaction's batch, processed when it was prepared.
+    Prepared,
+}
+
 /// One operation in an atomic commit.
 #[derive(Clone)]
 pub(crate) struct BatchItem {
@@ -1170,14 +1181,37 @@ impl HexDBEngine {
         checks: &[(DocKey, u64)],
         trailer: Option<&(dyn Fn(u64) -> Result<BatchItem> + Sync)>,
     ) -> Result<Option<u64>> {
-        self.commit_inner(items, checks, trailer, false).await
+        self.commit_inner(items, checks, trailer, CommitMode::Local).await
+    }
+
+    /// Commit a prepared transaction's batch (see `prepared`): it went through the write
+    /// pipeline (schemas, tokens, trash records, sealing) when it was prepared, so it's
+    /// committed exactly as stored, with the version checks and holds of any commit.
+    pub(crate) async fn commit_prepared(&self, items: Vec<BatchItem>) -> Result<Option<u64>> {
+        self.commit_inner(items, &[], None, CommitMode::Prepared).await
+    }
+
+    /// The write pipeline a batch goes through before it's committed: deleted documents to
+    /// the trash, file writes guarded, schemas applied, fields tokenized, enforced parents
+    /// checked (their versions returned, to check under the lock) and masked fields sealed.
+    /// A prepared transaction runs it when it's prepared, so the record holds what's committed.
+    pub(crate) async fn process_batch(&self, items: &mut Vec<BatchItem>) -> Result<Vec<(DocKey, u64)>> {
+        self.trash_deletes(items).await.map_err(|e| at_stage(e, "trashing the deleted documents"))?;
+        self.guard_file_writes(items).await.map_err(|e| at_stage(e, "checking file writes"))?;
+        if !super::deletes::is_restoring() {
+            self.apply_schemas(items).await?;
+        }
+        self.tokenize_items(items).await?;
+        let parent_checks = self.parent_checks(items).await?;
+        self.seal_items(items);
+        Ok(parent_checks)
     }
 
     /// Apply writes received from the Overseer: no write guard and no unique
     /// checks (the Overseer already enforced them, and a batch can pass
     /// through states that only look like duplicates).
     pub(crate) async fn commit_replicated(&self, items: Vec<BatchItem>) -> Result<()> {
-        self.commit_inner(items, &[], None, true).await.map(|_| ())
+        self.commit_inner(items, &[], None, CommitMode::Replicated).await.map(|_| ())
     }
 
     async fn commit_inner(
@@ -1185,8 +1219,12 @@ impl HexDBEngine {
         items: Vec<BatchItem>,
         checks: &[(DocKey, u64)],
         trailer: Option<&(dyn Fn(u64) -> Result<BatchItem> + Sync)>,
-        replicated: bool,
+        mode: CommitMode,
     ) -> Result<Option<u64>> {
+        let replicated = mode == CommitMode::Replicated;
+        // Only a local write goes through the pipeline here; a replicated or prepared batch
+        // already went through it.
+        let process = mode == CommitMode::Local;
         if !replicated && (!items.is_empty() || trailer.is_some()) {
             self.ensure_writable()?;
         }
@@ -1214,18 +1252,18 @@ impl HexDBEngine {
 
         let mut items = items;
         let mut seen_children = HashSet::new();
-        if !replicated {
+        if process {
             seen_children = self.trash_deletes(&mut items).await.map_err(|e| at_stage(e, "trashing the deleted documents"))?;
             self.guard_file_writes(&mut items).await.map_err(|e| at_stage(e, "checking file writes"))?;
             if !super::deletes::is_restoring() {
                 self.apply_schemas(&mut items).await?;
             }
         }
-        if !replicated {
+        if process {
             self.tokenize_items(&mut items).await?;
         }
         // Enforced parent links: the parents named, checked again under the lock.
-        let parent_checks = if replicated { Vec::new() } else { self.parent_checks(&items).await? };
+        let parent_checks = if process { self.parent_checks(&items).await? } else { Vec::new() };
         // From here on, masked fields are sealed: in the WAL, the hex and the change feed.
         self.seal_items(&mut items);
         let roles_changed = items.iter().any(|i| i.key.tessellation == crate::users::ROLES_TESSELLATION);
@@ -1306,7 +1344,7 @@ impl HexDBEngine {
                 }
             }
             // A child written since this delete's cascade was planned: plan it again.
-            if !replicated && self.children_appeared(&items, &seen_children) {
+            if process && self.children_appeared(&items, &seen_children) {
                 return Ok(None);
             }
 

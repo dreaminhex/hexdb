@@ -230,22 +230,42 @@ impl HexDBEngine {
         Ok(())
     }
 
-    /// Prepare this partition's part of a transaction: check every item's expected version
-    /// and that no other transaction holds it, then store the record, which holds them.
-    /// Ok(false) if a version changed (the participant votes no); an error if another
-    /// transaction holds one of them.
+    /// Prepare this partition's part of a transaction: run the batch through the write
+    /// pipeline (schemas, tokens, trash records, sealing), check the versions it was planned
+    /// against and the transaction's reads (`reads`), and that no other transaction holds any
+    /// of it; then store the processed batch as the record, which holds its documents.
+    /// Ok(false) if a version changed (the participant votes no); an error if the batch is
+    /// refused (a schema, a permission) or another transaction holds one of its documents.
     #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
-    pub(crate) async fn prepare_local(&self, record: &PreparedRecord) -> Result<bool> {
+    pub(crate) async fn prepare_local(&self, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: &[(DocKey, u64)]) -> Result<bool> {
         self.ensure_system_tessellation(TX_PREPARED_TESSELLATION)?;
-        let checks: Vec<(DocKey, u64)> = record.items.iter().filter_map(|i| i.expected.map(|e| (DocKey::new(&i.tessellation, i.id), e))).collect();
-        let key = DocKey::new(TX_PREPARED_TESSELLATION, record.tx);
+        let mut items = items;
+        let parents = self.process_batch(&mut items).await?;
+        let record = PreparedRecord {
+            tx,
+            coordinator,
+            created: jiff::Timestamp::now().as_millisecond(),
+            items: items
+                .iter()
+                .map(|i| PreparedItem {
+                    tessellation: i.key.tessellation.clone(),
+                    id: i.key.id,
+                    document: match &i.op {
+                        WalOp::Put(doc) => Some(doc.clone()),
+                        _ => None,
+                    },
+                    expected: i.expected_seq,
+                })
+                .collect(),
+        };
+        let mut checks: Vec<(DocKey, u64)> = record.items.iter().filter_map(|i| i.expected.map(|e| (DocKey::new(&i.tessellation, i.id), e))).collect();
+        checks.extend(reads.iter().cloned());
+        checks.extend(parents);
+        let key = DocKey::new(TX_PREPARED_TESSELLATION, tx);
         let item = BatchItem { key, op: WalOp::Put(record.to_document()?), expected_seq: Some(0) };
         Ok(self.commit_checked(vec![item], &checks).await?.is_some())
     }
 
-    /// Finish a prepared transaction here: commit its batch (`commit`) or drop it, and
-    /// release its documents, in one commit with the record's deletion. Finishing one that
-    /// isn't prepared here (already finished) does nothing, so a decision can be resent.
     #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
     pub(crate) async fn finish_prepared(&self, tx: Ulid, commit: bool) -> Result<()> {
         let key = DocKey::new(TX_PREPARED_TESSELLATION, tx);
@@ -255,7 +275,7 @@ impl HexDBEngine {
         if commit {
             items.extend(record.batch());
         }
-        match APPLYING.scope(tx, self.commit_checked(items, &[])).await? {
+        match APPLYING.scope(tx, self.commit_prepared(items)).await? {
             Some(_) => Ok(()),
             // The documents were held, so their versions can't have changed; the record can,
             // if this was finished concurrently.
@@ -277,13 +297,22 @@ pub(crate) fn held_error(tx: Ulid) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use crate::config::HexConfig;
     use crate::engine::HexIdentity;
+    use serde_json::json;
     use std::sync::Arc;
 
-    fn record(tx: Ulid, items: Vec<PreparedItem>) -> PreparedRecord {
-        PreparedRecord { tx, coordinator: 0, created: 0, items }
+    fn put(tess: &str, id: Ulid, data: Value, expected: u64) -> BatchItem {
+        let doc = Document { id, tessellation: tess.into(), data: crate::document::infer_fields_from_json(&data), ttl: None };
+        BatchItem { key: DocKey::new(tess, id), op: WalOp::Put(doc), expected_seq: Some(expected) }
+    }
+
+    fn delete(tess: &str, id: Ulid, expected: u64) -> BatchItem {
+        BatchItem { key: DocKey::new(tess, id), op: WalOp::Delete { tessellation: tess.into(), id }, expected_seq: Some(expected) }
+    }
+
+    async fn version(engine: &HexDBEngine, tess: &str, id: Ulid) -> u64 {
+        engine.read_latest(&DocKey::new(tess, id)).await.unwrap().1
     }
 
     async fn patch(engine: &HexDBEngine, tess: &str, id: Ulid, data: Value) -> Result<()> {
@@ -295,16 +324,13 @@ mod tests {
         let (engine, dir) = crate::engine::test_engine().await;
         let engine = Arc::new(engine);
         let id = engine.insert_json("accounts", json!({ "balance": 100 }), None).await.unwrap().id;
-        let (doc, seq) = engine.read_latest(&DocKey::new("accounts", id)).await.unwrap();
-        let mut moved = doc.unwrap();
-        moved.data = crate::document::infer_fields_from_json(&json!({ "balance": 70 }));
+        let seq = version(&engine, "accounts", id).await;
         let tx = Ulid::generate();
-        let mine = record(tx, vec![PreparedItem { tessellation: "accounts".into(), id, document: Some(moved), expected: Some(seq) }]);
-        assert!(engine.prepare_local(&mine).await.unwrap());
+        let item = put("accounts", id, json!({ "balance": 70 }), seq);
+        assert!(engine.prepare_local(tx, 0, vec![item], &[]).await.unwrap());
 
         // Another transaction can't prepare the same document: refused at once.
-        let other = record(Ulid::generate(), vec![PreparedItem { tessellation: "accounts".into(), id, document: None, expected: None }]);
-        let refused = engine.prepare_local(&other).await.unwrap_err();
+        let refused = engine.prepare_local(Ulid::generate(), 0, vec![delete("accounts", id, seq)], &[]).await.unwrap_err();
         assert!(format!("{:#}", refused).contains("prepared"), "{:#}", refused);
 
         // A plain write waits for the transaction, then applies on top of it.
@@ -322,9 +348,9 @@ mod tests {
         engine.finish_prepared(tx, true).await.unwrap();
 
         // An aborted transaction releases without writing; a write that waits too long gets 409.
-        let (_, seq) = engine.read_latest(&DocKey::new("accounts", id)).await.unwrap();
+        let seq = version(&engine, "accounts", id).await;
         let tx = Ulid::generate();
-        assert!(engine.prepare_local(&record(tx, vec![PreparedItem { tessellation: "accounts".into(), id, document: None, expected: Some(seq) }])).await.unwrap());
+        assert!(engine.prepare_local(tx, 0, vec![delete("accounts", id, seq)], &[]).await.unwrap());
         engine.prepared.set_wait(Duration::from_millis(200));
         let held = patch(&engine, "accounts", id, json!({ "note": "waited" })).await.unwrap_err();
         assert!(matches!(held.downcast_ref::<EngineError>(), Some(EngineError::Conflict(m)) if m.starts_with("prepared")), "{:#}", held);
@@ -332,10 +358,31 @@ mod tests {
         patch(&engine, "accounts", id, json!({ "note": "released" })).await.unwrap();
         assert_eq!(engine.read_latest(&DocKey::new("accounts", id)).await.unwrap().0.unwrap().data_json()["balance"], 70);
 
-        // A version that changed before the prepare: the participant votes no.
-        let stale = record(Ulid::generate(), vec![PreparedItem { tessellation: "accounts".into(), id, document: None, expected: Some(seq) }]);
-        assert!(!engine.prepare_local(&stale).await.unwrap());
+        // A version that changed before the prepare, or a read that changed: the participant votes no.
+        assert!(!engine.prepare_local(Ulid::generate(), 0, vec![delete("accounts", id, seq)], &[]).await.unwrap());
+        let now = version(&engine, "accounts", id).await;
+        let other = engine.insert_json("accounts", json!({ "balance": 1 }), None).await.unwrap().id;
+        let read = (DocKey::new("accounts", id), now - 1);
+        assert!(!engine.prepare_local(Ulid::generate(), 0, vec![delete("accounts", other, version(&engine, "accounts", other).await)], &[read]).await.unwrap());
         Arc::try_unwrap(engine).ok().unwrap().shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_record_holds_the_processed_batch() {
+        let (engine, dir) = crate::engine::test_engine().await;
+        let id = engine.insert_json("notes", json!({ "text": "keep" }), None).await.unwrap().id;
+        let tx = Ulid::generate();
+        assert!(engine.prepare_local(tx, 0, vec![delete("notes", id, version(&engine, "notes", id).await)], &[]).await.unwrap());
+        // The delete went through the pipeline at prepare: its trash records are in the batch.
+        let (doc, _) = engine.read_latest(&DocKey::new(TX_PREPARED_TESSELLATION, tx)).await.unwrap();
+        let record = PreparedRecord::from_document(&doc.unwrap()).unwrap();
+        assert!(record.items.iter().any(|i| i.tessellation == super::super::deletes::TRASH_TESSELLATION), "{:?}", record.items.iter().map(|i| &i.tessellation).collect::<Vec<_>>());
+        engine.finish_prepared(tx, true).await.unwrap();
+        assert!(engine.read_latest(&DocKey::new("notes", id)).await.unwrap().0.is_none());
+        let trashed = engine.list_documents(super::super::deletes::TRASH_TESSELLATION, None, 10).await.unwrap();
+        assert_eq!(trashed.documents.len(), 1, "the deleted document is in the trash, once");
+        engine.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -343,9 +390,8 @@ mod tests {
     async fn holds_survive_a_restart() {
         let (engine, dir) = crate::engine::test_engine().await;
         let id = engine.insert_json("accounts", json!({ "balance": 5 }), None).await.unwrap().id;
-        let (_, seq) = engine.read_latest(&DocKey::new("accounts", id)).await.unwrap();
         let tx = Ulid::generate();
-        assert!(engine.prepare_local(&record(tx, vec![PreparedItem { tessellation: "accounts".into(), id, document: None, expected: Some(seq) }])).await.unwrap());
+        assert!(engine.prepare_local(tx, 0, vec![delete("accounts", id, version(&engine, "accounts", id).await)], &[]).await.unwrap());
         let config = engine.config.clone();
         engine.shutdown().await.unwrap();
 
