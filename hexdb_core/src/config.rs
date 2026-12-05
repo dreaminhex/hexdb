@@ -264,10 +264,24 @@ impl TlsConfig {
 /// Partitioned writes (`[partitioning]`; see `crate::partitioning`). Off by default.
 /// In 2.6 a lattice is one partition either way; turned on, forwarded requests carry
 /// the partition map's epoch once every hex runs 2.6 or later.
-#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct PartitioningConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// How long the coordinator of a write across partitions waits for every partition to
+    /// prepare its part before it aborts (see `crate::engine::coordinator`).
+    #[serde(default = "default_prepare_timeout_ms")]
+    pub prepare_timeout_ms: u64,
+}
+
+impl Default for PartitioningConfig {
+    fn default() -> Self {
+        PartitioningConfig { enabled: false, prepare_timeout_ms: default_prepare_timeout_ms() }
+    }
+}
+
+fn default_prepare_timeout_ms() -> u64 {
+    10_000
 }
 
 /// How writes are replicated and where they may be made.

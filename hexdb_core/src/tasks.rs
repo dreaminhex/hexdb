@@ -183,6 +183,26 @@ pub fn spawn_compaction_task(engine: Arc<HexDBEngine>, interval: Duration, shutd
     });
 }
 
+/// On an Overseer, finish transactions across partitions that a failure left, every
+/// `partitioning.prepare_timeout_ms` (see `crate::engine::coordinator`).
+pub fn spawn_transaction_recovery_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {
+    crate::tasks::supervise_background("transaction recovery", shutdown_rx.clone(), move || {
+        let (engine, mut shutdown_rx) = (engine.clone(), shutdown_rx.clone());
+        async move {
+            let interval = engine.prepared.timeout().max(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if engine.is_writable() {
+                    engine.recover_cross_partition().await;
+                }
+            }
+        }
+    });
+}
+
 /// Evict expired documents from memory every `interval`.
 pub fn spawn_ttl_sweep_task(engine: Arc<HexDBEngine>, interval: Duration, shutdown_rx: watch::Receiver<()>) {
     crate::tasks::supervise_background("TTL sweep", shutdown_rx.clone(), move || {

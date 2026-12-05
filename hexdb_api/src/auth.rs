@@ -104,7 +104,7 @@ fn is_lattice_route(method: &Method, path: &str) -> bool {
         Method::GET => {
             matches!(rest, "snapshot" | "catalog" | "changes" | "control/hexes") || one_segment("snapshot/") || one_segment("slice-snapshot/") || one_segment("chunks/")
         }
-        Method::POST => matches!(rest, "revoke" | "audit" | "ai-usage" | "content" | "ai-tool" | "security-review" | "throttle" | "share-download" | "elect" | "rehash-key" | "mfa-step" | "first-password" | "retire" | "control/retire"),
+        Method::POST => matches!(rest, "revoke" | "audit" | "ai-usage" | "content" | "ai-tool" | "security-review" | "throttle" | "share-download" | "elect" | "rehash-key" | "mfa-step" | "first-password" | "retire" | "control/retire" | "tx/prepare" | "tx/finish" | "tx/decision"),
         _ => false,
     }
 }
@@ -708,6 +708,8 @@ mod tests {
             (Method::POST, "/lattice/content"),
             (Method::POST, "/lattice/ai-tool"),
             (Method::POST, "/lattice/retire"),
+            (Method::POST, "/lattice/tx/prepare"),
+            (Method::POST, "/lattice/tx/decision"),
             (Method::GET, "/lattice/control/hexes"),
             (Method::POST, "/lattice/control/retire"),
             (Method::POST, "/auth/login"),

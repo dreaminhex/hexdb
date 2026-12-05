@@ -591,6 +591,7 @@ impl HexDBEngine {
         let login_throttle = crate::auth::LoginThrottle::new(config.security.max_failed_logins, config.security.lockout_minutes);
         let lattice_keys = crate::network::lattice_auth::LatticeKeys::with_previous(&config.lattice_keys()?);
         let live_settings = crate::settings::LiveSettings::from_config(&config);
+        let prepare_timeout = std::time::Duration::from_millis(config.partitioning.prepare_timeout_ms.max(100));
         let engine = HexDBEngine {
             id: identity.id,
             name: identity.name,
@@ -671,7 +672,7 @@ impl HexDBEngine {
             live: std::sync::RwLock::new(live_settings),
             lattice_config: Default::default(),
             partitions: Default::default(),
-            prepared: Default::default(),
+            prepared: prepared::PreparedState::with_timeout(prepare_timeout),
             disk_used: AtomicU64::new(0),
             replica_progress: std::sync::Mutex::new(HashMap::new()),
             progress_notify: tokio::sync::Notify::new(),

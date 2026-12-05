@@ -358,6 +358,14 @@ pub struct Revocation {
     pub expires_at: i64,
 }
 
+/// `POST /lattice/tx/prepare`, `/lattice/tx/finish`, `/lattice/tx/decision`: a transaction
+/// across partitions, between partitions' Overseers (see hexdb_core's engine::coordinator).
+/// Refusals come back in the answer, under the lattice signature.
+pub async fn tx_call(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
+    authorize(&engine, &headers, &method, &uri, &body)?;
+    Ok(Json(engine.answer_tx_call(uri.path(), &body).await).into_response())
+}
+
 /// Record a sign-out made on a replica (replicas can't write).
 pub async fn revoke(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
     authorize(&engine, &headers, &method, &uri, &body)?;

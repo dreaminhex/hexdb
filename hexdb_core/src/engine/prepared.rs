@@ -30,8 +30,6 @@ pub const TX_TESSELLATION: &str = "_tx";
 pub const TX_PREPARED_TESSELLATION: &str = "_tx_prepared";
 /// How long a write to a held document waits for its transaction to finish.
 const PREPARED_WAIT: Duration = Duration::from_secs(10);
-/// How long the coordinator waits for the participants' votes (`transactions.prepare_timeout`).
-const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The record's one field: the whole record as JSON text, so it comes back exactly.
 const RECORD_FIELD: &str = "record";
 
@@ -58,14 +56,15 @@ pub(crate) struct PreparedState {
     crash_at: Mutex<Option<&'static str>>,
 }
 
-impl Default for PreparedState {
-    fn default() -> Self {
+impl PreparedState {
+    /// With `timeout`: how long a coordinator waits for votes (`partitioning.prepare_timeout_ms`).
+    pub(crate) fn with_timeout(timeout: Duration) -> Self {
         PreparedState {
             held: Mutex::new(HashMap::new()),
             released: tokio::sync::Notify::new(),
             loaded: AtomicBool::new(false),
             wait_ms: AtomicU64::new(PREPARED_WAIT.as_millis() as u64),
-            timeout_ms: AtomicU64::new(PREPARE_TIMEOUT.as_millis() as u64),
+            timeout_ms: AtomicU64::new(timeout.as_millis() as u64),
             #[cfg(test)]
             crash_at: Mutex::new(None),
         }
@@ -82,7 +81,6 @@ impl PreparedState {
         Duration::from_millis(self.wait_ms.load(Ordering::Relaxed))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3c) calls it.
     pub(crate) fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms.load(Ordering::Relaxed))
     }
@@ -158,6 +156,26 @@ pub struct PreparedRecord {
     pub items: Vec<PreparedItem>,
 }
 
+impl PreparedItem {
+    /// A batch item, as the coordinator sends it (only puts and deletes travel).
+    pub(crate) fn from_batch(item: &BatchItem) -> Result<Self> {
+        let document = match &item.op {
+            WalOp::Put(doc) => Some(doc.clone()),
+            WalOp::Delete { .. } => None,
+            WalOp::Batch(_) => bail!("a nested batch can't be prepared"),
+        };
+        Ok(PreparedItem { tessellation: item.key.tessellation.clone(), id: item.key.id, document, expected: item.expected_seq })
+    }
+
+    pub(crate) fn to_batch(&self) -> BatchItem {
+        let op = match &self.document {
+            Some(doc) => WalOp::Put(doc.clone()),
+            None => WalOp::Delete { tessellation: self.tessellation.clone(), id: self.id },
+        };
+        BatchItem { key: DocKey::new(&self.tessellation, self.id), op, expected_seq: self.expected }
+    }
+}
+
 impl PreparedRecord {
     pub fn keys(&self) -> impl Iterator<Item = DocKey> + '_ {
         self.items.iter().map(|i| DocKey::new(&i.tessellation, i.id))
@@ -175,19 +193,8 @@ impl PreparedRecord {
         Ok(record)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
     fn batch(&self) -> Vec<BatchItem> {
-        self.items
-            .iter()
-            .map(|i| {
-                let key = DocKey::new(&i.tessellation, i.id);
-                let op = match &i.document {
-                    Some(doc) => WalOp::Put(doc.clone()),
-                    None => WalOp::Delete { tessellation: i.tessellation.clone(), id: i.id },
-                };
-                BatchItem { key, op, expected_seq: i.expected }
-            })
-            .collect()
+        self.items.iter().map(PreparedItem::to_batch).collect()
     }
 }
 
@@ -296,7 +303,6 @@ impl HexDBEngine {
     /// of it; then store the processed batch as the record, which holds its documents.
     /// Ok(false) if a version changed (the participant votes no); an error if the batch is
     /// refused (a schema, a permission) or another transaction holds one of its documents.
-    #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
     pub(crate) async fn prepare_local(&self, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: &[(DocKey, u64)]) -> Result<bool> {
         self.ensure_system_tessellation(TX_PREPARED_TESSELLATION)?;
         let mut items = items;
@@ -305,18 +311,7 @@ impl HexDBEngine {
             tx,
             coordinator,
             created: jiff::Timestamp::now().as_millisecond(),
-            items: items
-                .iter()
-                .map(|i| PreparedItem {
-                    tessellation: i.key.tessellation.clone(),
-                    id: i.key.id,
-                    document: match &i.op {
-                        WalOp::Put(doc) => Some(doc.clone()),
-                        _ => None,
-                    },
-                    expected: i.expected_seq,
-                })
-                .collect(),
+            items: items.iter().map(PreparedItem::from_batch).collect::<Result<_>>()?,
         };
         let mut checks: Vec<(DocKey, u64)> = record.items.iter().filter_map(|i| i.expected.map(|e| (DocKey::new(&i.tessellation, i.id), e))).collect();
         checks.extend(reads.iter().cloned());
@@ -329,7 +324,6 @@ impl HexDBEngine {
     /// Apply (`commit`) or drop this partition's part of a transaction, and release its
     /// holds. Idempotent: with no record, it's already finished (or was never prepared), and
     /// this only waits for that to be replicated.
-    #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
     pub(crate) async fn finish_prepared(&self, tx: Ulid, commit: bool) -> Result<()> {
         let key = DocKey::new(TX_PREPARED_TESSELLATION, tx);
         let (doc, seq) = self.read_latest(&key).await?;

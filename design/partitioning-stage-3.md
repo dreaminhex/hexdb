@@ -56,7 +56,7 @@ The hex that receives a cross-partition write forwards it to its own partition's
    If every check passes, it commits `_tx_prepared` with `min_acks`, adds the batch's keys to its **prepared set**, and votes yes. Otherwise it votes no and writes nothing.
 4. **Decide.**
    - All yes: the coordinator commits `_tx {state: committed}` with `min_acks`.
-   - Any no, or no answer within `transactions.prepare_timeout` (default 10 s): it commits `aborted`.
+   - Any no, or no answer within `partitioning.prepare_timeout_ms` (default 10 s): it commits `aborted`.
 5. **Apply.** Each participant commits, in one batch:
    - its prepared items;
    - the deletion of its `_tx_prepared` record;
@@ -168,6 +168,11 @@ Each step is testable alone. Steps 1 and 2 change nothing outside a split lattic
   - `recover_transactions` (coordinator's partition) aborts a record still preparing after the timeout and sends a decided one again, once the decision is replicated.
   - `resolve_prepared` (each participant) asks the coordinator about records older than 2 x the timeout; `tx_decision` answers, with no record meaning aborted.
   - Participants are reached through a trait. Tests run two engines in-process: failures before and after begin, prepare, decide and finish, in the coordinator and a participant, all end entirely applied or entirely absent with nothing left prepared; a late prepare is dropped.
+- **Step 3c** (done): the calls between partitions.
+  - `POST /lattice/tx/prepare`, `/lattice/tx/finish` and `/lattice/tx/decision`, signed with the lattice key, answered only by an Overseer of the named partition. A refusal (a schema violation, a held document) comes back in the answer with its kind, so the client sees it as the participant gave it.
+  - `LatticeParticipants` sends them to each partition's Overseer, and calls this hex directly for its own partition.
+  - A background task on every Overseer runs both kinds of recovery every `partitioning.prepare_timeout_ms` (default 10 s; the setting is under `[partitioning]` rather than a new `[transactions]` section).
+  - Not yet: the calling user's identity on a prepare (permissions and row security are checked where the write is planned, in step 4), and nothing calls `coordinate` until step 4 wires transactions to it, which also brings the end-to-end test over HTTP.
 - **For step 3**, found while building step 2:
   - A prepared batch is stored before the write pipeline runs (schemas, tokenization, sealing of masked fields), which happens when it's applied. So a masked field is in the record in plain text, encrypted at rest but not sealed. Step 3 runs the pipeline at prepare and stores the result, applied as is.
   - A record holds a whole partition's batch in one document, so it's bounded by the document size limit. Large transactions need the record split, or that limit raised for `_tx_prepared`.

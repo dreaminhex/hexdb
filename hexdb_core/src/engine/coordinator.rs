@@ -13,12 +13,14 @@
 //   transaction is begun before anything is prepared, and its record is only deleted once
 //   every participant has finished.
 //
-// Participants are reached through `Participants`, so the protocol is tested in-process;
-// the network calls between partitions implement it.
-#![cfg_attr(not(test), allow(dead_code))] // The network calls (stage 3, step 3c) use it.
+// Participants are reached through `Participants`, so the protocol is tested in-process.
+// Between hexes it's `LatticeParticipants`: signed lattice calls to each partition's
+// Overseer (`POST /lattice/tx/prepare`, `/finish`, `/decision`), or this hex itself for its
+// own partition. A background task (`spawn_transaction_recovery_task`) runs both kinds of
+// recovery on every Overseer.
 
 use super::{
-    prepared::{record_document, record_of, TX_PREPARED_TESSELLATION, TX_TESSELLATION},
+    prepared::{record_document, record_of, PreparedItem, TX_PREPARED_TESSELLATION, TX_TESSELLATION},
     writes::BatchItem,
     EngineError, HexDBEngine,
 };
@@ -26,7 +28,9 @@ use crate::{hex::DocKey, wal::WalOp};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::Duration;
 use ulid::Ulid;
 
 /// How a coordinator reaches each partition's Overseer, its own included.
@@ -59,6 +63,7 @@ pub struct TxRecord {
 }
 
 /// One partition's part of a transaction: its batch, and the versions of what it read.
+#[cfg_attr(not(test), allow(dead_code))] // Transactions across partitions (stage 3, step 4) build it.
 pub(crate) struct Part {
     pub items: Vec<BatchItem>,
     pub reads: Vec<(DocKey, u64)>,
@@ -74,6 +79,7 @@ impl HexDBEngine {
     /// changed (nothing was written). An error if a participant refused the batch (its
     /// error), didn't answer in time, or the transaction was decided but not yet applied
     /// everywhere (recovery finishes it).
+    #[cfg_attr(not(test), allow(dead_code))] // Transactions across partitions (stage 3, step 4) call it.
     pub(crate) async fn coordinate(&self, me: u32, parts: BTreeMap<u32, Part>, net: &dyn Participants) -> Result<bool> {
         self.ensure_system_tessellation(TX_TESSELLATION)?;
         let tx = Ulid::generate();
@@ -235,6 +241,191 @@ impl HexDBEngine {
             }
         }
         Ok(finished)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Between hexes
+// ---------------------------------------------------------------------------
+
+/// A lattice call about a transaction, to the Overseer of `partition`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TxCall {
+    /// Refused by a hex that isn't in this partition (its map differs from the caller's).
+    partition: u32,
+    tx: Ulid,
+    #[serde(default)]
+    coordinator: u32,
+    #[serde(default)]
+    items: Vec<PreparedItem>,
+    /// (tessellation, ID, version) of each document read.
+    #[serde(default)]
+    reads: Vec<(String, Ulid, u64)>,
+    #[serde(default)]
+    commit: bool,
+}
+
+/// The answer to a `TxCall`. Sent with 200 even for a refusal, so the refusal (a schema
+/// violation, say) reaches the client as it is, under the lattice signature.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct TxAnswer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vote: Option<bool>,
+    /// A decision call: absent while the transaction is being decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decided: Option<bool>,
+    /// (kind, message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<(String, String)>,
+}
+
+/// An error as it travels between partitions: the kinds a client should see as they are.
+fn error_to_wire(e: &anyhow::Error) -> (String, String) {
+    let (kind, message) = match e.downcast_ref::<EngineError>() {
+        Some(EngineError::Invalid(m)) => ("invalid", m.clone()),
+        Some(EngineError::Conflict(m)) => ("conflict", m.clone()),
+        Some(EngineError::NotFound(m)) => ("not_found", m.clone()),
+        Some(EngineError::Unprocessable(m)) => ("unprocessable", m.clone()),
+        Some(EngineError::Forbidden(m)) => ("forbidden", m.clone()),
+        Some(EngineError::SchemaViolation(m)) => ("schema_violation", m.clone()),
+        Some(EngineError::TriggerRejected(m)) => ("trigger_rejected", m.clone()),
+        Some(EngineError::ParentMissing(m)) => ("parent_missing", m.clone()),
+        Some(EngineError::TooLarge(m)) => ("too_large", m.clone()),
+        Some(EngineError::Quarantined(m)) => ("quarantined", m.clone()),
+        Some(EngineError::DiskFull(m)) => ("disk_full", m.clone()),
+        Some(EngineError::ReplicationTimeout(m)) => ("replication_timeout", m.clone()),
+        _ => ("error", format!("{:#}", e)),
+    };
+    (kind.into(), message)
+}
+
+fn error_from_wire(kind: &str, message: String) -> anyhow::Error {
+    match kind {
+        "invalid" => EngineError::Invalid(message).into(),
+        "conflict" => EngineError::Conflict(message).into(),
+        "not_found" => EngineError::NotFound(message).into(),
+        "unprocessable" => EngineError::Unprocessable(message).into(),
+        "forbidden" => EngineError::Forbidden(message).into(),
+        "schema_violation" => EngineError::SchemaViolation(message).into(),
+        "trigger_rejected" => EngineError::TriggerRejected(message).into(),
+        "parent_missing" => EngineError::ParentMissing(message).into(),
+        "too_large" => EngineError::TooLarge(message).into(),
+        "quarantined" => EngineError::Quarantined(message).into(),
+        "disk_full" => EngineError::DiskFull(message).into(),
+        "replication_timeout" => EngineError::ReplicationTimeout(message).into(),
+        _ => anyhow!(message),
+    }
+}
+
+impl HexDBEngine {
+    /// Answer a lattice call about a transaction (`path`: `/lattice/tx/prepare`, `/finish`
+    /// or `/decision`), already authenticated as coming from a hex of this lattice and
+    /// reaching an Overseer.
+    pub async fn answer_tx_call(&self, path: &str, body: &[u8]) -> Value {
+        let answer = match self.tx_call(path, body).await {
+            Ok(answer) => answer,
+            Err(e) => TxAnswer { error: Some(error_to_wire(&e)), ..Default::default() },
+        };
+        serde_json::to_value(answer).unwrap_or_default()
+    }
+
+    async fn tx_call(&self, path: &str, body: &[u8]) -> Result<TxAnswer> {
+        let call: TxCall = serde_json::from_slice(body).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let mine = self.my_partition().unwrap_or(0);
+        if call.partition != mine {
+            return Err(EngineError::Conflict(format!("This hex is in partition {}, not {}; the partition map changed.", mine, call.partition)).into());
+        }
+        match path.rsplit('/').next().unwrap_or_default() {
+            "prepare" => {
+                let items = call.items.iter().map(PreparedItem::to_batch).collect();
+                let reads: Vec<(DocKey, u64)> = call.reads.into_iter().map(|(t, id, v)| (DocKey::new(&t, id), v)).collect();
+                let vote = self.prepare_local(call.tx, call.coordinator, items, &reads).await?;
+                Ok(TxAnswer { vote: Some(vote), ..Default::default() })
+            }
+            "finish" => {
+                self.finish_prepared(call.tx, call.commit).await?;
+                Ok(TxAnswer::default())
+            }
+            "decision" => Ok(TxAnswer { decided: self.tx_decision(call.tx).await?, ..Default::default() }),
+            other => Err(EngineError::NotFound(format!("No transaction call '{}'.", other)).into()),
+        }
+    }
+
+    /// On an Overseer: finish what failures left of transactions across partitions, as
+    /// the coordinator's partition and as a participant.
+    pub async fn recover_cross_partition(&self) {
+        let net = LatticeParticipants(self);
+        if let Err(e) = self.recover_transactions(&net).await {
+            tracing::warn!("⚠️ Recovering transactions across partitions failed: {:#}", e);
+        }
+        if let Err(e) = self.resolve_prepared(&net).await {
+            tracing::warn!("⚠️ Resolving prepared transactions failed: {:#}", e);
+        }
+    }
+}
+
+/// The partitions' Overseers, reached with signed lattice calls; this hex's own partition
+/// directly.
+pub(crate) struct LatticeParticipants<'a>(pub &'a HexDBEngine);
+
+impl LatticeParticipants<'_> {
+    fn is_mine(&self, partition: u32) -> bool {
+        self.0.my_partition().unwrap_or(0) == partition && self.0.is_writable()
+    }
+
+    async fn call(&self, path: &str, call: &TxCall) -> Result<TxAnswer> {
+        let engine = self.0;
+        let overseer = {
+            let map = engine.partition_map();
+            let peers = engine.peers.lock().await;
+            peers
+                .iter()
+                .find(|p| p.status == "active" && p.hex.role == crate::network::discovery::ROLE_OVERSEER && map.partition_of_hex(&p.hex.id) == Some(call.partition))
+                .map(|p| p.hex.clone())
+        };
+        let overseer = overseer.ok_or_else(|| EngineError::PartitionUnavailable(format!("Partition {} has no Overseer reachable from this hex.", call.partition)))?;
+        let timeout = engine.prepared.timeout() + Duration::from_secs(5);
+        let bytes = crate::replication::post_to_peer_for(engine, &overseer, path, &serde_json::to_value(call)?, timeout).await?;
+        let answer: TxAnswer = serde_json::from_slice(&bytes)?;
+        match answer.error {
+            Some((kind, message)) => Err(error_from_wire(&kind, message)),
+            None => Ok(answer),
+        }
+    }
+
+    fn base(partition: u32, tx: Ulid) -> TxCall {
+        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false }
+    }
+}
+
+#[async_trait]
+impl Participants for LatticeParticipants<'_> {
+    async fn prepare(&self, partition: u32, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: Vec<(DocKey, u64)>) -> Result<bool> {
+        if self.is_mine(partition) {
+            return self.0.prepare_local(tx, coordinator, items, &reads).await;
+        }
+        let call = TxCall {
+            coordinator,
+            items: items.iter().map(PreparedItem::from_batch).collect::<Result<_>>()?,
+            reads: reads.into_iter().map(|(k, v)| (k.tessellation, k.id, v)).collect(),
+            ..Self::base(partition, tx)
+        };
+        self.call("/lattice/tx/prepare", &call).await?.vote.ok_or_else(|| anyhow!("partition {} answered a prepare without a vote", partition))
+    }
+
+    async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<()> {
+        if self.is_mine(partition) {
+            return self.0.finish_prepared(tx, commit).await;
+        }
+        self.call("/lattice/tx/finish", &TxCall { commit, ..Self::base(partition, tx) }).await.map(|_| ())
+    }
+
+    async fn decision(&self, partition: u32, tx: Ulid) -> Result<Option<bool>> {
+        if self.is_mine(partition) {
+            return self.0.tx_decision(tx).await;
+        }
+        Ok(self.call("/lattice/tx/decision", &Self::base(partition, tx)).await?.decided)
     }
 }
 
@@ -417,6 +608,35 @@ mod tests {
 
     /// A prepare that lands after its transaction was aborted and its record deleted: the
     /// participant asks, finds no record, and drops it.
+    /// The lattice calls, answered by one engine: votes, decisions and refusals arrive as
+    /// they were given.
+    #[tokio::test]
+    async fn lattice_calls_carry_votes_and_refusals() {
+        let (net, dirs) = two_partitions().await;
+        let engine = &net.engines[0];
+        let b = engine.insert_json("accounts", json!({ "balance": 0 }), None).await.unwrap().id;
+        let (_, vb) = balance(engine, b).await;
+        let tx = Ulid::generate();
+        let call = |path: &'static str, call: TxCall| async move { serde_json::from_value::<TxAnswer>(engine.answer_tx_call(path, &serde_json::to_vec(&call).unwrap()).await).unwrap() };
+        let item = PreparedItem::from_batch(&set_balance(b, 30, vb)).unwrap();
+        let answer = call("/lattice/tx/prepare", TxCall { items: vec![item.clone()], ..LatticeParticipants::base(0, tx) }).await;
+        assert_eq!(answer.vote, Some(true));
+        // The same document again, for another transaction: refused, and the refusal survives the trip.
+        let answer = call("/lattice/tx/prepare", TxCall { items: vec![item], ..LatticeParticipants::base(0, Ulid::generate()) }).await;
+        let (kind, message) = answer.error.unwrap();
+        assert!(matches!(error_from_wire(&kind, message).downcast_ref::<EngineError>(), Some(EngineError::Conflict(m)) if m.starts_with("prepared")));
+        // Another partition's call is refused.
+        assert!(call("/lattice/tx/finish", LatticeParticipants::base(1, tx)).await.error.is_some());
+        // No `_tx` record here: the coordinator's answer is "aborted".
+        assert_eq!(call("/lattice/tx/decision", LatticeParticipants::base(0, tx)).await.decided, Some(false));
+        call("/lattice/tx/finish", TxCall { commit: true, ..LatticeParticipants::base(0, tx) }).await;
+        assert_eq!(balance(engine, b).await.0, json!(30));
+        assert_eq!(leftovers(&net).await, 0);
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[tokio::test]
     async fn a_late_prepare_is_dropped() {
         let (net, dirs) = two_partitions().await;
