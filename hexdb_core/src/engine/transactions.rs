@@ -85,6 +85,9 @@ pub struct TxOperation {
     pub if_match: Option<Filter>,
     /// delete_where: the filter (a missing or empty one needs `all`).
     pub filter: Option<Filter>,
+    /// delete_where: the filter as sent, for the other partitions of a split lattice to
+    /// parse and match themselves.
+    pub filter_source: Option<Value>,
 }
 
 /// The outcome of one operation.
@@ -146,6 +149,7 @@ impl TxOperation {
             Some(Value::String(s)) => Some(Ulid::from_string(s).map_err(|_| at(&format!("'{}' is not a valid document ID.", s)))?),
             Some(_) => return Err(at("id must be a string.")),
         };
+        let mut filter_source = None;
         let filter = if kind == TxOpKind::DeleteWhere {
             if id.is_some() || ["data", "ttl", "if_version", "if_match"].iter().any(|k| map.contains_key(*k)) {
                 return Err(at("delete_where takes a filter (and all), not an id, data, ttl or preconditions."));
@@ -153,6 +157,7 @@ impl TxOperation {
             let raw = map.get("filter").cloned().unwrap_or(Value::Null);
             let all = map.get("all").and_then(Value::as_bool).unwrap_or(false);
             super::deletes::require_filter(&raw, all, "delete_where", &tessellation).map_err(|e| at(&e.to_string()))?;
+            filter_source = Some(raw.clone());
             Some(Filter::parse(&raw).map_err(|e| at(&e.to_string()))?)
         } else {
             if map.contains_key("filter") || map.contains_key("all") {
@@ -194,7 +199,7 @@ impl TxOperation {
         if kind == TxOpKind::Insert && (if_match.is_some() || if_version.is_some_and(|v| v != 0)) {
             return Err(at("insert creates a new document; only if_version: 0 applies."));
         }
-        Ok(TxOperation { kind, tessellation, id, data, ttl, if_version, if_match, filter })
+        Ok(TxOperation { kind, tessellation, id, data, ttl, if_version, if_match, filter, filter_source })
     }
 }
 
@@ -267,11 +272,7 @@ impl HexDBEngine {
         }
         // On a partitioned lattice, a transaction naming documents of other partitions reads
         // them from those partitions' Overseers and commits through two-phase commit (see
-        // engine::coordinator). Deleting by filter isn't available there yet: its documents
-        // can't be placed up front.
-        if !self.partition_map().is_single() && ops.iter().any(|op| op.kind == TxOpKind::DeleteWhere) {
-            return Err(EngineError::Conflict("cross_partition: delete_where isn't available in transactions on a partitioned lattice yet; nothing was written.".into()).into());
-        }
+        // engine::coordinator); delete_where asks every partition for its matches.
         // Inserts create their tessellation, as single-document inserts do.
         for op in ops.iter().filter(|op| op.kind == TxOpKind::Insert) {
             self.ensure_tessellation(&op.tessellation)?;
@@ -418,6 +419,28 @@ impl HexDBEngine {
                 // Stored matches, and documents earlier operations wrote, as they are now.
                 let mut candidates: Vec<DocKey> = self.matching_documents(&op.tessellation, &narrowed).await?.into_iter().map(|d| DocKey::new(&op.tessellation, d.id)).collect();
                 candidates.extend(order.iter().filter(|k| k.tessellation == op.tessellation).cloned());
+                // On a split lattice, every other partition's matches for the filter as sent.
+                // The caller's row filters narrow them here, below, as they do local ones.
+                let map = self.partition_map();
+                if !map.is_single() {
+                    let me = self.my_partition().unwrap_or(0);
+                    let source = op.filter_source.clone().unwrap_or(Value::Null);
+                    for partition in map.partitions.iter().map(|p| p.id).filter(|p| *p != me) {
+                        let found = net.matching(partition, &op.tessellation, source.clone(), super::deletes::MAX_DELETE + 1).await?;
+                        if found.len() > super::deletes::MAX_DELETE {
+                            return Err(EngineError::TooMany(at(format!("the filter matches more than {} documents in partition {}; narrow it.", super::deletes::MAX_DELETE, partition))).into());
+                        }
+                        for (doc, base_seq) in found {
+                            let key = DocKey::new(&op.tessellation, doc.id);
+                            if !slots.contains_key(&key) {
+                                let hidden = !read.allows(&doc);
+                                slots.insert(key.clone(), Slot { base_seq, current: if hidden { None } else { Some(doc) }, written: false, hidden });
+                                order.push(key.clone());
+                            }
+                            candidates.push(key);
+                        }
+                    }
+                }
                 let mut ids = Vec::new();
                 for key in candidates {
                     if !slots.contains_key(&key) {

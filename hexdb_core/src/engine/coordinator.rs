@@ -43,6 +43,9 @@ pub(crate) trait Participants: Send + Sync {
     async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<Vec<(DocKey, u64)>>;
     /// The latest committed state and version of documents in `partition`, from its Overseer.
     async fn read(&self, partition: u32, keys: Vec<DocKey>) -> Result<Vec<(Option<Document>, u64)>>;
+    /// Up to `limit` documents of `tessellation` in `partition` matching `filter` (as a
+    /// request sends it), with their versions.
+    async fn matching(&self, partition: u32, tessellation: &str, filter: Value, limit: usize) -> Result<Vec<(Document, u64)>>;
     /// Ask the coordinator's partition for its decision (see `HexDBEngine::tx_decision`).
     async fn decision(&self, partition: u32, tx: Ulid) -> Result<Option<bool>>;
 }
@@ -328,6 +331,9 @@ struct TxCall {
     /// A read: the documents wanted.
     #[serde(default)]
     keys: Vec<(String, Ulid)>,
+    /// A match: the tessellation, filter (as sent) and most documents wanted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    matching: Option<(String, Value, usize)>,
 }
 
 /// The answer to a `TxCall`. Sent with 200 even for a refusal, so the refusal (a schema
@@ -342,7 +348,7 @@ struct TxAnswer {
     /// A finish: (tessellation, ID, version) of each document written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     versions: Vec<(String, Ulid, u64)>,
-    /// A read: each document asked for (None if it doesn't exist) and its version.
+    /// A read or a match: each document (None if it doesn't exist) and its version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     documents: Vec<(Option<Document>, u64)>,
     /// (kind, message).
@@ -390,7 +396,7 @@ fn error_from_wire(kind: &str, message: String) -> anyhow::Error {
 
 impl HexDBEngine {
     /// Answer a lattice call about a transaction (`path`: `/lattice/tx/prepare`, `/finish`,
-    /// `/decision` or `/read`), already authenticated as coming from a hex of this lattice and
+    /// `/decision`, `/read` or `/match`), already authenticated as coming from a hex of this lattice and
     /// reaching an Overseer.
     pub async fn answer_tx_call(&self, path: &str, body: &[u8]) -> Value {
         let answer = match self.tx_call(path, body).await {
@@ -424,9 +430,31 @@ impl HexDBEngine {
                 }
                 Ok(TxAnswer { documents, ..Default::default() })
             }
+            "match" => {
+                let (tessellation, filter, limit) = call.matching.ok_or_else(|| EngineError::Invalid("A match names a tessellation and filter.".into()))?;
+                let documents = self.local_matches(&tessellation, &filter, limit).await?.into_iter().map(|(d, s)| (Some(d), s)).collect();
+                Ok(TxAnswer { documents, ..Default::default() })
+            }
             "decision" => Ok(TxAnswer { decided: self.tx_decision(call.tx).await?, ..Default::default() }),
             other => Err(EngineError::NotFound(format!("No transaction call '{}'.", other)).into()),
         }
+    }
+
+    /// This partition's documents of `tessellation` matching `filter` (as a request sends
+    /// it), at most `limit`, with their versions.
+    pub(crate) async fn local_matches(&self, tessellation: &str, filter: &Value, limit: usize) -> Result<Vec<(Document, u64)>> {
+        if !self.tessellation_exists(tessellation) {
+            return Ok(Vec::new());
+        }
+        let filter = crate::filter::Filter::parse(filter).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        let mut out = Vec::new();
+        for doc in self.matching_documents(tessellation, &filter).await?.into_iter().take(limit) {
+            let (latest, seq) = self.read_latest(&DocKey::new(tessellation, doc.id)).await?;
+            if let Some(latest) = latest.filter(|d| filter.matches(d)) {
+                out.push((latest, seq));
+            }
+        }
+        Ok(out)
     }
 
     /// On an Overseer: finish what failures left of transactions across partitions, as
@@ -472,7 +500,7 @@ impl LatticeParticipants<'_> {
     }
 
     fn base(partition: u32, tx: Ulid) -> TxCall {
-        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new() }
+        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None }
     }
 }
 
@@ -514,6 +542,15 @@ impl Participants for LatticeParticipants<'_> {
             return Err(anyhow!("partition {} answered {} of {} documents", partition, documents.len(), wanted));
         }
         Ok(documents)
+    }
+
+    async fn matching(&self, partition: u32, tessellation: &str, filter: Value, limit: usize) -> Result<Vec<(Document, u64)>> {
+        if self.is_mine(partition) {
+            return self.0.local_matches(tessellation, &filter, limit).await;
+        }
+        let call = TxCall { matching: Some((tessellation.to_string(), filter, limit)), ..Self::base(partition, Ulid::nil()) };
+        let documents = self.call("/lattice/tx/match", &call).await?.documents;
+        documents.into_iter().map(|(d, s)| d.map(|d| (d, s)).ok_or_else(|| anyhow!("partition {} answered a match without its document", partition))).collect()
     }
 
     async fn decision(&self, partition: u32, tx: Ulid) -> Result<Option<bool>> {
@@ -580,6 +617,10 @@ mod tests {
             Ok(out)
         }
 
+        async fn matching(&self, partition: u32, tessellation: &str, filter: Value, limit: usize) -> Result<Vec<(Document, u64)>> {
+            self.engines[partition as usize].local_matches(tessellation, &filter, limit).await
+        }
+
         async fn decision(&self, partition: u32, tx: Ulid) -> Result<Option<bool>> {
             self.engines[partition as usize].tx_decision(tx).await
         }
@@ -590,7 +631,8 @@ mod tests {
         let mut dirs = Vec::new();
         for _ in 0..2 {
             let (engine, dir) = crate::engine::test_engine().await;
-            engine.prepared.set_timeout(Duration::from_millis(100));
+            // Long enough that no slow machine times out a vote; recovery tests shorten it.
+            engine.prepared.set_timeout(Duration::from_secs(30));
             engines.push(Arc::new(engine));
             dirs.push(dir);
         }
@@ -609,8 +651,6 @@ mod tests {
 
     /// A transfer of 30 from an account in partition 0 to one in partition 1.
     async fn transfer(net: &Net, a: Ulid, b: Ulid) -> Result<Option<HashMap<DocKey, u64>>> {
-        // A vote timeout no slow machine reaches, so the outcome is the injected fault's.
-        net.engines[0].prepared.set_timeout(Duration::from_secs(30));
         let (_, va) = balance(&net.engines[0], a).await;
         let (_, vb) = balance(&net.engines[1], b).await;
         let mut parts = BTreeMap::new();
@@ -742,6 +782,7 @@ mod tests {
             if_version: None,
             if_match: if_match.map(|f| crate::filter::Filter::parse(&f).unwrap()),
             filter: None,
+            filter_source: None,
         }
     }
 
@@ -786,6 +827,33 @@ mod tests {
         net.engines[1].prepared.set_wait(Duration::from_millis(100));
         assert!(net.engines[1].patch_documents("accounts", vec![(b.to_string(), json!({ "balance": 5 }))], None, None).await.is_err());
         net.engines[1].finish_prepared(tx, false).await.unwrap();
+        for engine in &net.engines {
+            engine.set_partition_map_for_test(crate::partitioning::PartitionMap::default());
+        }
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// delete_where on a split lattice deletes the matches in every partition, together.
+    #[tokio::test]
+    async fn delete_where_spans_partitions() {
+        let (net, dirs) = two_partitions().await;
+        split(&net);
+        for (i, engine) in net.engines.iter().enumerate() {
+            for n in 0..3 {
+                engine.insert_json("accounts", json!({ "closed": n < 2, "owner": i }), None).await.unwrap();
+            }
+        }
+        let op = crate::engine::transactions::TxOperation::from_json(&json!({ "op": "delete_where", "tessellation": "accounts", "filter": { "closed": true } }), 0).unwrap();
+        let result = net.engines[0].run_transaction(&[op], None, &net).await.unwrap().value;
+        assert_eq!(result.results[0].document.as_ref().unwrap()["deleted"], json!(4));
+        for engine in &net.engines {
+            let left = engine.list_documents("accounts", None, 10).await.unwrap().documents;
+            assert_eq!(left.len(), 1, "one open account left in each partition");
+            assert_eq!(left[0].data_json()["closed"], json!(false));
+        }
+        assert_eq!(leftovers(&net).await, 0);
         for engine in &net.engines {
             engine.set_partition_map_for_test(crate::partitioning::PartitionMap::default());
         }
@@ -877,6 +945,7 @@ mod tests {
     #[tokio::test]
     async fn a_late_prepare_is_dropped() {
         let (net, dirs) = two_partitions().await;
+        net.engines[1].prepared.set_timeout(Duration::from_millis(100));
         let b = net.engines[1].insert_json("accounts", json!({ "balance": 0 }), None).await.unwrap().id;
         let (_, vb) = balance(&net.engines[1], b).await;
         assert!(net.engines[1].prepare_local(Ulid::generate(), 0, vec![set_balance(b, 30, vb)], &[]).await.unwrap());

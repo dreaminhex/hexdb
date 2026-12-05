@@ -251,6 +251,14 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     assert_eq!(again.body, first.body);
     assert_eq!(a.request(Method::GET, &format!("/orders/{}", in_b), None, &[])?.body["n"], 611);
 
+    // delete_where in a transaction deletes the matches in both partitions, together.
+    let tx = json!({ "operations": [{ "op": "delete_where", "tessellation": "orders", "filter": { "n": { "$in": [610, 611] } } }] });
+    let res = a.request(Method::POST, "/transactions", Some(&tx), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(res.body["results"][0]["document"]["deleted"], 2, "{}", res.body);
+    assert_eq!(b.request(Method::GET, &format!("/orders/{}", in_b), None, &[])?.status, 404);
+    assert_eq!(a.request(Method::GET, "/orders/count", None, &[])?.body["count"], 40);
+
     // No hex holds a partitioned lattice whole: a lattice backup is refused, partition by partition instead.
     let res = a.request(Method::POST, "/backup", None, &[])?;
     assert_eq!(res.status, 503, "{}", res.body);
