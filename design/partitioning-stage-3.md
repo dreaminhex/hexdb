@@ -178,7 +178,12 @@ Each step is testable alone. Steps 1 and 2 change nothing outside a split lattic
   - A plan touching another partition is split per partition (writes and reads) and committed by `coordinate`. A participant holds what it only read as well as what it writes (`reads` in the prepared record), so the transaction stays serializable.
   - `finish` returns the version each document got, so results carry versions as on one partition.
   - Tested in-process (reads, writes, a failed precondition in the other partition, a held read) and over HTTP between two partitions in `hexdb_tests/tests/partitions.rs`.
-  - Still refused across partitions: an `Idempotency-Key` (4b) and `delete_where` (4c).
+  - Still refused across partitions: `delete_where` (4c).
+- **Step 4b** (done): keyed transactions across partitions.
+  - The API sends a `POST /transactions` with an `Idempotency-Key` to the Overseer of the partition the key (scoped to its user) hashes to, so retries reach the same coordinator. The engine refuses a keyed transaction whose home is another partition.
+  - The `_tx` record carries the key and the result. Closing a committed transaction deletes the record and writes the idempotency record in one commit, so it's never both or neither. Recovery closes the same way, filling in the versions it learns.
+  - A retry while a `_tx` record with its key exists gets 409 ("still being finished"): the first attempt may have committed, so it's never run twice.
+  - Tested in-process (replay; a crash after the decision, refused retry, recovery, then replay; applied once) and over HTTP (the same keyed request sent to each partition is replayed).
 - **For step 3**, found while building step 2:
   - A prepared batch is stored before the write pipeline runs (schemas, tokenization, sealing of masked fields), which happens when it's applied. So a masked field is in the record in plain text, encrypted at rest but not sealed. Step 3 runs the pipeline at prepare and stores the result, applied as is.
   - A record holds a whole partition's batch in one document, so it's bounded by the document size limit. Large transactions need the record split, or that limit raised for `_tx_prepared`.

@@ -237,6 +237,20 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     assert_eq!(a.request(Method::POST, "/transactions", Some(&tx), &[])?.status, 409);
     assert_eq!(a.request(Method::GET, &format!("/orders/{}", in_a), None, &[])?.body["n"], 600);
 
+    // With an Idempotency-Key, the transaction runs in the partition the key hashes to,
+    // whichever hex gets it: the same request sent to the other partition is replayed.
+    let tx = json!({ "operations": [
+        { "op": "patch", "tessellation": "orders", "id": in_a, "data": { "n": 610 }, "if_match": { "n": 600 } },
+        { "op": "patch", "tessellation": "orders", "id": in_b, "data": { "n": 611 }, "if_match": { "n": 601 } },
+    ] });
+    let first = b.request(Method::POST, "/transactions", Some(&tx), &[("Idempotency-Key", "move-1")])?;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let again = a.request(Method::POST, "/transactions", Some(&tx), &[("Idempotency-Key", "move-1")])?;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.headers.get("idempotent-replayed").and_then(|v| v.to_str().ok()), Some("true"), "{}", again.body);
+    assert_eq!(again.body, first.body);
+    assert_eq!(a.request(Method::GET, &format!("/orders/{}", in_b), None, &[])?.body["n"], 611);
+
     // No hex holds a partitioned lattice whole: a lattice backup is refused, partition by partition instead.
     let res = a.request(Method::POST, "/backup", None, &[])?;
     assert_eq!(res.status, 503, "{}", res.body);

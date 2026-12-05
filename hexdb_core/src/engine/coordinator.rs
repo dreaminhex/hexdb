@@ -21,7 +21,7 @@
 
 use super::{
     prepared::{record_document, record_of, PreparedItem, TX_PREPARED_TESSELLATION, TX_TESSELLATION},
-    writes::BatchItem,
+    writes::{BatchItem, IdempotencyKey, IDEMPOTENCY_TESSELLATION},
     EngineError, HexDBEngine,
 };
 use crate::{document::Document, hex::DocKey, wal::WalOp};
@@ -63,6 +63,19 @@ pub struct TxRecord {
     pub state: TxState,
     /// When it was begun (Unix milliseconds).
     pub created: i64,
+    /// The request's Idempotency-Key: its record is written when the transaction closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency: Option<TxIdempotency>,
+}
+
+/// What a keyed transaction's idempotency record is built from once it has committed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TxIdempotency {
+    pub key: IdempotencyKey,
+    /// The transaction's result, without the versions of the documents written.
+    pub result: Value,
+    /// (index in `results`, tessellation, ID) of each result whose document was written.
+    pub written: Vec<(usize, String, Ulid)>,
 }
 
 /// One partition's part of a transaction: its batch, and the versions of what it read.
@@ -81,10 +94,13 @@ impl HexDBEngine {
     /// applied it; None if a version changed (nothing was written). An error if a
     /// participant refused the batch (its error), didn't answer in time, or the transaction
     /// was decided but not yet applied everywhere (recovery finishes it).
-    pub(crate) async fn coordinate(&self, me: u32, parts: BTreeMap<u32, Part>, net: &dyn Participants) -> Result<Option<HashMap<DocKey, u64>>> {
+    pub(crate) async fn coordinate(&self, me: u32, parts: BTreeMap<u32, Part>, net: &dyn Participants, idempotency: Option<TxIdempotency>) -> Result<Option<HashMap<DocKey, u64>>> {
         self.ensure_system_tessellation(TX_TESSELLATION)?;
+        if idempotency.is_some() {
+            self.ensure_system_tessellation(IDEMPOTENCY_TESSELLATION)?;
+        }
         let tx = Ulid::generate();
-        let mut record = TxRecord { tx, participants: parts.keys().copied().collect(), state: TxState::Preparing, created: now_ms() };
+        let mut record = TxRecord { tx, participants: parts.keys().copied().collect(), state: TxState::Preparing, created: now_ms(), idempotency };
         let key = DocKey::new(TX_TESSELLATION, tx);
 
         // Begin: durable before any participant is asked.
@@ -156,9 +172,9 @@ impl HexDBEngine {
         }
     }
 
-    /// Tell every participant the decision, then delete the record; the versions the
-    /// documents written got. An error, leaving the record for recovery, if any participant
-    /// didn't confirm.
+    /// Tell every participant the decision, then close the record (see `close`); the
+    /// versions the documents written got. An error, leaving the record for recovery, if any
+    /// participant didn't confirm.
     async fn finish_everywhere(&self, record: &TxRecord, net: &dyn Participants) -> Result<HashMap<DocKey, u64>> {
         let commit = record.state == TxState::Committed;
         let results = futures::future::join_all(record.participants.iter().map(|p| async move { (*p, net.finish(*p, record.tx, commit).await) })).await;
@@ -179,13 +195,49 @@ impl HexDBEngine {
             ))
             .into());
         }
+        self.close(record, &versions).await?;
+        Ok(versions)
+    }
+
+    /// Once every participant has finished: delete the record and, for a committed keyed
+    /// transaction, write its idempotency record in the same commit, so a retry replays it.
+    /// Until then a retry finds the record (`pending_idempotent`) and is refused.
+    async fn close(&self, record: &TxRecord, versions: &HashMap<DocKey, u64>) -> Result<()> {
         let key = DocKey::new(TX_TESSELLATION, record.tx);
         let (doc, seq) = self.read_latest(&key).await?;
-        if doc.is_some() {
-            // Fails harmlessly if recovery deleted it first.
-            self.commit(vec![BatchItem { key, op: WalOp::Delete { tessellation: TX_TESSELLATION.into(), id: record.tx }, expected_seq: Some(seq) }]).await?;
+        if doc.is_none() {
+            return Ok(());
         }
-        Ok(versions)
+        let mut items = vec![BatchItem { key, op: WalOp::Delete { tessellation: TX_TESSELLATION.into(), id: record.tx }, expected_seq: Some(seq) }];
+        if let (TxState::Committed, Some(idem)) = (record.state, &record.idempotency) {
+            let mut result = idem.result.clone();
+            for (index, tessellation, id) in &idem.written {
+                // Recovery may not know a version (its participants had already applied).
+                if let (Some(Value::Object(entry)), Some(version)) = (result.pointer_mut(&format!("/results/{}", index)), versions.get(&DocKey::new(tessellation, *id))) {
+                    entry.insert("version".into(), Value::from(*version));
+                }
+            }
+            let idem_key = DocKey::new(IDEMPOTENCY_TESSELLATION, idem.key.doc_id());
+            let (existing, idem_seq) = self.read_latest(&idem_key).await?;
+            if existing.is_none() {
+                items.push(self.idempotency_item(&idem.key, &result, idem_seq)?);
+            }
+        }
+        // Fails harmlessly if recovery closed it first.
+        self.commit(items).await?;
+        Ok(())
+    }
+
+    /// Whether a transaction with this Idempotency-Key (as stored: scoped to its owner) is
+    /// still being finished here.
+    pub(crate) async fn pending_idempotent(&self, key: &str) -> Result<bool> {
+        for doc in self.all_documents(TX_TESSELLATION).await? {
+            let record: TxRecord = record_of(&doc)?;
+            if record.idempotency.as_ref().is_some_and(|i| i.key.key == key) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// On the coordinator's partition: finish what a crashed or failed coordinator left.
@@ -564,7 +616,7 @@ mod tests {
         let mut parts = BTreeMap::new();
         parts.insert(0, Part { items: vec![set_balance(a, 70, va)], reads: vec![] });
         parts.insert(1, Part { items: vec![set_balance(b, 30, vb)], reads: vec![] });
-        net.engines[0].coordinate(0, parts, net).await
+        net.engines[0].coordinate(0, parts, net, None).await
     }
 
     async fn leftovers(net: &Net) -> usize {
@@ -595,7 +647,7 @@ mod tests {
         let mut parts = BTreeMap::new();
         parts.insert(0, Part { items: vec![set_balance(a, 0, va)], reads: vec![] });
         parts.insert(1, Part { items: vec![set_balance(b, 100, vb)], reads: vec![] });
-        assert!(net.engines[0].coordinate(0, parts, &net).await.unwrap().is_none());
+        assert!(net.engines[0].coordinate(0, parts, &net, None).await.unwrap().is_none());
         assert_eq!((balance(&net.engines[0], a).await.0, balance(&net.engines[1], b).await.0), (json!(70), json!(30)));
         assert_eq!(leftovers(&net).await, 0);
         for dir in dirs {
@@ -734,6 +786,55 @@ mod tests {
         net.engines[1].prepared.set_wait(Duration::from_millis(100));
         assert!(net.engines[1].patch_documents("accounts", vec![(b.to_string(), json!({ "balance": 5 }))], None, None).await.is_err());
         net.engines[1].finish_prepared(tx, false).await.unwrap();
+        for engine in &net.engines {
+            engine.set_partition_map_for_test(crate::partitioning::PartitionMap::default());
+        }
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A keyed transaction across partitions: a retry replays it, even after a crash left it
+    /// to recovery (refused while it's being finished), and it's applied once.
+    #[tokio::test]
+    async fn a_keyed_transaction_across_partitions_is_applied_once() {
+        use crate::engine::transactions::TxOpKind::Patch;
+        let (net, dirs) = two_partitions().await;
+        let map = split(&net);
+        let a = net.engines[0].insert_json("accounts", json!({ "balance": 100 }), None).await.unwrap().id;
+        let b = net.engines[1].insert_json("accounts", json!({ "balance": 0 }), None).await.unwrap().id;
+        // Keys whose home is partition 0, the coordinator here.
+        let key = |n: &str| (0..).map(|i| IdempotencyKey::new(&format!("{}-{}", n, i), b"transfer").unwrap()).find(|k| k.home_partition(&map) == 0).unwrap();
+        let ops = |amount: i64| {
+            vec![
+                op(Patch, "accounts", Some(a), Some(json!({ "balance": 100 - amount })), None),
+                op(Patch, "accounts", Some(b), Some(json!({ "balance": amount })), None),
+            ]
+        };
+
+        let first = net.engines[0].run_transaction(&ops(30), Some(key("t")), &net).await.unwrap();
+        assert!(!first.replayed);
+        let again = net.engines[0].run_transaction(&ops(30), Some(key("t")), &net).await.unwrap();
+        assert!(again.replayed, "the retry replays the stored result");
+        assert_eq!(again.value, first.value);
+        assert_eq!((balance(&net.engines[0], a).await.0, balance(&net.engines[1], b).await.0), (json!(70), json!(30)));
+
+        // The coordinator fails once the decision is recorded: the retry is refused until
+        // recovery finishes the transaction, then replays it; it's applied once.
+        net.engines[0].prepared.crash_at("decided");
+        assert!(net.engines[0].run_transaction(&ops(50), Some(key("u")), &net).await.is_err());
+        let refused = net.engines[0].run_transaction(&ops(50), Some(key("u")), &net).await.unwrap_err();
+        assert!(format!("{:#}", refused).contains("still being finished"), "{:#}", refused);
+        net.engines[0].recover_transactions(&net).await.unwrap();
+        let replay = net.engines[0].run_transaction(&ops(50), Some(key("u")), &net).await.unwrap();
+        assert!(replay.replayed);
+        assert_eq!((balance(&net.engines[0], a).await.0, balance(&net.engines[1], b).await.0), (json!(50), json!(50)));
+        assert_eq!(leftovers(&net).await, 0);
+
+        // A key whose home is the other partition is refused here (the API routes it there).
+        let theirs = (0..).map(|i| IdempotencyKey::new(&format!("v-{}", i), b"x").unwrap()).find(|k| k.home_partition(&map) == 1).unwrap();
+        let refused = net.engines[0].run_transaction(&ops(10), Some(theirs), &net).await.unwrap_err();
+        assert!(format!("{:#}", refused).contains("partition 1"), "{:#}", refused);
         for engine in &net.engines {
             engine.set_partition_map_for_test(crate::partitioning::PartitionMap::default());
         }

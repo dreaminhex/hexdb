@@ -285,6 +285,18 @@ impl HexDBEngine {
     }
 
     pub(crate) async fn run_transaction(&self, ops: &[TxOperation], idem: Option<IdempotencyKey>, net: &dyn Participants) -> Result<Outcome<TransactionResult>> {
+        let map = self.partition_map();
+        let me = self.my_partition().unwrap_or(0);
+        if let Some(k) = idem.as_ref().filter(|_| !map.is_single()) {
+            let home = k.home_partition(&map);
+            if home != me {
+                return Err(EngineError::Conflict(format!(
+                    "cross_partition: a transaction with this Idempotency-Key runs on partition {}, not {} (the API sends it there); nothing was written.",
+                    home, me
+                ))
+                .into());
+            }
+        }
         let _guard = match &idem {
             Some(k) => {
                 self.ensure_system_tessellation(super::writes::IDEMPOTENCY_TESSELLATION)?;
@@ -299,6 +311,11 @@ impl HexDBEngine {
                     (Some(stored), _) => return Ok(Outcome { value: serde_json::from_value(stored)?, replayed: true }),
                     (None, seq) => idem_seq = seq,
                 }
+                // An earlier attempt across partitions that a failure left to recovery: it may
+                // have committed, so it isn't run again until it's finished and can be replayed.
+                if !map.is_single() && self.pending_idempotent(&k.key).await? {
+                    return Err(conflict("A request with this Idempotency-Key is still being finished across partitions; try again shortly."));
+                }
             }
 
             let mut plan = self.plan_transaction(ops, net).await?;
@@ -306,14 +323,20 @@ impl HexDBEngine {
             let items = std::mem::take(&mut plan.items);
 
             // Documents in other partitions: two-phase commit, coordinated here.
-            let map = self.partition_map();
-            let me = self.my_partition().unwrap_or(0);
             let partition_of = |key: &DocKey| map.partition_of(&key.tessellation, key.id);
             if !map.is_single() && (items.iter().any(|i| partition_of(&i.key) != me) || plan.checks.iter().any(|(k, _)| partition_of(k) != me)) {
-                if idem.is_some() {
-                    return Err(EngineError::Conflict("cross_partition: an Idempotency-Key isn't available yet for a transaction across partitions; nothing was written.".into()).into());
-                }
                 let keys: Vec<DocKey> = items.iter().map(|i| i.key.clone()).collect();
+                let idempotency = match &idem {
+                    Some(k) => {
+                        let mut results = plan.results.clone();
+                        for (i, result) in results.iter_mut().enumerate() {
+                            result.version = plan.read_version[i];
+                        }
+                        let written = plan.write_index.iter().enumerate().filter_map(|(i, w)| w.map(|index| (i, keys[index].tessellation.clone(), keys[index].id))).collect();
+                        Some(super::coordinator::TxIdempotency { key: k.clone(), result: serde_json::to_value(TransactionResult { results, writes })?, written })
+                    }
+                    None => None,
+                };
                 let mut parts: BTreeMap<u32, Part> = BTreeMap::new();
                 for item in items {
                     parts.entry(partition_of(&item.key)).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new() }).items.push(item);
@@ -321,7 +344,7 @@ impl HexDBEngine {
                 for (key, seq) in std::mem::take(&mut plan.checks) {
                     parts.entry(partition_of(&key)).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new() }).reads.push((key, seq));
                 }
-                if let Some(versions) = self.coordinate(me, parts, net).await? {
+                if let Some(versions) = self.coordinate(me, parts, net, idempotency).await? {
                     let mut results = plan.results.clone();
                     for (i, result) in results.iter_mut().enumerate() {
                         result.version = match (plan.write_index[i], plan.read_version[i]) {

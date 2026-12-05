@@ -51,7 +51,7 @@ pub const MAX_UPDATE_MATCHES: usize = 100_000;
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
 
 /// A client-supplied idempotency key plus a fingerprint of the request it came with.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdempotencyKey {
     pub key: String,
     pub fingerprint: String,
@@ -90,9 +90,29 @@ impl IdempotencyKey {
         self
     }
 
-    fn doc_id(&self) -> Ulid {
-        let hash = blake3::hash(self.key.as_bytes());
-        Ulid::from_bytes(hash.as_bytes()[..16].try_into().unwrap())
+    pub(crate) fn doc_id(&self) -> Ulid {
+        doc_id_of(&self.key)
+    }
+
+    /// On a split lattice, the partition whose Overseer runs a transaction with this key
+    /// and keeps its record, so a retry reaching any hex finds it (decision 3 of
+    /// design/partitioning-stage-3.md).
+    pub(crate) fn home_partition(&self, map: &crate::partitioning::PartitionMap) -> u32 {
+        map.partition_of(IDEMPOTENCY_TESSELLATION, self.doc_id())
+    }
+}
+
+fn doc_id_of(scoped_key: &str) -> Ulid {
+    let hash = blake3::hash(scoped_key.as_bytes());
+    Ulid::from_bytes(hash.as_bytes()[..16].try_into().unwrap())
+}
+
+impl HexDBEngine {
+    /// On a split lattice, the partition a transaction sent by `owner` with the
+    /// Idempotency-Key `key` runs in (see [`IdempotencyKey::home_partition`]); None otherwise.
+    pub fn keyed_transaction_partition(&self, owner: &str, key: &str) -> Option<u32> {
+        let map = self.partition_map();
+        (!map.is_single()).then(|| map.partition_of(IDEMPOTENCY_TESSELLATION, doc_id_of(&format!("{}/{}", owner, key))))
     }
 }
 

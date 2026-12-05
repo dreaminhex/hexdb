@@ -84,6 +84,17 @@ async fn overseer_for(engine: &HexDBEngine, until: Instant, partition: Option<u3
 /// configuration, tessellation definitions, functions, streams...) is partition 0's.
 const NOT_PARTITION_ZERO: &[&str] = &["transactions", "graphql", "a2a", "deletes", "mcp", "sql", "_s", "lattice", "updates", "quarantine", "health", "ready", "status", "logs", "changes", "backup", "backups", "flush", "compact", "scrub", "shutdown", "settings", "retire"];
 
+/// On a split lattice, a transaction with an `Idempotency-Key` runs in the partition the
+/// key hashes to, so a retry reaching any hex finds the first attempt's record there.
+fn keyed_transaction_partition(engine: &HexDBEngine, request: &Request) -> Option<u32> {
+    if request.method() != Method::POST || request.uri().path() != "/transactions" {
+        return None;
+    }
+    let key = request.headers().get(crate::handlers::IDEMPOTENCY_KEY_HEADER)?.to_str().ok()?;
+    let principal = request.extensions().get::<hexdb_core::Principal>()?;
+    engine.keyed_transaction_partition(&principal.user_id, key)
+}
+
 /// On a partitioned lattice, the partition a write must run in when that isn't
 /// necessarily this hex's: a change to an existing document (by its ID's slice), or a
 /// lattice-wide system write (users, keys, the configuration, tessellation definitions),
@@ -513,7 +524,7 @@ pub async fn forward_writes(State(engine): State<Arc<HexDBEngine>>, request: Req
     // So does a lattice backup sent to a replica that doesn't hold the whole lattice.
     let partial = (!engine.is_writable() && engine.is_partial_replica() && !answers_without_data(&path)) || lattice_backup_elsewhere(&engine, &request);
     // A write that another partition must run goes to that partition's Overseer.
-    let elsewhere = routed_partition(&engine, request.method(), &path).filter(|p| Some(*p) != engine.my_partition());
+    let elsewhere = keyed_transaction_partition(&engine, &request).or_else(|| routed_partition(&engine, request.method(), &path)).filter(|p| Some(*p) != engine.my_partition());
     // An Overseer handing its role over passes writes on to the next one.
     let writing_here = engine.is_writable() && !hexdb_core::updates::stepping_down();
     let mut request = request;
