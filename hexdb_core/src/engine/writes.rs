@@ -1202,6 +1202,9 @@ impl HexDBEngine {
         if self.wal.has_failed() {
             bail!("Writes are disabled after a WAL failure. Check the disk and restart HexDB.");
         }
+        if !replicated {
+            self.ensure_prepared_loaded().await.map_err(|e| at_stage(e, "reading the prepared transactions"))?;
+        }
         {
             let mut seen = HashSet::new();
             if !items.iter().all(|i| seen.insert(&i.key)) {
@@ -1248,7 +1251,28 @@ impl HexDBEngine {
         }
 
         let (ack, first, changes) = {
-            let mut state = self.state.lock().await;
+            // A document held by a prepared transaction (see `prepared`): wait, outside the
+            // lock, until a transaction finishes, then check again.
+            let deadline = tokio::time::Instant::now() + self.prepared.wait();
+            let mut state = loop {
+                let released = self.prepared.released.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                let state = self.state.lock().await;
+                if replicated {
+                    break state;
+                }
+                match self.prepared_conflict(&items) {
+                    None => break state,
+                    Some(super::prepared::Held::Refuse(tx)) => return Err(super::prepared::held_error(tx)),
+                    Some(super::prepared::Held::Wait(tx)) => {
+                        drop(state);
+                        if tokio::time::timeout_at(deadline, released).await.is_err() {
+                            return Err(super::prepared::held_error(tx));
+                        }
+                    }
+                }
+            };
             // Checked again under the lock that assigns sequence numbers: a write that
             // passed `ensure_writable` just before a step-down began takes none, so the
             // stepping-down Overseer's last change is final (see `updates::step_down`).
@@ -1356,6 +1380,7 @@ impl HexDBEngine {
                     None => state.hex.put_tombstone(key, seq, true),
                 }
             }
+            self.note_prepared(&changes.0);
             let mut written: Vec<String> = prepared.iter().map(|(key, _, _)| key.tessellation.clone()).collect();
             written.sort();
             written.dedup();

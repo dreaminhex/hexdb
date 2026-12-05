@@ -1,0 +1,365 @@
+// HexDB Core Engine: prepared transactions (partitioning stage 3, design/partitioning-stage-3.md)
+//
+// A write that spans partitions commits in two phases. In the first, each partition it
+// touches checks its part and promises it: a `_tx_prepared` record holding the batch it
+// will commit, written like any other document, so it's replicated with `min_acks`, kept
+// across a failover and in every backup. Until the coordinator's decision, the documents
+// in that batch are held: every commit checks the prepared set under the commit lock, and
+// a write to a held document waits for the transaction to finish.
+//
+// The prepared set is derived from the `_tx_prepared` records alone. It's updated inside
+// the commit that writes or deletes one, on the Overseer and on every replica (replicated
+// batches pass through the same commit), and loaded from storage before this hex's first
+// write as an Overseer. So a newly elected Overseer holds exactly what its predecessor
+// promised.
+
+use super::{writes::BatchItem, EngineError, HexDBEngine};
+use crate::{changes::{Change, ChangeKind}, document::Document, hex::DocKey, wal::WalOp};
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+use ulid::Ulid;
+
+/// The coordinator's decisions, one per cross-partition write (partition-local).
+pub const TX_TESSELLATION: &str = "_tx";
+/// Each participant's promises, one per prepared transaction (partition-local).
+pub const TX_PREPARED_TESSELLATION: &str = "_tx_prepared";
+/// How long a write to a held document waits for its transaction to finish.
+const PREPARED_WAIT: Duration = Duration::from_secs(10);
+/// The record's one field: the whole record as JSON text, so it comes back exactly.
+const RECORD_FIELD: &str = "record";
+
+tokio::task_local! {
+    /// The transaction whose prepared batch this task is applying: its own holds don't block it.
+    static APPLYING: Ulid;
+}
+
+/// This hex's prepared set.
+pub(crate) struct PreparedState {
+    /// Held documents, and the transaction holding each.
+    held: Mutex<HashMap<DocKey, Ulid>>,
+    /// Notified whenever a transaction's holds are released.
+    pub(crate) released: tokio::sync::Notify,
+    /// The set reflects storage (loaded, then kept by commits). Cleared when that may not hold:
+    /// at startup, and when this hex becomes the Overseer.
+    loaded: AtomicBool,
+    /// How long a write to a held document waits, in milliseconds.
+    wait_ms: AtomicU64,
+}
+
+impl Default for PreparedState {
+    fn default() -> Self {
+        PreparedState {
+            held: Mutex::new(HashMap::new()),
+            released: tokio::sync::Notify::new(),
+            loaded: AtomicBool::new(false),
+            wait_ms: AtomicU64::new(PREPARED_WAIT.as_millis() as u64),
+        }
+    }
+}
+
+impl PreparedState {
+    /// Load the set again before this hex's next write as an Overseer.
+    pub(crate) fn invalidate(&self) {
+        self.loaded.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn wait(&self) -> Duration {
+        Duration::from_millis(self.wait_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wait(&self, wait: Duration) {
+        self.wait_ms.store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+/// One document a participant promised to write or delete.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedItem {
+    pub tessellation: String,
+    pub id: Ulid,
+    /// The new version, or None to delete.
+    pub document: Option<Document>,
+    /// The version it was checked against (0: it didn't exist), or None for no check.
+    pub expected: Option<u64>,
+}
+
+/// A participant's promise: the batch it commits if the coordinator decides to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedRecord {
+    pub tx: Ulid,
+    /// The partition whose Overseer decides.
+    pub coordinator: u32,
+    /// When it was prepared (Unix milliseconds).
+    pub created: i64,
+    pub items: Vec<PreparedItem>,
+}
+
+impl PreparedRecord {
+    pub fn keys(&self) -> impl Iterator<Item = DocKey> + '_ {
+        self.items.iter().map(|i| DocKey::new(&i.tessellation, i.id))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
+    fn to_document(&self) -> Result<Document> {
+        let mut map = Map::new();
+        map.insert(RECORD_FIELD.into(), Value::String(serde_json::to_string(self)?));
+        Ok(Document { id: self.tx, tessellation: TX_PREPARED_TESSELLATION.into(), data: crate::document::infer_fields_from_json(&Value::Object(map)), ttl: None })
+    }
+
+    pub fn from_document(doc: &Document) -> Result<Self> {
+        let data = doc.data_json();
+        let text = data.get(RECORD_FIELD).and_then(Value::as_str).ok_or_else(|| anyhow!("prepared record {} has no record", doc.id))?;
+        let record: PreparedRecord = serde_json::from_str(text)?;
+        if record.tx != doc.id {
+            bail!("prepared record {} names transaction {}", doc.id, record.tx);
+        }
+        Ok(record)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
+    fn batch(&self) -> Vec<BatchItem> {
+        self.items
+            .iter()
+            .map(|i| {
+                let key = DocKey::new(&i.tessellation, i.id);
+                let op = match &i.document {
+                    Some(doc) => WalOp::Put(doc.clone()),
+                    None => WalOp::Delete { tessellation: i.tessellation.clone(), id: i.id },
+                };
+                BatchItem { key, op, expected_seq: i.expected }
+            })
+            .collect()
+    }
+}
+
+/// What holds a commit back.
+pub(crate) enum Held {
+    /// A document it writes is held by this transaction: wait for it to finish.
+    Wait(Ulid),
+    /// It prepares a document another transaction holds: refused at once (a participant
+    /// votes no rather than wait, so two transactions can't wait on each other).
+    Refuse(Ulid),
+}
+
+impl HexDBEngine {
+    /// Under the commit lock: whether `items` touch a held document.
+    pub(crate) fn prepared_conflict(&self, items: &[BatchItem]) -> Option<Held> {
+        let held = self.prepared.held.lock().unwrap();
+        if held.is_empty() {
+            return None;
+        }
+        let applying = APPLYING.try_with(|t| *t).ok();
+        for item in items {
+            if item.key.tessellation == TX_PREPARED_TESSELLATION {
+                if let WalOp::Put(doc) = &item.op {
+                    let record = PreparedRecord::from_document(doc).ok()?;
+                    let other = record.keys().find_map(|k| held.get(&k).copied().filter(|t| *t != record.tx));
+                    if let Some(other) = other {
+                        return Some(Held::Refuse(other));
+                    }
+                }
+                continue;
+            }
+            if let Some(tx) = held.get(&item.key) {
+                if Some(*tx) != applying {
+                    return Some(Held::Wait(*tx));
+                }
+            }
+        }
+        None
+    }
+
+    /// Under the commit lock, once a batch is applied: its `_tx_prepared` writes update the
+    /// set. Runs for replicated batches too, so a replica's set is always current.
+    pub(crate) fn note_prepared(&self, changes: &[Change]) {
+        let mut released = false;
+        for change in changes.iter().filter(|c| c.tessellation == TX_PREPARED_TESSELLATION) {
+            let Some(tx) = change.id else { continue };
+            let mut held = self.prepared.held.lock().unwrap();
+            let before = held.len();
+            held.retain(|_, t| *t != tx);
+            released |= held.len() != before;
+            if let (ChangeKind::Put, Some(doc)) = (&change.kind, &change.document) {
+                match PreparedRecord::from_document(doc) {
+                    Ok(record) => held.extend(record.keys().map(|k| (k, tx))),
+                    Err(e) => tracing::warn!("⚠️ A prepared transaction record can't be read: {:#}", e),
+                }
+            }
+        }
+        if released {
+            self.prepared.released.notify_waiters();
+        }
+    }
+
+    /// Before this hex's first write as an Overseer: the set from the stored records.
+    pub(crate) async fn ensure_prepared_loaded(&self) -> Result<()> {
+        if self.prepared.loaded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut found: HashMap<DocKey, Ulid> = HashMap::new();
+        if self.tessellation_exists(TX_PREPARED_TESSELLATION) {
+            let mut after = None;
+            loop {
+                let page = self.list_documents(TX_PREPARED_TESSELLATION, after, 1000).await?;
+                for doc in &page.documents {
+                    let record = PreparedRecord::from_document(doc)?;
+                    found.extend(record.keys().map(|k| (k, record.tx)));
+                }
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+        }
+        // Under the commit lock, so no commit changes the records meanwhile.
+        let _state = self.state.lock().await;
+        if !self.prepared.loaded.load(Ordering::Acquire) {
+            let count = found.len();
+            *self.prepared.held.lock().unwrap() = found;
+            self.prepared.loaded.store(true, Ordering::Release);
+            if count > 0 {
+                tracing::info!("🔒 {} document(s) are held by prepared transactions.", count);
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepare this partition's part of a transaction: check every item's expected version
+    /// and that no other transaction holds it, then store the record, which holds them.
+    /// Ok(false) if a version changed (the participant votes no); an error if another
+    /// transaction holds one of them.
+    #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
+    pub(crate) async fn prepare_local(&self, record: &PreparedRecord) -> Result<bool> {
+        self.ensure_system_tessellation(TX_PREPARED_TESSELLATION)?;
+        let checks: Vec<(DocKey, u64)> = record.items.iter().filter_map(|i| i.expected.map(|e| (DocKey::new(&i.tessellation, i.id), e))).collect();
+        let key = DocKey::new(TX_PREPARED_TESSELLATION, record.tx);
+        let item = BatchItem { key, op: WalOp::Put(record.to_document()?), expected_seq: Some(0) };
+        Ok(self.commit_checked(vec![item], &checks).await?.is_some())
+    }
+
+    /// Finish a prepared transaction here: commit its batch (`commit`) or drop it, and
+    /// release its documents, in one commit with the record's deletion. Finishing one that
+    /// isn't prepared here (already finished) does nothing, so a decision can be resent.
+    #[cfg_attr(not(test), allow(dead_code))] // The coordinator (stage 3, step 3) calls it.
+    pub(crate) async fn finish_prepared(&self, tx: Ulid, commit: bool) -> Result<()> {
+        let key = DocKey::new(TX_PREPARED_TESSELLATION, tx);
+        let (Some(doc), seq) = self.read_latest(&key).await? else { return Ok(()) };
+        let record = PreparedRecord::from_document(&doc)?;
+        let mut items = vec![BatchItem { key, op: WalOp::Delete { tessellation: TX_PREPARED_TESSELLATION.into(), id: tx }, expected_seq: Some(seq) }];
+        if commit {
+            items.extend(record.batch());
+        }
+        match APPLYING.scope(tx, self.commit_checked(items, &[])).await? {
+            Some(_) => Ok(()),
+            // The documents were held, so their versions can't have changed; the record can,
+            // if this was finished concurrently.
+            None if self.read_latest(&DocKey::new(TX_PREPARED_TESSELLATION, tx)).await?.0.is_none() => Ok(()),
+            None => Err(anyhow!("prepared transaction {} couldn't be applied: a held document changed", tx)),
+        }
+    }
+}
+
+/// The error a write gets after waiting out a held document.
+pub(crate) fn held_error(tx: Ulid) -> anyhow::Error {
+    EngineError::Conflict(format!(
+        "prepared: a document in this write is part of transaction {} across partitions, which hasn't finished; try again.",
+        tx
+    ))
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use crate::config::HexConfig;
+    use crate::engine::HexIdentity;
+    use std::sync::Arc;
+
+    fn record(tx: Ulid, items: Vec<PreparedItem>) -> PreparedRecord {
+        PreparedRecord { tx, coordinator: 0, created: 0, items }
+    }
+
+    async fn patch(engine: &HexDBEngine, tess: &str, id: Ulid, data: Value) -> Result<()> {
+        engine.patch_documents(tess, vec![(id.to_string(), data)], None, None).await.map(|_| ())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_prepared_document_holds_writes_until_its_transaction_finishes() {
+        let (engine, dir) = crate::engine::test_engine().await;
+        let engine = Arc::new(engine);
+        let id = engine.insert_json("accounts", json!({ "balance": 100 }), None).await.unwrap().id;
+        let (doc, seq) = engine.read_latest(&DocKey::new("accounts", id)).await.unwrap();
+        let mut moved = doc.unwrap();
+        moved.data = crate::document::infer_fields_from_json(&json!({ "balance": 70 }));
+        let tx = Ulid::generate();
+        let mine = record(tx, vec![PreparedItem { tessellation: "accounts".into(), id, document: Some(moved), expected: Some(seq) }]);
+        assert!(engine.prepare_local(&mine).await.unwrap());
+
+        // Another transaction can't prepare the same document: refused at once.
+        let other = record(Ulid::generate(), vec![PreparedItem { tessellation: "accounts".into(), id, document: None, expected: None }]);
+        let refused = engine.prepare_local(&other).await.unwrap_err();
+        assert!(format!("{:#}", refused).contains("prepared"), "{:#}", refused);
+
+        // A plain write waits for the transaction, then applies on top of it.
+        let writer = {
+            let engine = engine.clone();
+            tokio::spawn(async move { patch(&engine, "accounts", id, json!({ "note": "after" })).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!writer.is_finished(), "the write waits while the document is held");
+        engine.finish_prepared(tx, true).await.unwrap();
+        writer.await.unwrap().unwrap();
+        let doc = engine.read_latest(&DocKey::new("accounts", id)).await.unwrap().0.unwrap().data_json();
+        assert_eq!((doc["balance"].clone(), doc["note"].clone()), (json!(70), json!("after")));
+        // Finishing again does nothing.
+        engine.finish_prepared(tx, true).await.unwrap();
+
+        // An aborted transaction releases without writing; a write that waits too long gets 409.
+        let (_, seq) = engine.read_latest(&DocKey::new("accounts", id)).await.unwrap();
+        let tx = Ulid::generate();
+        assert!(engine.prepare_local(&record(tx, vec![PreparedItem { tessellation: "accounts".into(), id, document: None, expected: Some(seq) }])).await.unwrap());
+        engine.prepared.set_wait(Duration::from_millis(200));
+        let held = patch(&engine, "accounts", id, json!({ "note": "waited" })).await.unwrap_err();
+        assert!(matches!(held.downcast_ref::<EngineError>(), Some(EngineError::Conflict(m)) if m.starts_with("prepared")), "{:#}", held);
+        engine.finish_prepared(tx, false).await.unwrap();
+        patch(&engine, "accounts", id, json!({ "note": "released" })).await.unwrap();
+        assert_eq!(engine.read_latest(&DocKey::new("accounts", id)).await.unwrap().0.unwrap().data_json()["balance"], 70);
+
+        // A version that changed before the prepare: the participant votes no.
+        let stale = record(Ulid::generate(), vec![PreparedItem { tessellation: "accounts".into(), id, document: None, expected: Some(seq) }]);
+        assert!(!engine.prepare_local(&stale).await.unwrap());
+        Arc::try_unwrap(engine).ok().unwrap().shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn holds_survive_a_restart() {
+        let (engine, dir) = crate::engine::test_engine().await;
+        let id = engine.insert_json("accounts", json!({ "balance": 5 }), None).await.unwrap().id;
+        let (_, seq) = engine.read_latest(&DocKey::new("accounts", id)).await.unwrap();
+        let tx = Ulid::generate();
+        assert!(engine.prepare_local(&record(tx, vec![PreparedItem { tessellation: "accounts".into(), id, document: None, expected: Some(seq) }])).await.unwrap());
+        let config = engine.config.clone();
+        engine.shutdown().await.unwrap();
+
+        // The same storage, opened again (as a successor Overseer would find it).
+        let keys = Arc::new(crate::crypt::KeyRing::new(&[7u8; 32], &[]));
+        let identity = HexIdentity { id: Ulid::generate(), name: "Test".into(), hex_type: crate::network::discovery::ROLE_OVERSEER.into() };
+        let engine = HexDBEngine::open(HexConfig::clone(&config), identity, keys).await.unwrap();
+        engine.prepared.set_wait(Duration::from_millis(200));
+        let held = patch(&engine, "accounts", id, json!({ "balance": 6 })).await.unwrap_err();
+        assert!(format!("{:#}", held).contains("prepared"), "{:#}", held);
+        // The coordinator's decision arrives: the delete it promised applies.
+        engine.finish_prepared(tx, true).await.unwrap();
+        assert!(engine.read_latest(&DocKey::new("accounts", id)).await.unwrap().0.is_none());
+        engine.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

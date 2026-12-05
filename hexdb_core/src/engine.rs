@@ -56,6 +56,7 @@ pub use replica::{is_local_only, ReplicaCursor, ReplicaWrite, LOCAL_ONLY_TESSELL
 pub use schemas::MigrationStatus;
 pub use history::ChangeReader;
 mod transactions;
+pub(crate) mod prepared;
 mod sealing;
 mod vectors;
 pub mod verify;
@@ -382,6 +383,8 @@ pub struct HexDBEngine {
     pub(crate) lattice_config: crate::lattice_config::LatticeConfigState,
     /// The partition map this hex routes by (see `crate::partitioning`).
     pub(crate) partitions: crate::partitioning::PartitionState,
+    /// Documents held by prepared cross-partition transactions (see `prepared`).
+    pub(crate) prepared: prepared::PreparedState,
     /// Bytes the data directory uses (refreshed by the metrics task and after flushes).
     pub(crate) disk_used: AtomicU64,
     /// Set once indexes are loaded at startup; snapshots are saved only after.
@@ -667,6 +670,7 @@ impl HexDBEngine {
             live: std::sync::RwLock::new(live_settings),
             lattice_config: Default::default(),
             partitions: Default::default(),
+            prepared: Default::default(),
             disk_used: AtomicU64::new(0),
             replica_progress: std::sync::Mutex::new(HashMap::new()),
             progress_notify: tokio::sync::Notify::new(),
@@ -757,6 +761,11 @@ impl HexDBEngine {
         // A sliced replica becoming the Overseer has only part of the data:
         // it takes no requests until it has collected the rest (see replication).
         if role == crate::network::discovery::ROLE_OVERSEER {
+            // What this hex promised as a replica is in storage; the set is read from it
+            // before the first write as the Overseer.
+            if self.role() != role {
+                self.prepared.invalidate();
+            }
             let owned = self.owned_slices();
             let mut status = self.replication.lock().unwrap();
             if status.slices_held & owned != owned && status.rebuilding.is_none() {

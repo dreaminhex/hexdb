@@ -178,6 +178,8 @@ pub struct PartitionState {
 /// one partition's WAL (design/partitioning-stage-2.md).
 pub const PARTITION_LOCAL_TESSELLATIONS: &[&str] = &[
     crate::engine::writes::IDEMPOTENCY_TESSELLATION,
+    crate::engine::prepared::TX_TESSELLATION,
+    crate::engine::prepared::TX_PREPARED_TESSELLATION,
     crate::tokens::VAULT_TESSELLATION,
     crate::engine::deletes::TRASH_TESSELLATION,
     crate::engine::deletes::DELETES_TESSELLATION,

@@ -151,3 +151,17 @@ Each step is testable alone. Steps 1 and 2 change nothing outside a split lattic
 2. **Acknowledged after every participant applied it.**
 3. **The coordinator of a request with an `Idempotency-Key` is chosen by the key's hash**, and its record lives there.
 4. **Merged reads are a separate stage after 3.**
+
+## Progress
+
+- **Step 1** (done, 2.8.3): deletes with linked children, and enforced links to another partition, are refused on a split lattice.
+- **Step 2** (done): `hexdb_core::engine::prepared`.
+  - `_tx` and `_tx_prepared` are partition-local system tessellations.
+  - A `_tx_prepared` record stores its batch as JSON text in one field, so it reads back exactly.
+  - The prepared set is updated inside the commit that writes or deletes a record, on replicas too, and read from storage before a hex's first write as the Overseer (at startup and after a promotion).
+  - `commit_inner` checks it under the commit lock. A write to a held document waits outside the lock (10 s, then 409 `prepared`). A prepare that overlaps another transaction is refused at once.
+  - `prepare_local` and `finish_prepared` are what the coordinator calls.
+  - Tests: holds block and release writes, an overlapping prepare is refused, a stale version votes no, and holds survive a restart.
+- **For step 3**, found while building step 2:
+  - A prepared batch is stored before the write pipeline runs (schemas, tokenization, sealing of masked fields), which happens when it's applied. So a masked field is in the record in plain text, encrypted at rest but not sealed. Step 3 runs the pipeline at prepare and stores the result, applied as is.
+  - A record holds a whole partition's batch in one document, so it's bounded by the document size limit. Large transactions need the record split, or that limit raised for `_tx_prepared`.
