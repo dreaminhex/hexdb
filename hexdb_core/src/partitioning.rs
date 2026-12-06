@@ -377,14 +377,6 @@ impl HexDBEngine {
         let _layout = self.partitions.layout.lock().await;
         let current = self.partition_map();
         let next = PartitionMap { epoch: current.epoch + 1, partitions };
-        if next.partitions.len() > 1 {
-            if let Some((tess, name)) = self.user_unique_index() {
-                bail!(crate::engine::EngineError::Conflict(format!(
-                    "'{}' has a unique index ('{}'): uniqueness is checked within one partition, so a lattice with one can't be split. Drop it first.",
-                    tess, name
-                )));
-            }
-        }
         next.validate().map_err(|e| crate::engine::EngineError::Invalid(format!("{:#}", e)))?;
         if self.partitions.changing.swap(true, Ordering::AcqRel) {
             bail!(crate::engine::EngineError::Conflict("Another partition map change is in progress.".into()));
@@ -493,16 +485,17 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn unique_indexes_and_splits_exclude_each_other() {
+    async fn a_unique_index_that_cant_reach_a_partition_is_left_nowhere() {
         let (engine, _dir) = crate::engine::test_engine().await;
         engine.create_tessellation("orders", "user").unwrap();
         let unique = |name: &str| crate::IndexDef { name: name.into(), fields: vec![name.into()], unique: true, ..Default::default() };
         engine.create_index("orders", unique("n")).await.unwrap();
-        assert_eq!(engine.user_unique_index(), Some(("orders".into(), "n".into())));
         let low: SliceMask = (1u64 << 32) - 1;
         engine.set_partition_map_for_test(PartitionMap { epoch: 2, partitions: vec![Partition { id: 0, slices: low, hexes: vec![] }, Partition { id: 1, slices: !low, hexes: vec!["b".into()] }] });
+        // Partition 1 has no Overseer here: the build is refused and nothing stays behind.
         let err = engine.create_index("orders", unique("m")).await.unwrap_err();
-        assert!(err.to_string().contains("split into partitions"), "{}", err);
+        assert!(matches!(err.downcast_ref::<crate::engine::EngineError>(), Some(crate::engine::EngineError::PartitionUnavailable(_))), "{:#}", err);
+        assert!(!engine.list_indexes("orders").iter().any(|i| i.def.name == "m"));
         engine.create_index("orders", crate::IndexDef { name: "k".into(), fields: vec!["k".into()], ..Default::default() }).await.unwrap();
     }
 

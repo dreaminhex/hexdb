@@ -271,6 +271,34 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     let res = a.request(Method::POST, "/orders/_query", Some(&json!({ "filter": { "n": 700 } })), &[])?;
     assert_eq!(res.body["documents"].as_array().map_or(0, Vec::len), 1, "{}", res.body);
 
+    // A unique index on a split lattice, built online over both partitions' documents:
+    // then a value is unique across them. One whose values repeat across partitions (t0,
+    // once in each) is refused and left nowhere.
+    let mut emails = Vec::new();
+    for (i, server) in [&a, &b, &a, &b].into_iter().enumerate() {
+        let res = server.request(Method::POST, "/people", Some(&json!({ "email": format!("p{}@x", i), "team": if i < 2 { "t0".to_string() } else { format!("t{}", i) } })), &[])?;
+        assert_eq!(res.status, 201, "{}", res.body);
+        emails.push(format!("p{}@x", i));
+    }
+    let res = b.request_slow(Method::POST, "/tessellations/people/indexes", Some(&json!({ "name": "email", "fields": ["email"], "unique": true })), Duration::from_secs(180))?;
+    assert_eq!(res.status, 201, "{}", res.body);
+    for server in [&a, &b] {
+        for email in &emails {
+            let res = server.request(Method::POST, "/people", Some(&json!({ "email": email })), &[])?;
+            assert_eq!(res.status, 409, "{} again: {}", email, res.body);
+        }
+    }
+    let res = b.request(Method::POST, "/people", Some(&json!({ "email": "new@x" })), &[])?;
+    assert_eq!(res.status, 201, "{}", res.body);
+    let res = a.request(Method::POST, "/people", Some(&json!({ "email": "new@x" })), &[])?;
+    assert_eq!(res.status, 409, "{}", res.body);
+    let res = a.request_slow(Method::POST, "/tessellations/people/indexes", Some(&json!({ "name": "team", "fields": ["team"], "unique": true })), Duration::from_secs(180))?;
+    assert_eq!(res.status, 409, "{}", res.body);
+    for server in [&a, &b] {
+        let indexes = server.request(Method::GET, "/tessellations/people/indexes", None, &[])?.body;
+        assert!(!indexes.to_string().contains("\"team\""), "{}", indexes);
+    }
+
     // A delete with linked children: every partition takes part, and the children in both go.
     let ada = a.request(Method::POST, "/customers", Some(&json!({ "name": "Ada" })), &[])?.body["id"].as_str().unwrap_or_default().to_string();
     assert_eq!(a.request(Method::POST, "/messages", Some(&json!({ "customer_id": null })), &[])?.status, 201);

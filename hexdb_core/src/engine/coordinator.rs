@@ -365,6 +365,9 @@ struct TxCall {
     /// A question about the delete history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history: Option<super::deletes::HistoryCall>,
+    /// A step of building a unique index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index: Option<super::unique::IndexCall>,
 }
 
 /// The answer to a `TxCall`. Sent with 200 even for a refusal, so the refusal (a schema
@@ -382,9 +385,9 @@ struct TxAnswer {
     /// A read or a match: each document (None if it doesn't exist) and its version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     documents: Vec<(Option<Document>, u64)>,
-    /// The answer to a question about the delete history.
+    /// The answer to a question about the delete history or a unique index build step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    history: Option<Value>,
+    value: Option<Value>,
     /// (kind, message).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<(String, String)>,
@@ -430,7 +433,7 @@ fn error_from_wire(kind: &str, message: String) -> anyhow::Error {
 
 impl HexDBEngine {
     /// Answer a lattice call about a transaction (`path`: `/lattice/tx/prepare`, `/finish`,
-    /// `/decision`, `/read`, `/match` or `/history`), already authenticated as coming from a hex of this lattice and
+    /// `/decision`, `/read`, `/match`, `/history` or `/index`), already authenticated as coming from a hex of this lattice and
     /// reaching an Overseer.
     pub async fn answer_tx_call(&self, path: &str, body: &[u8]) -> Value {
         let answer = match self.tx_call(path, body).await {
@@ -495,7 +498,11 @@ impl HexDBEngine {
             "decision" => Ok(TxAnswer { decided: self.tx_decision(call.tx).await?, ..Default::default() }),
             "history" => {
                 let question = call.history.ok_or_else(|| EngineError::Invalid("A history call names its question.".into()))?;
-                Ok(TxAnswer { history: Some(Box::pin(self.answer_history(question)).await?), ..Default::default() })
+                Ok(TxAnswer { value: Some(Box::pin(self.answer_history(question)).await?), ..Default::default() })
+            }
+            "index" => {
+                let step = call.index.ok_or_else(|| EngineError::Invalid("An index call names its step.".into()))?;
+                Ok(TxAnswer { value: Some(Box::pin(self.answer_index(step)).await?), ..Default::default() })
             }
             other => Err(EngineError::NotFound(format!("No transaction call '{}'.", other)).into()),
         }
@@ -540,7 +547,8 @@ impl LatticeParticipants<'_> {
         self.0.my_partition().unwrap_or(0) == partition && self.0.is_writable()
     }
 
-    async fn call(&self, path: &str, call: &TxCall) -> Result<TxAnswer> {
+    /// A signed call to the partition's Overseer; `timeout` if longer than a vote's.
+    async fn call(&self, path: &str, call: &TxCall, timeout: Option<Duration>) -> Result<TxAnswer> {
         let engine = self.0;
         let overseer = {
             let map = engine.partition_map();
@@ -551,7 +559,7 @@ impl LatticeParticipants<'_> {
                 .map(|p| p.hex.clone())
         };
         let overseer = overseer.ok_or_else(|| EngineError::PartitionUnavailable(format!("Partition {} has no Overseer reachable from this hex.", call.partition)))?;
-        let timeout = engine.prepared.timeout() + Duration::from_secs(5);
+        let timeout = timeout.unwrap_or(engine.prepared.timeout() + Duration::from_secs(5));
         let bytes = crate::replication::post_to_peer_for(engine, &overseer, path, &serde_json::to_value(call)?, timeout).await?;
         let answer: TxAnswer = serde_json::from_slice(&bytes)?;
         match answer.error {
@@ -566,11 +574,21 @@ impl LatticeParticipants<'_> {
             return Box::pin(self.0.answer_history(question)).await;
         }
         let call = TxCall { history: Some(question), ..Self::base(partition, Ulid::nil()) };
-        Ok(self.call("/lattice/tx/history", &call).await?.history.unwrap_or(Value::Null))
+        Ok(self.call("/lattice/tx/history", &call, None).await?.value.unwrap_or(Value::Null))
+    }
+
+    /// A step of building a unique index in `partition` (see `HexDBEngine::answer_index`).
+    /// Reserving a large tessellation's values takes a while: up to an hour.
+    pub(crate) async fn index(&self, partition: u32, step: super::unique::IndexCall) -> Result<Value> {
+        if self.is_mine(partition) {
+            return Box::pin(self.0.answer_index(step)).await;
+        }
+        let call = TxCall { index: Some(step), ..Self::base(partition, Ulid::nil()) };
+        Ok(self.call("/lattice/tx/index", &call, Some(Duration::from_secs(3600))).await?.value.unwrap_or(Value::Null))
     }
 
     fn base(partition: u32, tx: Ulid) -> TxCall {
-        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None, parents_held: false, restoring: false, internal: false, history: None }
+        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None, parents_held: false, restoring: false, internal: false, history: None, index: None }
     }
 }
 
@@ -592,14 +610,14 @@ impl Participants for LatticeParticipants<'_> {
             internal: crate::files::is_internal(),
             ..Self::base(partition, tx)
         };
-        self.call("/lattice/tx/prepare", &call).await?.vote.ok_or_else(|| anyhow!("partition {} answered a prepare without a vote", partition))
+        self.call("/lattice/tx/prepare", &call, None).await?.vote.ok_or_else(|| anyhow!("partition {} answered a prepare without a vote", partition))
     }
 
     async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<Vec<(DocKey, u64)>> {
         if self.is_mine(partition) {
             return self.0.finish_prepared(tx, commit).await;
         }
-        let answer = self.call("/lattice/tx/finish", &TxCall { commit, ..Self::base(partition, tx) }).await?;
+        let answer = self.call("/lattice/tx/finish", &TxCall { commit, ..Self::base(partition, tx) }, None).await?;
         Ok(answer.versions.into_iter().map(|(t, id, v)| (DocKey::new(&t, id), v)).collect())
     }
 
@@ -613,7 +631,7 @@ impl Participants for LatticeParticipants<'_> {
         }
         let wanted = keys.len();
         let call = TxCall { keys: keys.into_iter().map(|k| (k.tessellation, k.id)).collect(), ..Self::base(partition, Ulid::nil()) };
-        let documents = self.call("/lattice/tx/read", &call).await?.documents;
+        let documents = self.call("/lattice/tx/read", &call, None).await?.documents;
         if documents.len() != wanted {
             return Err(anyhow!("partition {} answered {} of {} documents", partition, documents.len(), wanted));
         }
@@ -625,7 +643,7 @@ impl Participants for LatticeParticipants<'_> {
             return self.0.local_matches(tessellation, &filter, limit).await;
         }
         let call = TxCall { matching: Some((tessellation.to_string(), filter, limit)), ..Self::base(partition, Ulid::nil()) };
-        let documents = self.call("/lattice/tx/match", &call).await?.documents;
+        let documents = self.call("/lattice/tx/match", &call, None).await?.documents;
         documents.into_iter().map(|(d, s)| d.map(|d| (d, s)).ok_or_else(|| anyhow!("partition {} answered a match without its document", partition))).collect()
     }
 
@@ -633,7 +651,7 @@ impl Participants for LatticeParticipants<'_> {
         if self.is_mine(partition) {
             return self.0.tx_decision(tx).await;
         }
-        Ok(self.call("/lattice/tx/decision", &Self::base(partition, tx)).await?.decided)
+        Ok(self.call("/lattice/tx/decision", &Self::base(partition, tx), None).await?.decided)
     }
 }
 

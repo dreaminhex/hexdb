@@ -13,13 +13,15 @@
 // takes a reservation over once the document it names no longer holds the value (read
 // and held until the decision, so it can't take the value back meanwhile).
 
-use super::coordinator::{Part, Participants};
+use super::coordinator::{LatticeParticipants, Part, Participants};
 use super::{writes::BatchItem, EngineError, HexDBEngine};
 use crate::document::{infer_fields_from_json, Document};
 use crate::hex::DocKey;
+use crate::index::{IndexDef, IndexInfo};
 use crate::wal::WalOp;
 use anyhow::Result;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use ulid::Ulid;
 
@@ -88,6 +90,12 @@ impl HexDBEngine {
     /// On a split lattice: the reservations the documents `items` put need for the unique
     /// values they didn't hold before. Refused (409) if another document holds one.
     pub(crate) async fn unique_reservations(&self, items: &[BatchItem], net: &dyn Participants) -> Result<Reservations> {
+        self.reservations_for(items, net, None).await
+    }
+
+    /// `unique_reservations`, or with `backfill` (an index being built) every value the
+    /// documents have for that index, held before or not.
+    async fn reservations_for(&self, items: &[BatchItem], net: &dyn Participants, backfill: Option<&str>) -> Result<Reservations> {
         let map = self.partition_map();
         let mut out = Reservations::default();
         if map.is_single() {
@@ -96,13 +104,19 @@ impl HexDBEngine {
         let mut claimed: HashSet<Ulid> = HashSet::new();
         for item in items {
             let WalOp::Put(doc) = &item.op else { continue };
-            let indexes = self.reserved_indexes(&doc.tessellation);
+            let mut indexes = self.reserved_indexes(&doc.tessellation);
+            if let Some(only) = backfill {
+                indexes.retain(|(name, _)| name == only);
+            }
             if indexes.is_empty() {
                 continue;
             }
             let tess = doc.tessellation.as_str();
             let home = map.partition_of(&item.key.tessellation, item.key.id);
-            let previous = net.read(home, vec![item.key.clone()]).await?.pop().and_then(|(d, _)| d);
+            let previous = match backfill {
+                Some(_) => None,
+                None => net.read(home, vec![item.key.clone()]).await?.pop().and_then(|(d, _)| d),
+            };
             for (name, fields) in indexes {
                 let before: HashSet<Vec<String>> = previous.as_ref().map(|p| self.unique_keys_of(&name, p)).unwrap_or_default().into_iter().collect();
                 for key in self.unique_keys_of(&name, doc) {
@@ -145,5 +159,125 @@ impl HexDBEngine {
             }
         }
         Ok(out)
+    }
+}
+
+/// A step of building a unique index on a split lattice, sent by partition 0 to every
+/// partition's Overseer (see `HexDBEngine::create_unique_index_across`).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum IndexCall {
+    /// Add the index here, built from this partition's documents (refused on a duplicate
+    /// among them). From then on, writes here reserve its values.
+    Add { tessellation: String, def: IndexDef },
+    /// Reserve the index's values of this partition's documents.
+    Reserve { tessellation: String, index: String },
+    /// Drop the index here: the build failed.
+    Drop { tessellation: String, index: String },
+}
+
+/// Documents per two-phase write when reserving existing values.
+const RESERVE_BATCH: usize = 200;
+
+impl HexDBEngine {
+    /// Create a unique index on a split lattice, online: here, then in every other
+    /// partition (whose writes then reserve its values), then each partition reserves its
+    /// documents' values. A duplicate anywhere drops it everywhere (409). Runs on
+    /// partition 0's Overseer, under the layout lock, so the map doesn't change meanwhile.
+    pub(crate) async fn create_unique_index_across(&self, tess: &str, def: IndexDef) -> Result<IndexInfo> {
+        let def = def.validated()?;
+        let net = LatticeParticipants(self);
+        let me = self.my_partition().unwrap_or(0);
+        let partitions: Vec<u32> = self.partition_map().partitions.iter().map(|p| p.id).collect();
+        let info = self.create_index_unchecked(tess, def.clone()).await?;
+        let built = async {
+            for partition in partitions.iter().copied().filter(|p| *p != me) {
+                net.index(partition, IndexCall::Add { tessellation: tess.to_string(), def: def.clone() }).await?;
+            }
+            for partition in partitions.iter().copied() {
+                net.index(partition, IndexCall::Reserve { tessellation: tess.to_string(), index: def.name.clone() }).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(e) = built {
+            for partition in partitions.iter().copied().filter(|p| *p != me) {
+                if let Err(dropped) = net.index(partition, IndexCall::Drop { tessellation: tess.to_string(), index: def.name.clone() }).await {
+                    tracing::warn!("⚠️ Couldn't drop the failed unique index '{}' on '{}' in partition {}: {:#}", def.name, tess, partition, dropped);
+                }
+            }
+            self.drop_index_unchecked(tess, &def.name)?;
+            return Err(e);
+        }
+        Ok(info)
+    }
+
+    /// Answer a step of building a unique index (see `IndexCall`).
+    pub(crate) async fn answer_index(&self, call: IndexCall) -> Result<Value> {
+        match call {
+            IndexCall::Add { tessellation, def } => {
+                // The definition normally arrives with partition 0's catalog: waiting for it
+                // keeps an older catalog, still on its way, from dropping an index added here
+                // first. Added here only if it doesn't come (or failed to build here, which
+                // gives the reason).
+                let has = || self.list_indexes(&tessellation).iter().any(|i| i.def.name == def.name);
+                for _ in 0..120 {
+                    if has() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                if !has() {
+                    self.create_index_unchecked(&tessellation, def).await?;
+                }
+            }
+            IndexCall::Reserve { tessellation, index } => self.reserve_existing(&tessellation, &index).await?,
+            IndexCall::Drop { tessellation, index } => {
+                self.drop_index_unchecked(&tessellation, &index)?;
+            }
+        }
+        Ok(Value::Null)
+    }
+
+    /// Reserve the values of index `index` that this partition's documents of `tess`
+    /// have, in batches: each a two-phase write of the reservations that holds the
+    /// documents as reads, so none changes in between (a batch that loses is read again).
+    async fn reserve_existing(&self, tess: &str, index: &str) -> Result<()> {
+        let net = LatticeParticipants(self);
+        let me = self.my_partition().unwrap_or(0);
+        let mut after = None;
+        loop {
+            let page = self.list_documents(tess, after, RESERVE_BATCH).await?;
+            let mut done = false;
+            for _ in 0..super::MAX_WRITE_RETRIES {
+                let mut items = Vec::new();
+                let mut reads = Vec::new();
+                for doc in &page.documents {
+                    let key = DocKey::new(tess, doc.id);
+                    let (Some(current), seq) = self.read_latest(&key).await? else { continue };
+                    reads.push((key.clone(), seq));
+                    items.push(BatchItem { key, op: WalOp::Put(current), expected_seq: Some(seq) });
+                }
+                let reserved = self.reservations_for(&items, &net, Some(index)).await?;
+                if reserved.parts.values().all(|(writes, _)| writes.is_empty()) {
+                    done = true;
+                    break;
+                }
+                let mut parts = BTreeMap::new();
+                parts.insert(me, Part { items: Vec::new(), reads, cascade: None });
+                reserved.add_to(&mut parts);
+                if self.coordinate(me, parts, &net, None).await?.is_some() {
+                    done = true;
+                    break;
+                }
+            }
+            if !done {
+                return Err(EngineError::Conflict(format!("The documents of '{}' are changing too fast to reserve the values of '{}'; try again.", tess, index)).into());
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return Ok(()),
+            }
+        }
     }
 }

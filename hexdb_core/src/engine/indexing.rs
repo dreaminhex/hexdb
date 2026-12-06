@@ -33,26 +33,13 @@ impl HexDBEngine {
         if !def.unique {
             return self.create_index_unchecked(tess, def).await;
         }
-        // Uniqueness is checked within one partition: not on a split lattice, and no split meanwhile.
+        // On a split lattice, built in every partition with reservations (see
+        // `unique::create_unique_index_across`); no split meanwhile.
         let _layout = self.partitions.layout.lock().await;
         if !self.partition_map().is_single() {
-            return Err(EngineError::Conflict("This lattice is split into partitions: uniqueness would only be checked within each one, so unique indexes aren't available.".into()).into());
+            return Box::pin(self.create_unique_index_across(tess, def)).await;
         }
         self.create_index_unchecked(tess, def).await
-    }
-
-    /// A unique index on a user tessellation, as (tessellation, index name), if there is one.
-    pub(crate) fn user_unique_index(&self) -> Option<(String, String)> {
-        let indexes = self.indexes.read().unwrap();
-        indexes
-            .by_tessellation
-            .iter()
-            .filter(|(tess, _)| !self.is_system_tessellation(tess))
-            .find_map(|(tess, list)| {
-                // A files tessellation's own path index is exempt: on a split lattice, paths are unique per partition (the manual says so).
-                let files = self.tessellation_info(tess).is_some_and(|i| i.is_files());
-                list.iter().find(|i| i.def.unique && !(files && i.def.name == crate::files::PATH_INDEX)).map(|i| (tess.clone(), i.def.name.clone()))
-            })
     }
 
     /// Create an index without the write guard (replication).
