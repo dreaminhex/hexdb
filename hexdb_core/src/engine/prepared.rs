@@ -343,6 +343,9 @@ impl HexDBEngine {
     /// across partitions, so it isn't planned again here.
     pub(crate) async fn prepare_local_with(&self, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: &[(DocKey, u64)], cascade: Option<&super::coordinator::Cascade>) -> Result<bool> {
         self.ensure_system_tessellation(TX_PREPARED_TESSELLATION)?;
+        if items.iter().any(|i| i.key.tessellation == super::unique::UNIQUE_TESSELLATION) {
+            self.ensure_system_tessellation(super::unique::UNIQUE_TESSELLATION)?;
+        }
         let mut items = items;
         let parents = match cascade {
             Some(_) => super::deletes::with_cascade_planned(self.process_batch(&mut items)).await?,

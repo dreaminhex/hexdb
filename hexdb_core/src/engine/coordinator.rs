@@ -911,6 +911,49 @@ mod tests {
         }
     }
 
+    /// A unique value on a split lattice is reserved where its hash places it: a second
+    /// document can't take it from either partition, and once its holder lets go, the
+    /// stale reservation is taken over.
+    #[tokio::test]
+    async fn unique_values_hold_across_partitions() {
+        use crate::engine::transactions::TxOperation;
+        let (net, dirs) = two_partitions().await;
+        for engine in &net.engines {
+            engine.ensure_tessellation("people").unwrap();
+            engine.create_index("people", crate::IndexDef { name: "email".into(), fields: vec!["email".into()], unique: true, ..Default::default() }).await.unwrap();
+        }
+        split(&net);
+        let insert = |email: &str| TxOperation::from_json(&json!({ "op": "insert", "tessellation": "people", "data": { "email": email } }), 0).unwrap();
+        let mut first = Vec::new();
+        // From each partition, several values: some reservations land in the writer's
+        // partition, some in the other.
+        for (i, email) in ["a@x", "b@x", "c@x", "d@x", "e@x", "f@x"].iter().enumerate() {
+            let done = net.engines[i % 2].run_transaction(&[insert(email)], None, &net).await.unwrap().value;
+            first.push((i % 2, done.results[0].id.clone()));
+            let again = net.engines[(i + 1) % 2].run_transaction(&[insert(email)], None, &net).await.unwrap_err();
+            assert!(matches!(again.downcast_ref::<EngineError>(), Some(EngineError::Conflict(_))), "{}: {:#}", email, again);
+        }
+        let mut reservations = 0;
+        for engine in &net.engines {
+            if engine.tessellation_exists(crate::engine::unique::UNIQUE_TESSELLATION) {
+                reservations += engine.list_documents(crate::engine::unique::UNIQUE_TESSELLATION, None, 100).await.unwrap().documents.len();
+            }
+        }
+        assert_eq!(reservations, 6);
+        // Deleting the holder leaves its reservation; the next writer takes it over.
+        let (at, id) = first[0].clone();
+        let delete = TxOperation::from_json(&json!({ "op": "delete", "tessellation": "people", "id": id }), 0).unwrap();
+        net.engines[at].run_transaction(&[delete], None, &net).await.unwrap();
+        net.engines[1 - at].run_transaction(&[insert("a@x")], None, &net).await.unwrap();
+        assert_eq!(leftovers(&net).await, 0);
+        for engine in &net.engines {
+            engine.set_partition_map_for_test(crate::partitioning::PartitionMap::default());
+        }
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     /// delete_where on a split lattice deletes the matches in every partition, together.
     #[tokio::test]
     async fn delete_where_spans_partitions() {

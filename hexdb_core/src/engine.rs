@@ -57,6 +57,7 @@ pub use schemas::MigrationStatus;
 pub use history::ChangeReader;
 mod transactions;
 pub(crate) mod coordinator;
+pub(crate) mod unique;
 pub(crate) mod prepared;
 mod sealing;
 mod vectors;

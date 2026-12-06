@@ -527,9 +527,10 @@ impl HexDBEngine {
     }
 
     /// A write in this partition with enforced parents in others (`foreign`, from
-    /// `foreign_parents`): a two-phase transaction where this partition writes and each
-    /// parent's partition holds its parents until the decision.
-    pub(crate) async fn commit_with_foreign_parents(&self, items: Vec<BatchItem>, checks: &[(DocKey, u64)], foreign: BTreeMap<u32, Vec<(DocKey, u64)>>) -> Result<Option<u64>> {
+    /// `foreign_parents`) or unique values reserved there (`reserved`): a two-phase
+    /// transaction where this partition writes, each parent's partition holds its parents
+    /// and each reservation's partition writes it, until the decision.
+    pub(crate) async fn commit_with_foreign_parents(&self, items: Vec<BatchItem>, checks: &[(DocKey, u64)], foreign: BTreeMap<u32, Vec<(DocKey, u64)>>, reserved: super::unique::Reservations) -> Result<Option<u64>> {
         use super::coordinator::{LatticeParticipants, Part};
         let net = LatticeParticipants(self);
         let me = self.my_partition().unwrap_or(0);
@@ -539,6 +540,7 @@ impl HexDBEngine {
         for (partition, reads) in foreign {
             parts.entry(partition).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new(), cascade: None }).reads.extend(reads);
         }
+        reserved.add_to(&mut parts);
         let versions = with_parents_held(self.coordinate(me, parts, &net, None)).await?;
         Ok(versions.map(|v| first.and_then(|k| v.get(&k).copied()).unwrap_or(0)))
     }
@@ -1102,10 +1104,12 @@ impl HexDBEngine {
         let net = LatticeParticipants(self);
         let all: Vec<BatchItem> = plans.values().flat_map(|p| p.items.iter().cloned()).collect();
         let foreign = self.foreign_parents(&all, &net).await?;
+        let reserved = self.unique_reservations(&all, &net).await?;
         let mut parts: BTreeMap<u32, Part> = plans.into_iter().map(|(partition, plan)| (partition, Part { items: plan.items, reads: Vec::new(), cascade: None })).collect();
         for (partition, reads) in foreign {
             parts.entry(partition).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new(), cascade: None }).reads.extend(reads);
         }
+        reserved.add_to(&mut parts);
         let me = self.my_partition().unwrap_or(0);
         Ok(with_parents_held(self.coordinate(me, parts, &net, None)).await?.is_some())
     }

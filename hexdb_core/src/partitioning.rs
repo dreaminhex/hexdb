@@ -190,6 +190,11 @@ pub const PARTITION_LOCAL_TESSELLATIONS: &[&str] = &[
     crate::files::UPLOADS_TESSELLATION,
 ];
 
+/// System tessellations placed by their IDs' slices, like user documents: the
+/// reservations of unique values (`engine::unique`), which every writer of a value must
+/// find in one partition.
+pub const KEY_PLACED_TESSELLATIONS: &[&str] = &[crate::engine::unique::UNIQUE_TESSELLATION];
+
 /// System tessellations each hex writes for itself in the stage-2 preview (its own
 /// audit entries, sign-in failures and AI usage), rather than getting them from
 /// partition 0: a hex outside partition 0 keeps its own.
@@ -255,6 +260,7 @@ impl HexDBEngine {
     pub fn in_system_scope(&self, tessellation: &str) -> bool {
         self.is_system_tessellation(tessellation)
             && !PARTITION_LOCAL_TESSELLATIONS.contains(&tessellation)
+            && !KEY_PLACED_TESSELLATIONS.contains(&tessellation)
             && !HEX_WRITTEN_TESSELLATIONS.contains(&tessellation)
             && !crate::engine::is_local_only(tessellation)
     }
@@ -285,7 +291,7 @@ impl HexDBEngine {
             if mine != Some(0) && self.in_system_scope(tess) {
                 return Some(format!("'{}' is kept by partition 0, which this hex isn't in. Nothing was written; send it to a hex of partition 0.", tess));
             }
-            if PARTITION_LOCAL_TESSELLATIONS.contains(&tess.as_str()) || self.is_system_tessellation(tess) {
+            if PARTITION_LOCAL_TESSELLATIONS.contains(&tess.as_str()) || (self.is_system_tessellation(tess) && !KEY_PLACED_TESSELLATIONS.contains(&tess.as_str())) {
                 continue;
             }
             let owner = map.partition_of(tess, item.key.id);
@@ -319,6 +325,8 @@ impl HexDBEngine {
     pub fn placement(&self, tessellation: &str, id: ulid::Ulid) -> Placement {
         if PARTITION_LOCAL_TESSELLATIONS.contains(&tessellation) {
             Placement::WithItsWrite
+        } else if KEY_PLACED_TESSELLATIONS.contains(&tessellation) {
+            Placement::Partition(self.partitions.map.read().unwrap().partition_of(tessellation, id))
         } else if self.is_system_tessellation(tessellation) {
             Placement::Partition(0)
         } else {

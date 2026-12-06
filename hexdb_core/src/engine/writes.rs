@@ -102,7 +102,7 @@ impl IdempotencyKey {
     }
 }
 
-fn doc_id_of(scoped_key: &str) -> Ulid {
+pub(crate) fn doc_id_of(scoped_key: &str) -> Ulid {
     let hash = blake3::hash(scoped_key.as_bytes());
     Ulid::from_bytes(hash.as_bytes()[..16].try_into().unwrap())
 }
@@ -1279,18 +1279,32 @@ impl HexDBEngine {
             }
             return Box::pin(self.commit_linked_delete(items, checks)).await;
         }
-        // An enforced link to a parent in another partition: a two-phase write that holds
-        // the parent there (see `deletes::foreign_parents`).
-        if process && !super::deletes::parents_held() && !super::deletes::cascade_planned() && super::prepared::applying().is_none() && !self.partition_map().is_single() {
-            let foreign = self.foreign_parents(&items, &super::coordinator::LatticeParticipants(self)).await?;
-            if !foreign.is_empty() {
-                if trailer.is_some() {
-                    return Err(EngineError::Conflict("cross_partition: an Idempotency-Key on a write with an enforced link to another partition isn't available yet; nothing was written.".into()).into());
-                }
-                return Box::pin(self.commit_with_foreign_parents(items, checks, foreign)).await;
-            }
-        }
+        // An enforced link to a parent in another partition, or a unique value reserved in
+        // another partition: a two-phase write that holds the parent and writes the
+        // reservation there (see `deletes::foreign_parents`, `unique::unique_reservations`).
+        // Reservations in this partition join this commit.
         let mut items = items;
+        let mut reserved_checks = Vec::new();
+        if process && !super::deletes::parents_held() && !super::deletes::cascade_planned() && super::prepared::applying().is_none() && !self.partition_map().is_single() {
+            let net = super::coordinator::LatticeParticipants(self);
+            let foreign = self.foreign_parents(&items, &net).await?;
+            let mut reserved = self.unique_reservations(&items, &net).await?;
+            let me = self.my_partition().unwrap_or(0);
+            if !foreign.is_empty() || !reserved.only_in(me) {
+                if trailer.is_some() {
+                    return Err(EngineError::Conflict("cross_partition: an Idempotency-Key on a write with an enforced link, or a unique value, in another partition isn't available yet; nothing was written.".into()).into());
+                }
+                return Box::pin(self.commit_with_foreign_parents(items, checks, foreign, reserved)).await;
+            }
+            let (writes, reads) = reserved.take(me);
+            if !writes.is_empty() {
+                self.ensure_system_tessellation(super::unique::UNIQUE_TESSELLATION)?;
+            }
+            items.extend(writes);
+            reserved_checks = reads;
+        }
+        let checks: Vec<(DocKey, u64)> = checks.iter().cloned().chain(reserved_checks).collect();
+        let checks = checks.as_slice();
         let mut seen_children = HashSet::new();
         if process {
             seen_children = self.trash_deletes(&mut items).await.map_err(|e| at_stage(e, "trashing the deleted documents"))?;
