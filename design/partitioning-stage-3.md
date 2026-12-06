@@ -203,6 +203,11 @@ Each step is testable alone. Steps 1 and 2 change nothing outside a split lattic
   - The delete context (batch ID, kind, filter, who) travels with every prepare, so all partitions record one batch. A transaction's deletes across partitions (4c) now share its batch ID too.
   - Not yet: an `Idempotency-Key` on a linked delete, a linked delete inside a transaction (both refused), a merged `GET /deletes` and restoring across partitions (5c). A participant's history entry lists no detached documents (the coordinator planned them).
   - Tested: a partition's prepare votes no on an unseen child and holds the parent (unit), and a cascade over HTTP deletes children in both partitions.
+- **Step 5b** (done): enforced links to a parent in another partition.
+  - `deletes::foreign_parents` finds new or changed enforced links whose parent is in another partition than the document naming it, and reads those parents there (422 if one is missing).
+  - A plain write with any goes to `commit_with_foreign_parents`: a two-phase transaction where its partition writes and each parent's partition holds the parent as a read. A transaction adds them to its parts the same way.
+  - Participants run with `parents_held`, so `parent_checks` skips the parents the coordinator holds instead of refusing them.
+  - Tested over HTTP: a link from partition 1 to a parent in partition 0, a missing parent (422), and a restrict link across partitions refusing the parent's delete.
 - **For step 3**, found while building step 2:
   - A prepared batch is stored before the write pipeline runs (schemas, tokenization, sealing of masked fields), which happens when it's applied. So a masked field is in the record in plain text, encrypted at rest but not sealed. Step 3 runs the pipeline at prepare and stores the result, applied as is.
   - A record holds a whole partition's batch in one document, so it's bounded by the document size limit. Large transactions need the record split, or that limit raised for `_tx_prepared`.

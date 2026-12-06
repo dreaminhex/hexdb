@@ -85,6 +85,17 @@ tokio::task_local! {
     /// A participant preparing its part of a linked delete: the coordinator planned the
     /// cascade across partitions, so it isn't planned again here.
     static CASCADE_PLANNED: ();
+    /// A commit whose enforced parents in other partitions the coordinator holds as reads
+    /// (see `foreign_parents`): they aren't refused or checked here.
+    static PARENTS_HELD: ();
+}
+
+pub(crate) async fn with_parents_held<F: Future>(f: F) -> F::Output {
+    PARENTS_HELD.scope((), f).await
+}
+
+pub(crate) fn parents_held() -> bool {
+    PARENTS_HELD.try_with(|_| ()).is_ok()
 }
 
 pub(crate) async fn with_cascade_planned<F: Future>(f: F) -> F::Output {
@@ -447,6 +458,86 @@ impl HexDBEngine {
 }
 
 impl HexDBEngine {
+    /// On a split lattice: the parents that `items` link to through enforced links and that
+    /// are in another partition than the document naming them, read from their partitions
+    /// with their versions, per partition. A write then runs as a two-phase transaction that
+    /// holds them as reads, so none is deleted before it commits. Only new and changed links
+    /// count, as on one partition. Refused (422) if a parent doesn't exist.
+    pub(crate) async fn foreign_parents(&self, items: &[BatchItem], net: &dyn super::coordinator::Participants) -> Result<BTreeMap<u32, Vec<(DocKey, u64)>>> {
+        let map = self.partition_map();
+        let mut out: BTreeMap<u32, Vec<(DocKey, u64)>> = BTreeMap::new();
+        if map.is_single() {
+            return Ok(out);
+        }
+        let me = self.my_partition().unwrap_or(0);
+        let mut wanted: Vec<(DocKey, String, String)> = Vec::new();
+        for item in items {
+            let WalOp::Put(doc) = &item.op else { continue };
+            let enforced: Vec<(String, ParentLink)> = self.parent_links(&doc.tessellation).into_iter().filter(|(_, l)| l.enforce).collect();
+            if enforced.is_empty() {
+                continue;
+            }
+            let home = map.partition_of(&item.key.tessellation, item.key.id);
+            let json = doc.data_json();
+            let mut previous: Option<Option<Value>> = None;
+            for (field, link) in enforced {
+                let Some(id) = get_path(&json, &field).and_then(Value::as_str).and_then(|s| Ulid::from_string(s).ok()) else { continue };
+                let parent = DocKey::new(&link.tessellation, id);
+                if map.partition_of(&parent.tessellation, id) == home || items.iter().any(|i| i.key == parent) || wanted.iter().any(|(k, _, _)| *k == parent) {
+                    continue;
+                }
+                // Unchanged links were checked when they were written.
+                if previous.is_none() {
+                    let before = if home == me {
+                        self.read_latest(&item.key).await?.0
+                    } else {
+                        net.read(home, vec![item.key.clone()]).await?.pop().and_then(|(d, _)| d)
+                    };
+                    previous = Some(before.map(|d| d.data_json()));
+                }
+                if previous.as_ref().and_then(|p| p.as_ref()).and_then(|p| get_path(p, &field)).and_then(Value::as_str) == Some(id.to_string().as_str()) {
+                    continue;
+                }
+                wanted.push((parent, field, doc.tessellation.clone()));
+            }
+        }
+        let mut by_partition: BTreeMap<u32, Vec<(DocKey, String, String)>> = BTreeMap::new();
+        for entry in wanted {
+            by_partition.entry(map.partition_of(&entry.0.tessellation, entry.0.id)).or_default().push(entry);
+        }
+        for (partition, entries) in by_partition {
+            let found = net.read(partition, entries.iter().map(|(k, _, _)| k.clone()).collect()).await?;
+            for ((parent, field, tessellation), (doc, seq)) in entries.into_iter().zip(found) {
+                if doc.is_none() {
+                    return Err(EngineError::ParentMissing(format!(
+                        "'{}' of this document in '{}' names {}, which doesn't exist (the link to '{}' is enforced).",
+                        field, tessellation, parent.id, parent.tessellation
+                    ))
+                    .into());
+                }
+                out.entry(partition).or_default().push((parent, seq));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A write in this partition with enforced parents in others (`foreign`, from
+    /// `foreign_parents`): a two-phase transaction where this partition writes and each
+    /// parent's partition holds its parents until the decision.
+    pub(crate) async fn commit_with_foreign_parents(&self, items: Vec<BatchItem>, checks: &[(DocKey, u64)], foreign: BTreeMap<u32, Vec<(DocKey, u64)>>) -> Result<Option<u64>> {
+        use super::coordinator::{LatticeParticipants, Part};
+        let net = LatticeParticipants(self);
+        let me = self.my_partition().unwrap_or(0);
+        let first = items.first().map(|i| i.key.clone());
+        let mut parts: BTreeMap<u32, Part> = BTreeMap::new();
+        parts.insert(me, Part { items, reads: checks.to_vec(), cascade: None });
+        for (partition, reads) in foreign {
+            parts.entry(partition).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new(), cascade: None }).reads.extend(reads);
+        }
+        let versions = with_parents_held(self.coordinate(me, parts, &net, None)).await?;
+        Ok(versions.map(|v| first.and_then(|k| v.get(&k).copied()).unwrap_or(0)))
+    }
+
     /// On a split lattice: whether `items` delete a user document whose tessellation has
     /// linked children (see `commit_linked_delete`).
     pub(crate) fn linked_delete(&self, items: &[BatchItem]) -> bool {
@@ -1051,9 +1142,13 @@ impl HexDBEngine {
                 if !self.tessellation_exists(&link.tessellation) {
                     return Err(missing(&format!("names {}, but '{}' doesn't exist", id, link.tessellation)));
                 }
-                // A parent in another partition can't be checked (or held) from here.
+                // A parent in another partition is checked and held there, by the coordinator of
+                // a two-phase write (see `foreign_parents`); outside one it can't be.
                 let map = self.partition_map();
                 if !map.is_single() && Some(map.partition_of(&link.tessellation, id)) != self.my_partition() {
+                    if parents_held() {
+                        continue;
+                    }
                     return Err(EngineError::Conflict(format!(
                         "cross_partition: '{}' names {}, which is in partition {}; an enforced link to another partition isn't available yet. Nothing was written.",
                         field,
@@ -1695,7 +1790,6 @@ mod tests {
             partitions: vec![Partition { id: 0, slices: low, hexes: vec![engine.id.to_string()] }, Partition { id: 1, slices: !low, hexes: vec!["b0".into()] }],
         });
         let map = engine.partition_map();
-        let conflict = |e: &anyhow::Error| matches!(kind(e), Some(EngineError::Conflict(m)) if m.starts_with("cross_partition"));
 
         // A parent with linked children: its delete asks every partition, and partition 1
         // has no Overseer here, so it's refused untouched.
@@ -1706,10 +1800,11 @@ mod tests {
         let note = engine.insert_json("notes", json!({ "text": "x" }), None).await.unwrap().id;
         assert!(engine.delete_document("notes", &note.to_string(), None).await.unwrap().value);
 
-        // An enforced link to a parent in the other partition: refused before it's looked up.
+        // An enforced link to a parent in the other partition: the parent is read there, and
+        // partition 1 has no Overseer here, so the write is refused untouched.
         let elsewhere = std::iter::repeat_with(ulid::Ulid::generate).find(|id| map.partition_of("customers", *id) == 1).unwrap();
         let refused = engine.insert_json("messages", json!({ "customer_id": elsewhere.to_string() }), None).await.unwrap_err();
-        assert!(conflict(&refused), "{:#}", refused);
+        assert!(matches!(kind(&refused), Some(EngineError::PartitionUnavailable(_))), "{:#}", refused);
         // One in this partition is checked as before.
         if map.partition_of("customers", ada) == 0 {
             engine.insert_json("messages", json!({ "customer_id": ada.to_string() }), None).await.unwrap();

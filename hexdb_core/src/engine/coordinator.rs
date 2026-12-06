@@ -352,6 +352,10 @@ struct TxCall {
     /// A delete's history context (batch ID, kind, who), so every partition records the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context: Option<super::deletes::DeleteContext>,
+    /// The coordinator holds the enforced parents in other partitions (see
+    /// `deletes::foreign_parents`), so this partition doesn't refuse them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parents_held: bool,
 }
 
 /// The answer to a `TxCall`. Sent with 200 even for a refusal, so the refusal (a schema
@@ -437,10 +441,13 @@ impl HexDBEngine {
                 let keys = |list: Vec<(String, Ulid)>| list.into_iter().map(|(t, id)| DocKey::new(&t, id)).collect();
                 let cascade = call.cascade.map(|(parents, seen)| Cascade { parents: keys(parents), seen: keys(seen) });
                 let prepare = self.prepare_local_with(call.tx, call.coordinator, items, &reads, cascade.as_ref());
-                let vote = match call.context {
-                    Some(context) => super::deletes::with_delete_context(context, prepare).await?,
-                    None => prepare.await?,
+                let prepare = async {
+                    match call.context {
+                        Some(context) => super::deletes::with_delete_context(context, prepare).await,
+                        None => prepare.await,
+                    }
                 };
+                let vote = if call.parents_held { super::deletes::with_parents_held(prepare).await? } else { prepare.await? };
                 Ok(TxAnswer { vote: Some(vote), ..Default::default() })
             }
             "finish" => {
@@ -524,7 +531,7 @@ impl LatticeParticipants<'_> {
     }
 
     fn base(partition: u32, tx: Ulid) -> TxCall {
-        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None }
+        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None, parents_held: false }
     }
 }
 
@@ -541,6 +548,7 @@ impl Participants for LatticeParticipants<'_> {
             reads: reads.into_iter().map(|(k, v)| (k.tessellation, k.id, v)).collect(),
             cascade: cascade.map(|c| (pairs(c.parents), pairs(c.seen))),
             context: Some(super::deletes::current_context()),
+            parents_held: super::deletes::parents_held(),
             ..Self::base(partition, tx)
         };
         self.call("/lattice/tx/prepare", &call).await?.vote.ok_or_else(|| anyhow!("partition {} answered a prepare without a vote", partition))

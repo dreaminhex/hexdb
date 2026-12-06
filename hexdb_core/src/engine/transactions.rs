@@ -323,9 +323,11 @@ impl HexDBEngine {
             let writes = plan.items.len();
             let items = std::mem::take(&mut plan.items);
 
-            // Documents in other partitions: two-phase commit, coordinated here.
+            // Documents in other partitions, or enforced parents there: two-phase commit,
+            // coordinated here (the parents held as reads in their partitions).
             let partition_of = |key: &DocKey| map.partition_of(&key.tessellation, key.id);
-            if !map.is_single() && (items.iter().any(|i| partition_of(&i.key) != me) || plan.checks.iter().any(|(k, _)| partition_of(k) != me)) {
+            let foreign = self.foreign_parents(&items, net).await?;
+            if !map.is_single() && (!foreign.is_empty() || items.iter().any(|i| partition_of(&i.key) != me) || plan.checks.iter().any(|(k, _)| partition_of(k) != me)) {
                 let keys: Vec<DocKey> = items.iter().map(|i| i.key.clone()).collect();
                 let idempotency = match &idem {
                     Some(k) => {
@@ -345,7 +347,11 @@ impl HexDBEngine {
                 for (key, seq) in std::mem::take(&mut plan.checks) {
                     parts.entry(partition_of(&key)).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new(), cascade: None }).reads.push((key, seq));
                 }
-                if let Some(versions) = self.coordinate(me, parts, net, idempotency).await? {
+                for (partition, reads) in foreign {
+                    parts.entry(partition).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new(), cascade: None }).reads.extend(reads);
+                }
+                let committed = super::deletes::with_parents_held(self.coordinate(me, parts, net, idempotency)).await?;
+                if let Some(versions) = committed {
                     let mut results = plan.results.clone();
                     for (i, result) in results.iter_mut().enumerate() {
                         result.version = match (plan.write_index[i], plan.read_version[i]) {

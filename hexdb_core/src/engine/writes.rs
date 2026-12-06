@@ -1279,6 +1279,17 @@ impl HexDBEngine {
             }
             return Box::pin(self.commit_linked_delete(items, checks)).await;
         }
+        // An enforced link to a parent in another partition: a two-phase write that holds
+        // the parent there (see `deletes::foreign_parents`).
+        if process && !super::deletes::parents_held() && !super::deletes::cascade_planned() && super::prepared::applying().is_none() && !self.partition_map().is_single() {
+            let foreign = self.foreign_parents(&items, &super::coordinator::LatticeParticipants(self)).await?;
+            if !foreign.is_empty() {
+                if trailer.is_some() {
+                    return Err(EngineError::Conflict("cross_partition: an Idempotency-Key on a write with an enforced link to another partition isn't available yet; nothing was written.".into()).into());
+                }
+                return Box::pin(self.commit_with_foreign_parents(items, checks, foreign)).await;
+            }
+        }
         let mut items = items;
         let mut seen_children = HashSet::new();
         if process {

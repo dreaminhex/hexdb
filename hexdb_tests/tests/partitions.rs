@@ -275,6 +275,27 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     assert_eq!(a.request(Method::GET, &format!("/messages/{}", here), None, &[])?.status, 404);
     assert_eq!(b.request(Method::GET, &format!("/messages/{}", there), None, &[])?.status, 404, "the child in partition 1 went too");
 
+    // An enforced link from partition 1 to a parent in partition 0: a two-phase write that
+    // holds the parent there. A parent that doesn't exist is refused.
+    let grace = a.request(Method::POST, "/customers", Some(&json!({ "name": "Grace" })), &[])?.body["id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(a.request(Method::POST, "/invoices", Some(&json!({ "customer_id": null })), &[])?.status, 201);
+    let enforced = json!({ "fields": { "customer_id": { "type": "string", "nullable": true, "parent": { "tessellation": "customers", "on_delete": "restrict", "enforce": true } } } });
+    let res = a.request(Method::POST, "/tessellations/invoices/schemas", Some(&enforced), &[])?;
+    assert_eq!(res.status, 201, "{}", res.body);
+    wait_until(Duration::from_secs(30), "the enforced link to reach partition 1", || {
+        Ok(b.request(Method::GET, "/tessellations/invoices", None, &[])?.body["links"].as_array().is_some_and(|l| !l.is_empty()))
+    })?;
+    let res = b.request(Method::POST, "/invoices", Some(&json!({ "customer_id": grace })), &[])?;
+    assert_eq!(res.status, 201, "{}", res.body);
+    let invoice = res.body["id"].as_str().unwrap_or_default().to_string();
+    let missing = ulid::Ulid::generate().to_string();
+    let res = b.request(Method::POST, "/invoices", Some(&json!({ "customer_id": missing })), &[])?;
+    assert_eq!(res.status, 422, "{}", res.body);
+    // The restrict link holds across partitions too: Grace can't be deleted while it exists.
+    let res = a.request(Method::DELETE, &format!("/customers/{}", grace), None, &[])?;
+    assert_eq!(res.status, 409, "{}", res.body);
+    assert_eq!(b.request(Method::GET, &format!("/invoices/{}", invoice), None, &[])?.status, 200);
+
     // No hex holds a partitioned lattice whole: a lattice backup is refused, partition by partition instead.
     let res = a.request(Method::POST, "/backup", None, &[])?;
     assert_eq!(res.status, 503, "{}", res.body);
