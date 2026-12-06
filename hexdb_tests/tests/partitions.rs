@@ -259,6 +259,18 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     assert_eq!(b.request(Method::GET, &format!("/orders/{}", in_b), None, &[])?.status, 404);
     assert_eq!(a.request(Method::GET, "/orders/count", None, &[])?.body["count"], 40);
 
+    // A keyed insert runs in the partition its key hashes to: a retry through the other
+    // partition's hex is replayed, not inserted again.
+    let mut ids = Vec::new();
+    for server in [&b, &a] {
+        let res = server.request(Method::POST, "/orders", Some(&json!({ "n": 700 })), &[("Idempotency-Key", "insert-1")])?;
+        assert_eq!(res.status, 201, "{}", res.body);
+        ids.push(res.body["id"].as_str().unwrap_or_default().to_string());
+    }
+    assert_eq!(ids[0], ids[1], "the retry was replayed");
+    let res = a.request(Method::POST, "/orders/_query", Some(&json!({ "filter": { "n": 700 } })), &[])?;
+    assert_eq!(res.body["documents"].as_array().map_or(0, Vec::len), 1, "{}", res.body);
+
     // A delete with linked children: every partition takes part, and the children in both go.
     let ada = a.request(Method::POST, "/customers", Some(&json!({ "name": "Ada" })), &[])?.body["id"].as_str().unwrap_or_default().to_string();
     assert_eq!(a.request(Method::POST, "/messages", Some(&json!({ "customer_id": null })), &[])?.status, 201);

@@ -84,10 +84,20 @@ async fn overseer_for(engine: &HexDBEngine, until: Instant, partition: Option<u3
 /// configuration, tessellation definitions, functions, streams...) is partition 0's.
 const NOT_PARTITION_ZERO: &[&str] = &["transactions", "graphql", "a2a", "deletes", "mcp", "sql", "_s", "lattice", "updates", "quarantine", "health", "ready", "status", "logs", "changes", "backup", "backups", "flush", "compact", "scrub", "shutdown", "settings", "retire"];
 
-/// On a split lattice, a transaction with an `Idempotency-Key` runs in the partition the
-/// key hashes to, so a retry reaching any hex finds the first attempt's record there.
+/// On a split lattice, a transaction or an insert (one document or `_bulk`) with an
+/// `Idempotency-Key` runs in the partition the key hashes to, so a retry reaching any hex
+/// finds the first attempt's record there. An insert draws its new IDs in that partition.
 fn keyed_transaction_partition(engine: &HexDBEngine, request: &Request) -> Option<u32> {
-    if request.method() != Method::POST || request.uri().path() != "/transactions" {
+    if request.method() != Method::POST {
+        return None;
+    }
+    let path = request.uri().path();
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let insert = match segments.as_slice() {
+        [tess] | [tess, "_bulk"] => engine.tessellation_info(tess).is_some_and(|t| t.kind == "user"),
+        _ => false,
+    };
+    if path != "/transactions" && !insert {
         return None;
     }
     let key = request.headers().get(crate::handlers::IDEMPOTENCY_KEY_HEADER)?.to_str().ok()?;
