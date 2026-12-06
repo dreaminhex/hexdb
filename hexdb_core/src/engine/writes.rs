@@ -624,11 +624,6 @@ impl HexDBEngine {
     ) -> Result<Outcome<UpsertSummary>> {
         validate_tess(tess)?;
         check_bulk_size(docs.len())?;
-        // Matching by key fields would see only this partition's documents and could store
-        // a duplicate in another: upserts wait for cross-partition uniqueness (stage 3).
-        if !self.partition_map().is_single() {
-            return Err(EngineError::Conflict("cross_partition: upserts by key fields aren't available on a partitioned lattice yet; nothing was written.".into()).into());
-        }
         if key.is_empty() || key.len() > 4 || key.iter().any(|k| k.is_empty() || k == "id" || k.starts_with('_')) {
             return Err(invalid("key: 1-4 field names (not id or fields starting with '_')."));
         }
@@ -655,6 +650,11 @@ impl HexDBEngine {
             prepared.push((Filter::parse(&Value::Object(condition))?, fields, described));
         }
         self.ensure_tessellation(tess)?;
+        // On a split lattice, each key is looked up through its unique index's reservation
+        // and the upsert runs as one transaction (see `unique::upsert_across`).
+        if !self.partition_map().is_single() {
+            return Box::pin(self.upsert_across(tess, key, &docs, ttl, idem)).await;
+        }
         let _serial = self.upsert_lock.lock().await;
         let prepared = &prepared;
         self.run_write(idem, move || Box::pin(self.plan_upsert(tess, prepared, ttl))).await

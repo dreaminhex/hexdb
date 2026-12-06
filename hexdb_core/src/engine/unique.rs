@@ -281,3 +281,82 @@ impl HexDBEngine {
         }
     }
 }
+
+impl HexDBEngine {
+    /// An upsert by `key` on a split lattice: the key fields must be a unique index's, so
+    /// each document's key leads to its reservation and the document holding it, in any
+    /// partition. Those are replaced (at the version read), the rest inserted here, all in
+    /// one transaction; a lost race (409) is planned again a few times.
+    pub(crate) async fn upsert_across(
+        &self,
+        tess: &str,
+        key: &[String],
+        docs: &[Value],
+        ttl: Option<i64>,
+        idem: Option<super::writes::IdempotencyKey>,
+    ) -> Result<super::writes::Outcome<super::writes::UpsertSummary>> {
+        use super::transactions::{TxOpKind, TxOperation, MAX_TRANSACTION_OPS};
+        if docs.len() > MAX_TRANSACTION_OPS {
+            return Err(EngineError::Invalid(format!("On a split lattice an upsert writes at most {} documents (it runs as one transaction).", MAX_TRANSACTION_OPS)).into());
+        }
+        let wanted: HashSet<&str> = key.iter().map(String::as_str).collect();
+        let index = {
+            let indexes = self.indexes.read().unwrap();
+            indexes
+                .by_tessellation
+                .get(tess)
+                .and_then(|list| list.iter().find(|i| i.def.unique && i.def.fields.len() == wanted.len() && i.def.fields.iter().all(|f| wanted.contains(f.as_str()))))
+                .map(|i| i.def.name.clone())
+        };
+        let index = index.ok_or_else(|| {
+            EngineError::Conflict(format!(
+                "cross_partition: on a split lattice, an upsert's key fields need a unique index ({}); create one, then upsert. Nothing was written.",
+                key.join(" + ")
+            ))
+        })?;
+        let net = LatticeParticipants(self);
+        let map = self.partition_map();
+        let mut last = None;
+        for _ in 0..super::MAX_WRITE_RETRIES {
+            let mut ops = Vec::with_capacity(docs.len());
+            for json in docs {
+                let probe = Document { id: Ulid::nil(), tessellation: tess.to_string(), data: infer_fields_from_json(json), ttl: None };
+                let mut existing = None;
+                if let Some(value) = self.unique_keys_of(&index, &probe).into_iter().next() {
+                    let id = reservation_id(tess, &index, &value);
+                    let (reservation, _) = net.read(map.partition_of(UNIQUE_TESSELLATION, id), vec![DocKey::new(UNIQUE_TESSELLATION, id)]).await?.pop().unwrap_or((None, 0));
+                    if let Some(holder) = reservation.and_then(|r| r.data_json()["doc"].as_str().and_then(|s| Ulid::from_string(s).ok())) {
+                        let (doc, seq) = net.read(map.partition_of(tess, holder), vec![DocKey::new(tess, holder)]).await?.pop().unwrap_or((None, 0));
+                        if doc.is_some_and(|d| self.unique_keys_of(&index, &d).contains(&value)) {
+                            existing = Some((holder, seq));
+                        }
+                    }
+                }
+                let (kind, id, if_version) = match existing {
+                    Some((id, seq)) => (TxOpKind::Replace, Some(id), Some(seq)),
+                    None => (TxOpKind::Insert, None, None),
+                };
+                ops.push(TxOperation { kind, tessellation: tess.to_string(), id, data: Some(json.clone()), ttl, if_version, if_match: None, filter: None, filter_source: None });
+            }
+            match self.run_transaction(&ops, idem.clone(), &net).await {
+                Ok(outcome) => {
+                    return Ok(outcome.map(|result| {
+                        let mut summary = super::writes::UpsertSummary::default();
+                        for r in &result.results {
+                            if r.op == TxOpKind::Insert {
+                                summary.inserted += 1;
+                            } else {
+                                summary.replaced += 1;
+                            }
+                            summary.ids.push(r.id.clone());
+                        }
+                        summary
+                    }))
+                }
+                Err(e) if matches!(e.downcast_ref::<EngineError>(), Some(EngineError::Conflict(_))) => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| EngineError::Conflict("The documents are being modified concurrently; try again.".into()).into()))
+    }
+}

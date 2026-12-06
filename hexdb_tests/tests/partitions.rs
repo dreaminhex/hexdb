@@ -292,6 +292,18 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     assert_eq!(res.status, 201, "{}", res.body);
     let res = a.request(Method::POST, "/people", Some(&json!({ "email": "new@x" })), &[])?;
     assert_eq!(res.status, 409, "{}", res.body);
+    // An upsert by a unique index's fields finds its documents in any partition: p1 is in
+    // partition 1, upserted through partition 0. Other key fields are refused.
+    let up = json!({ "key": ["email"], "documents": [{ "email": "p1@x", "team": "t0", "n": 1 }, { "email": "up@x", "n": 2 }] });
+    let res = a.request(Method::POST, "/people/_upsert", Some(&up), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!((res.body["replaced"].as_u64(), res.body["inserted"].as_u64()), (Some(1), Some(1)), "{}", res.body);
+    let replaced = res.body["ids"][0].as_str().unwrap_or_default().to_string();
+    assert_eq!(b.request(Method::GET, &format!("/people/{}", replaced), None, &[])?.body["n"], 1);
+    let res = b.request(Method::POST, "/people/_upsert", Some(&json!({ "key": ["email"], "documents": [{ "email": "up@x", "n": 3 }] })), &[])?;
+    assert_eq!(res.body["replaced"], 1, "{}", res.body);
+    let res = a.request(Method::POST, "/people/_upsert", Some(&json!({ "key": ["team"], "documents": [{ "team": "t9" }] })), &[])?;
+    assert_eq!(res.status, 409, "{}", res.body);
     let res = a.request_slow(Method::POST, "/tessellations/people/indexes", Some(&json!({ "name": "team", "fields": ["team"], "unique": true })), Duration::from_secs(180))?;
     assert_eq!(res.status, 409, "{}", res.body);
     for server in [&a, &b] {
