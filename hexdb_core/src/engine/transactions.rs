@@ -340,10 +340,10 @@ impl HexDBEngine {
                 };
                 let mut parts: BTreeMap<u32, Part> = BTreeMap::new();
                 for item in items {
-                    parts.entry(partition_of(&item.key)).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new() }).items.push(item);
+                    parts.entry(partition_of(&item.key)).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new(), cascade: None }).items.push(item);
                 }
                 for (key, seq) in std::mem::take(&mut plan.checks) {
-                    parts.entry(partition_of(&key)).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new() }).reads.push((key, seq));
+                    parts.entry(partition_of(&key)).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new(), cascade: None }).reads.push((key, seq));
                 }
                 if let Some(versions) = self.coordinate(me, parts, net, idempotency).await? {
                     let mut results = plan.results.clone();

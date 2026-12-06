@@ -36,8 +36,8 @@ use ulid::Ulid;
 /// How a coordinator reaches each partition's Overseer, its own included.
 #[async_trait]
 pub(crate) trait Participants: Send + Sync {
-    /// Prepare a part (see `HexDBEngine::prepare_local`): Ok(true) votes yes, Ok(false) no.
-    async fn prepare(&self, partition: u32, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: Vec<(DocKey, u64)>) -> Result<bool>;
+    /// Prepare a part (see `HexDBEngine::prepare_local_with`): Ok(true) votes yes, Ok(false) no.
+    async fn prepare(&self, partition: u32, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: Vec<(DocKey, u64)>, cascade: Option<Cascade>) -> Result<bool>;
     /// Apply (`commit`) or drop a part (see `HexDBEngine::finish_prepared`): the versions
     /// the documents written got.
     async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<Vec<(DocKey, u64)>>;
@@ -85,6 +85,15 @@ pub struct TxIdempotency {
 pub(crate) struct Part {
     pub items: Vec<BatchItem>,
     pub reads: Vec<(DocKey, u64)>,
+    /// A linked delete's parents and the children this partition showed.
+    pub cascade: Option<Cascade>,
+}
+
+/// What a partition checks and holds for a linked delete (see `deletes::commit_linked_delete`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Cascade {
+    pub parents: Vec<DocKey>,
+    pub seen: Vec<DocKey>,
 }
 
 fn now_ms() -> i64 {
@@ -116,7 +125,7 @@ impl HexDBEngine {
         // Prepare, in parallel, within the timeout.
         let timeout = self.prepared.timeout();
         let votes = futures::future::join_all(parts.into_iter().map(|(partition, part)| async move {
-            let vote = tokio::time::timeout(timeout, net.prepare(partition, tx, me, part.items, part.reads)).await;
+            let vote = tokio::time::timeout(timeout, net.prepare(partition, tx, me, part.items, part.reads, part.cascade)).await;
             (partition, vote)
         }))
         .await;
@@ -312,6 +321,9 @@ impl HexDBEngine {
 // Between hexes
 // ---------------------------------------------------------------------------
 
+/// Documents as (tessellation, ID), as they travel.
+type KeyList = Vec<(String, Ulid)>;
+
 /// A lattice call about a transaction, to the Overseer of `partition`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -334,6 +346,12 @@ struct TxCall {
     /// A match: the tessellation, filter (as sent) and most documents wanted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     matching: Option<(String, Value, usize)>,
+    /// A linked delete's prepare: (parents, children shown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cascade: Option<(KeyList, KeyList)>,
+    /// A delete's history context (batch ID, kind, who), so every partition records the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<super::deletes::DeleteContext>,
 }
 
 /// The answer to a `TxCall`. Sent with 200 even for a refusal, so the refusal (a schema
@@ -416,7 +434,13 @@ impl HexDBEngine {
             "prepare" => {
                 let items = call.items.iter().map(PreparedItem::to_batch).collect();
                 let reads: Vec<(DocKey, u64)> = call.reads.into_iter().map(|(t, id, v)| (DocKey::new(&t, id), v)).collect();
-                let vote = self.prepare_local(call.tx, call.coordinator, items, &reads).await?;
+                let keys = |list: Vec<(String, Ulid)>| list.into_iter().map(|(t, id)| DocKey::new(&t, id)).collect();
+                let cascade = call.cascade.map(|(parents, seen)| Cascade { parents: keys(parents), seen: keys(seen) });
+                let prepare = self.prepare_local_with(call.tx, call.coordinator, items, &reads, cascade.as_ref());
+                let vote = match call.context {
+                    Some(context) => super::deletes::with_delete_context(context, prepare).await?,
+                    None => prepare.await?,
+                };
                 Ok(TxAnswer { vote: Some(vote), ..Default::default() })
             }
             "finish" => {
@@ -500,20 +524,23 @@ impl LatticeParticipants<'_> {
     }
 
     fn base(partition: u32, tx: Ulid) -> TxCall {
-        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None }
+        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None }
     }
 }
 
 #[async_trait]
 impl Participants for LatticeParticipants<'_> {
-    async fn prepare(&self, partition: u32, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: Vec<(DocKey, u64)>) -> Result<bool> {
+    async fn prepare(&self, partition: u32, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: Vec<(DocKey, u64)>, cascade: Option<Cascade>) -> Result<bool> {
         if self.is_mine(partition) {
-            return self.0.prepare_local(tx, coordinator, items, &reads).await;
+            return self.0.prepare_local_with(tx, coordinator, items, &reads, cascade.as_ref()).await;
         }
+        let pairs = |keys: Vec<DocKey>| keys.into_iter().map(|k| (k.tessellation, k.id)).collect();
         let call = TxCall {
             coordinator,
             items: items.iter().map(PreparedItem::from_batch).collect::<Result<_>>()?,
             reads: reads.into_iter().map(|(k, v)| (k.tessellation, k.id, v)).collect(),
+            cascade: cascade.map(|c| (pairs(c.parents), pairs(c.seen))),
+            context: Some(super::deletes::current_context()),
             ..Self::base(partition, tx)
         };
         self.call("/lattice/tx/prepare", &call).await?.vote.ok_or_else(|| anyhow!("partition {} answered a prepare without a vote", partition))
@@ -585,12 +612,12 @@ mod tests {
 
     #[async_trait]
     impl Participants for Net {
-        async fn prepare(&self, partition: u32, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: Vec<(DocKey, u64)>) -> Result<bool> {
+        async fn prepare(&self, partition: u32, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: Vec<(DocKey, u64)>, cascade: Option<Cascade>) -> Result<bool> {
             let fault = self.fault("prepare", partition);
             if fault == Some(false) {
                 return Err(anyhow!("unreachable"));
             }
-            let vote = self.engines[partition as usize].prepare_local(tx, coordinator, items, &reads).await;
+            let vote = self.engines[partition as usize].prepare_local_with(tx, coordinator, items, &reads, cascade.as_ref()).await;
             if fault == Some(true) {
                 return Err(anyhow!("reply lost"));
             }
@@ -654,8 +681,8 @@ mod tests {
         let (_, va) = balance(&net.engines[0], a).await;
         let (_, vb) = balance(&net.engines[1], b).await;
         let mut parts = BTreeMap::new();
-        parts.insert(0, Part { items: vec![set_balance(a, 70, va)], reads: vec![] });
-        parts.insert(1, Part { items: vec![set_balance(b, 30, vb)], reads: vec![] });
+        parts.insert(0, Part { items: vec![set_balance(a, 70, va)], reads: vec![], cascade: None });
+        parts.insert(1, Part { items: vec![set_balance(b, 30, vb)], reads: vec![], cascade: None });
         net.engines[0].coordinate(0, parts, net, None).await
     }
 
@@ -685,8 +712,8 @@ mod tests {
         let (_, vb) = balance(&net.engines[1], b).await;
         net.engines[1].patch_documents("accounts", vec![(b.to_string(), json!({ "note": "moved" }))], None, None).await.unwrap();
         let mut parts = BTreeMap::new();
-        parts.insert(0, Part { items: vec![set_balance(a, 0, va)], reads: vec![] });
-        parts.insert(1, Part { items: vec![set_balance(b, 100, vb)], reads: vec![] });
+        parts.insert(0, Part { items: vec![set_balance(a, 0, va)], reads: vec![], cascade: None });
+        parts.insert(1, Part { items: vec![set_balance(b, 100, vb)], reads: vec![], cascade: None });
         assert!(net.engines[0].coordinate(0, parts, &net, None).await.unwrap().is_none());
         assert_eq!((balance(&net.engines[0], a).await.0, balance(&net.engines[1], b).await.0), (json!(70), json!(30)));
         assert_eq!(leftovers(&net).await, 0);

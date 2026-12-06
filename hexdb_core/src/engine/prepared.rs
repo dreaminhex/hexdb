@@ -158,6 +158,13 @@ pub struct PreparedRecord {
     /// decision (the transaction's reads stay valid until it commits).
     #[serde(default)]
     pub reads: Vec<(String, Ulid)>,
+    /// A linked delete (see `deletes::commit_linked_delete`): the deleted documents with
+    /// linked children, held here too, so a write linking to one waits for the decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<(String, Ulid)>,
+    /// ...and the children of theirs in this partition the coordinator was shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<(String, Ulid)>,
 }
 
 impl PreparedItem {
@@ -181,9 +188,12 @@ impl PreparedItem {
 }
 
 impl PreparedRecord {
-    /// Every document it holds: those it writes and those it read.
+    /// Every document it holds: those it writes, those it read and a linked delete's parents.
     pub fn keys(&self) -> impl Iterator<Item = DocKey> + '_ {
-        self.items.iter().map(|i| DocKey::new(&i.tessellation, i.id)).chain(self.reads.iter().map(|(t, id)| DocKey::new(t, *id)))
+        self.items
+            .iter()
+            .map(|i| DocKey::new(&i.tessellation, i.id))
+            .chain(self.reads.iter().chain(&self.parents).map(|(t, id)| DocKey::new(t, *id)))
     }
 
     fn to_document(&self) -> Result<Document> {
@@ -198,7 +208,7 @@ impl PreparedRecord {
         Ok(record)
     }
 
-    fn batch(&self) -> Vec<BatchItem> {
+    pub(crate) fn batch(&self) -> Vec<BatchItem> {
         self.items.iter().map(PreparedItem::to_batch).collect()
     }
 }
@@ -234,6 +244,21 @@ impl HexDBEngine {
             if let Some(tx) = held.get(&item.key) {
                 if Some(*tx) != applying {
                     return Some(Held::Wait(*tx));
+                }
+            }
+            // A link to a parent a linked delete holds: wait for its decision.
+            if let WalOp::Put(doc) = &item.op {
+                let links = self.parent_links(&doc.tessellation);
+                if !links.is_empty() {
+                    let json = doc.data_json();
+                    for (field, link) in links {
+                        let Some(id) = super::deletes::get_path(&json, &field).and_then(Value::as_str).and_then(|s| Ulid::from_string(s).ok()) else { continue };
+                        if let Some(tx) = held.get(&DocKey::new(&link.tessellation, id)) {
+                            if Some(*tx) != applying {
+                                return Some(Held::Wait(*tx));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -302,22 +327,35 @@ impl HexDBEngine {
         }
     }
 
+    /// Tests: `prepare_local_with` for a part that isn't a linked delete.
+    #[cfg(test)]
+    pub(crate) async fn prepare_local(&self, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: &[(DocKey, u64)]) -> Result<bool> {
+        self.prepare_local_with(tx, coordinator, items, reads, None).await
+    }
+
     /// Prepare this partition's part of a transaction: run the batch through the write
     /// pipeline (schemas, tokens, trash records, sealing), check the versions it was planned
     /// against and the transaction's reads (`reads`), and that no other transaction holds any
     /// of it; then store the processed batch as the record, which holds its documents.
     /// Ok(false) if a version changed (the participant votes no); an error if the batch is
     /// refused (a schema, a permission) or another transaction holds one of its documents.
-    pub(crate) async fn prepare_local(&self, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: &[(DocKey, u64)]) -> Result<bool> {
+    /// With `cascade`, a part of a linked delete: the cascade was planned by the coordinator
+    /// across partitions, so it isn't planned again here.
+    pub(crate) async fn prepare_local_with(&self, tx: Ulid, coordinator: u32, items: Vec<BatchItem>, reads: &[(DocKey, u64)], cascade: Option<&super::coordinator::Cascade>) -> Result<bool> {
         self.ensure_system_tessellation(TX_PREPARED_TESSELLATION)?;
         let mut items = items;
-        let parents = self.process_batch(&mut items).await?;
+        let parents = match cascade {
+            Some(_) => super::deletes::with_cascade_planned(self.process_batch(&mut items)).await?,
+            None => self.process_batch(&mut items).await?,
+        };
         let record = PreparedRecord {
             tx,
             coordinator,
             created: jiff::Timestamp::now().as_millisecond(),
             items: items.iter().map(PreparedItem::from_batch).collect::<Result<_>>()?,
             reads: reads.iter().map(|(k, _)| (k.tessellation.clone(), k.id)).collect(),
+            parents: cascade.map(|c| c.parents.iter().map(|k| (k.tessellation.clone(), k.id)).collect()).unwrap_or_default(),
+            seen: cascade.map(|c| c.seen.iter().map(|k| (k.tessellation.clone(), k.id)).collect()).unwrap_or_default(),
         };
         let mut checks: Vec<(DocKey, u64)> = record.items.iter().filter_map(|i| i.expected.map(|e| (DocKey::new(&i.tessellation, i.id), e))).collect();
         checks.extend(reads.iter().cloned());
@@ -355,6 +393,11 @@ impl HexDBEngine {
             None => Err(anyhow!("prepared transaction {} couldn't be applied: a held document changed", tx)),
         }
     }
+}
+
+/// The prepared transaction this task is applying, if any.
+pub(crate) fn applying() -> Option<Ulid> {
+    APPLYING.try_with(|t| *t).ok()
 }
 
 /// The error a write gets after waiting out a held document.

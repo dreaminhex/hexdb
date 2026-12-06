@@ -259,6 +259,22 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     assert_eq!(b.request(Method::GET, &format!("/orders/{}", in_b), None, &[])?.status, 404);
     assert_eq!(a.request(Method::GET, "/orders/count", None, &[])?.body["count"], 40);
 
+    // A delete with linked children: every partition takes part, and the children in both go.
+    let ada = a.request(Method::POST, "/customers", Some(&json!({ "name": "Ada" })), &[])?.body["id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(a.request(Method::POST, "/messages", Some(&json!({ "customer_id": null })), &[])?.status, 201);
+    let linked = json!({ "fields": { "customer_id": { "type": "string", "nullable": true, "parent": { "tessellation": "customers", "on_delete": "cascade" } } } });
+    let res = a.request(Method::POST, "/tessellations/messages/schemas", Some(&linked), &[])?;
+    assert_eq!(res.status, 201, "{}", res.body);
+    wait_until(Duration::from_secs(30), "the link to reach partition 1", || {
+        Ok(b.request(Method::GET, "/tessellations/customers", None, &[])?.body["children"].as_array().is_some_and(|c| !c.is_empty()))
+    })?;
+    let here = a.request(Method::POST, "/messages", Some(&json!({ "customer_id": ada })), &[])?.body["id"].as_str().unwrap_or_default().to_string();
+    let there = b.request(Method::POST, "/messages", Some(&json!({ "customer_id": ada })), &[])?.body["id"].as_str().unwrap_or_default().to_string();
+    let res = a.request(Method::DELETE, &format!("/customers/{}", ada), None, &[])?;
+    assert!(res.status.is_success(), "{}", res.body);
+    assert_eq!(a.request(Method::GET, &format!("/messages/{}", here), None, &[])?.status, 404);
+    assert_eq!(b.request(Method::GET, &format!("/messages/{}", there), None, &[])?.status, 404, "the child in partition 1 went too");
+
     // No hex holds a partitioned lattice whole: a lattice backup is refused, partition by partition instead.
     let res = a.request(Method::POST, "/backup", None, &[])?;
     assert_eq!(res.status, 503, "{}", res.body);

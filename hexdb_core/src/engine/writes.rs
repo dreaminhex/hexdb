@@ -1270,6 +1270,15 @@ impl HexDBEngine {
             }
         }
 
+        // On a split lattice, a delete of documents with linked children runs as a transaction
+        // across every partition (see `deletes::commit_linked_delete`). A participant's own
+        // part, and a transaction being applied, aren't diverted again.
+        if process && !super::deletes::cascade_planned() && super::prepared::applying().is_none() && self.linked_delete(&items) {
+            if trailer.is_some() {
+                return Err(EngineError::Conflict("cross_partition: an Idempotency-Key on a delete of documents with linked children isn't available on a split lattice yet; nothing was written.".into()).into());
+            }
+            return Box::pin(self.commit_linked_delete(items, checks)).await;
+        }
         let mut items = items;
         let mut seen_children = HashSet::new();
         if process {
@@ -1365,6 +1374,11 @@ impl HexDBEngine {
             }
             // A child written since this delete's cascade was planned: plan it again.
             if process && self.children_appeared(&items, &seen_children) {
+                return Ok(None);
+            }
+            // A partition preparing its part of a linked delete: a child it wasn't shown
+            // means the delete must be planned again (it votes no).
+            if !replicated && self.prepared_children_appeared(&items) {
                 return Ok(None);
             }
 

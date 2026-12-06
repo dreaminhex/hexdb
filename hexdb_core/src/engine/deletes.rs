@@ -62,8 +62,9 @@ pub const TRASHED_DOCUMENT: &str = "document";
 
 const DAY_MILLIS: i64 = 86_400_000;
 
-/// What a delete was, for its history record (set by the code that deletes).
-#[derive(Debug, Clone, Default)]
+/// What a delete was, for its history record (set by the code that deletes). It travels
+/// with a linked delete's prepare to every partition (see `commit_linked_delete`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeleteContext {
     /// delete (by ID), filter, transaction, folder; empty: delete.
     pub kind: String,
@@ -73,11 +74,25 @@ pub struct DeleteContext {
     pub batch: Option<Ulid>,
     /// Refuse the commit unless exactly this many documents and files go.
     pub expect: Option<usize>,
+    /// Who deletes, when it isn't this hex's caller (a partition preparing its part).
+    #[serde(default)]
+    pub by: Option<String>,
 }
 
 tokio::task_local! {
     static CONTEXT: DeleteContext;
     static RESTORING: ();
+    /// A participant preparing its part of a linked delete: the coordinator planned the
+    /// cascade across partitions, so it isn't planned again here.
+    static CASCADE_PLANNED: ();
+}
+
+pub(crate) async fn with_cascade_planned<F: Future>(f: F) -> F::Output {
+    CASCADE_PLANNED.scope((), f).await
+}
+
+pub(crate) fn cascade_planned() -> bool {
+    CASCADE_PLANNED.try_with(|_| ()).is_ok()
 }
 
 /// Run `f` with `context` describing the deletes it commits.
@@ -231,6 +246,9 @@ pub struct CascadePlan {
     seen: HashSet<DocKey>,
     #[serde(skip)]
     detaches: Vec<(Document, u64, String)>,
+    /// On a split lattice: the children each other partition showed, per partition.
+    #[serde(skip)]
+    remote_seen: HashMap<u32, HashSet<DocKey>>,
 }
 
 impl CascadePlan {
@@ -250,11 +268,15 @@ impl HexDBEngine {
     /// documents the same commit writes (a child written and cascaded in one
     /// request is refused). Fails if the caller may not change a document the
     /// delete would reach, or if it would remove more than MAX_DELETE.
-    pub(crate) async fn plan_cascade(&self, roots: &[DocKey], written: &HashSet<DocKey>) -> Result<CascadePlan> {
-        // On a split lattice, children can be in any partition and this one only sees its own:
-        // a cascade, detach or restrict would miss the others. Refused before anything is
-        // written until cross-partition transactions (design/partitioning-stage-3.md).
-        if !self.partition_map().is_single() {
+    ///
+    /// On a split lattice children can be in any partition, so `net` asks every other
+    /// partition for them too. Without it (a transaction's own delete, prepared in one
+    /// partition), a linked delete there is refused.
+    pub(crate) async fn plan_cascade(&self, roots: &[DocKey], written: &HashSet<DocKey>, net: Option<&dyn super::coordinator::Participants>) -> Result<CascadePlan> {
+        let map = self.partition_map();
+        let me = self.my_partition().unwrap_or(0);
+        let others: Vec<u32> = if map.is_single() { Vec::new() } else { map.partitions.iter().map(|p| p.id).filter(|p| *p != me).collect() };
+        if !map.is_single() && net.is_none() {
             if let Some(root) = roots.iter().find(|k| !self.child_links(&k.tessellation).is_empty()) {
                 return Err(EngineError::Conflict(format!(
                     "cross_partition: documents in '{}' have linked children, which can be in any partition of a split lattice; deleting them isn't available yet. Nothing was written.",
@@ -282,7 +304,18 @@ impl HexDBEngine {
                 if let (_, Some(listed)) = self.prepare_filter(&link.tessellation, &filter) {
                     plan.seen.extend(listed.candidates.iter().map(|id| DocKey::new(&link.tessellation, *id)));
                 }
-                for child in self.matching_documents(&link.tessellation, &filter).await? {
+                // This partition's children, then every other partition's, with their versions.
+                let mut found: Vec<(Document, Option<u64>)> = self.matching_documents(&link.tessellation, &filter).await?.into_iter().map(|d| (d, None)).collect();
+                if let Some(net) = net {
+                    for partition in &others {
+                        let source = json!({ link.field.as_str(): parent.id.to_string() });
+                        for (doc, seq) in net.matching(*partition, &link.tessellation, source, MAX_DELETE + 1).await? {
+                            plan.remote_seen.entry(*partition).or_default().insert(DocKey::new(&link.tessellation, doc.id));
+                            found.push((doc, Some(seq)));
+                        }
+                    }
+                }
+                for (child, known) in found {
                     let key = DocKey::new(&link.tessellation, child.id);
                     if going.contains(&key) {
                         continue;
@@ -298,7 +331,10 @@ impl HexDBEngine {
                                 .into());
                             }
                             self.check_may_change(&link.tessellation, &child, "delete")?;
-                            let (_, seq) = self.read_latest(&key).await?;
+                            let seq = match known {
+                                Some(seq) => seq,
+                                None => self.read_latest(&key).await?.1,
+                            };
                             going.insert(key.clone());
                             detach.remove(&key);
                             *plan.deleted.entry(link.tessellation.clone()).or_default() += 1;
@@ -320,7 +356,10 @@ impl HexDBEngine {
                                 continue;
                             }
                             self.check_may_change(&link.tessellation, &child, "change")?;
-                            let (_, seq) = self.read_latest(&key).await?;
+                            let seq = match known {
+                                Some(seq) => seq,
+                                None => self.read_latest(&key).await?.1,
+                            };
                             detach.insert(key, (child, seq, link.field.clone()));
                         }
                     }
@@ -364,6 +403,9 @@ impl HexDBEngine {
     /// Inside a commit: add what cascades from the deletes in `items`, or
     /// refuse the commit if a restricting child would be left behind.
     async fn cascade_deletes(&self, items: &mut Vec<BatchItem>) -> Result<(Vec<Value>, HashSet<DocKey>)> {
+        if cascade_planned() {
+            return Ok((Vec::new(), HashSet::new()));
+        }
         let roots: Vec<DocKey> = items
             .iter()
             .filter(|i| matches!(i.op, WalOp::Delete { .. }) && self.tessellation_info(&i.key.tessellation).is_some_and(|t| t.is_user_data()))
@@ -373,7 +415,7 @@ impl HexDBEngine {
             return Ok((Vec::new(), HashSet::new()));
         }
         let written: HashSet<DocKey> = items.iter().filter(|i| matches!(i.op, WalOp::Put(_))).map(|i| i.key.clone()).collect();
-        let mut plan = self.plan_cascade(&roots, &written).await?;
+        let mut plan = self.plan_cascade(&roots, &written, None).await?;
         if !plan.blocked.is_empty() {
             return Err(blocked_error(&plan).into());
         }
@@ -401,6 +443,126 @@ impl HexDBEngine {
         self.run_before_triggers(&mut added).await?;
         items.extend(added);
         Ok((detached, seen))
+    }
+}
+
+impl HexDBEngine {
+    /// On a split lattice: whether `items` delete a user document whose tessellation has
+    /// linked children (see `commit_linked_delete`).
+    pub(crate) fn linked_delete(&self, items: &[BatchItem]) -> bool {
+        !self.partition_map().is_single()
+            && items.iter().any(|i| matches!(i.op, WalOp::Delete { .. }) && self.tessellation_info(&i.key.tessellation).is_some_and(|t| t.is_user_data()) && !self.child_links(&i.key.tessellation).is_empty())
+    }
+
+    /// On a split lattice, a delete of documents with linked children (design/partitioning-
+    /// stage-3.md, step 5). The cascade is planned by asking every partition for children,
+    /// and committed as one transaction across every partition, each of which:
+    /// - checks under its commit lock that its link indexes list no child it wasn't shown
+    ///   (`prepared_children_appeared`), voting no otherwise so the delete is planned again;
+    /// - holds the deleted parents until the decision, so a write linking to one waits.
+    ///
+    /// All partitions write their part of the history under one batch ID.
+    pub(crate) async fn commit_linked_delete(&self, items: Vec<BatchItem>, checks: &[(DocKey, u64)]) -> Result<Option<u64>> {
+        use super::coordinator::{Cascade, LatticeParticipants, Part};
+        let net = LatticeParticipants(self);
+        let map = self.partition_map();
+        let me = self.my_partition().unwrap_or(0);
+        let mut ctx = context();
+        ctx.batch.get_or_insert_with(Ulid::generate);
+        if ctx.by.is_none() {
+            ctx.by = Some(caller_login());
+        }
+        let expect = ctx.expect.take();
+
+        let roots: Vec<DocKey> = items
+            .iter()
+            .filter(|i| matches!(i.op, WalOp::Delete { .. }) && self.tessellation_info(&i.key.tessellation).is_some_and(|t| t.is_user_data()))
+            .map(|i| i.key.clone())
+            .collect();
+        let written: HashSet<DocKey> = items.iter().filter(|i| matches!(i.op, WalOp::Put(_))).map(|i| i.key.clone()).collect();
+        let mut plan = self.plan_cascade(&roots, &written, Some(&net)).await?;
+        if !plan.blocked.is_empty() {
+            return Err(blocked_error(&plan).into());
+        }
+        if let Some(expect) = expect {
+            check_expected(expect, plan.total())?;
+        }
+        let mut items = items;
+        let mut added = Vec::new();
+        for (key, seq) in std::mem::take(&mut plan.deletes) {
+            let op = WalOp::Delete { tessellation: key.tessellation.clone(), id: key.id };
+            added.push(BatchItem { key, op, expected_seq: Some(seq) });
+        }
+        for (mut doc, seq, field) in std::mem::take(&mut plan.detaches) {
+            let key = DocKey::new(&doc.tessellation, doc.id);
+            if let Some(existing) = items.iter_mut().find(|i| i.key == key) {
+                if let WalOp::Put(written) = &mut existing.op {
+                    set_null(written, &field);
+                }
+                continue;
+            }
+            set_null(&mut doc, &field);
+            added.push(BatchItem { key, op: WalOp::Put(doc), expected_seq: Some(seq) });
+        }
+        self.run_before_triggers(&mut added).await?;
+        items.extend(added);
+
+        // Every partition takes part: each holds the deleted parents that have children.
+        let parents: Vec<DocKey> = items.iter().filter(|i| matches!(i.op, WalOp::Delete { .. }) && !self.child_links(&i.key.tessellation).is_empty()).map(|i| i.key.clone()).collect();
+        let first = items.first().map(|i| i.key.clone());
+        let mut parts: BTreeMap<u32, Part> = map
+            .partitions
+            .iter()
+            .map(|p| (p.id, Part { items: Vec::new(), reads: Vec::new(), cascade: Some(Cascade { parents: parents.clone(), seen: Vec::new() }) }))
+            .collect();
+        let part = |parts: &mut BTreeMap<u32, Part>, key: &DocKey| -> u32 {
+            let partition = map.partition_of(&key.tessellation, key.id);
+            parts.entry(partition).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new(), cascade: Some(Cascade { parents: parents.clone(), seen: Vec::new() }) });
+            partition
+        };
+        for item in items {
+            let partition = part(&mut parts, &item.key);
+            parts.get_mut(&partition).unwrap().items.push(item);
+        }
+        for (key, seq) in checks {
+            let partition = part(&mut parts, key);
+            parts.get_mut(&partition).unwrap().reads.push((key.clone(), *seq));
+        }
+        // The children each partition showed: its own check compares its indexes with these.
+        let mut shown = std::mem::take(&mut plan.remote_seen);
+        shown.entry(me).or_default().extend(std::mem::take(&mut plan.seen));
+        for (partition, keys) in shown {
+            if let Some(cascade) = parts.get_mut(&partition).and_then(|p| p.cascade.as_mut()) {
+                cascade.seen.extend(keys);
+            }
+        }
+        let versions = with_delete_context(ctx, self.coordinate(me, parts, &net, None)).await?;
+        Ok(versions.map(|v| first.and_then(|k| v.get(&k).copied()).unwrap_or(0)))
+    }
+
+    /// Under the commit lock, for the prepared record of a linked delete: true if this
+    /// partition's link indexes list a child of a deleted parent that the coordinator
+    /// wasn't shown (written since it planned). The partition then votes no, and the
+    /// delete is planned again with it.
+    pub(crate) fn prepared_children_appeared(&self, items: &[BatchItem]) -> bool {
+        for item in items.iter().filter(|i| i.key.tessellation == super::prepared::TX_PREPARED_TESSELLATION) {
+            let WalOp::Put(doc) = &item.op else { continue };
+            let Ok(record) = super::prepared::PreparedRecord::from_document(doc) else { continue };
+            if record.parents.is_empty() {
+                continue;
+            }
+            let mut deletes: Vec<BatchItem> = record
+                .parents
+                .iter()
+                .map(|(t, id)| BatchItem { key: DocKey::new(t, *id), op: WalOp::Delete { tessellation: t.clone(), id: *id }, expected_seq: None })
+                .collect();
+            deletes.extend(record.batch());
+            let seen: HashSet<DocKey> = record.seen.iter().map(|(t, id)| DocKey::new(t, *id)).collect();
+            if self.children_appeared(&deletes, &seen) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -494,10 +656,10 @@ impl HexDBEngine {
         let parsed = Filter::parse(if filter.is_null() { &Value::Null } else { filter })?;
         let mut hidden = self.sealed_paths(tess);
         hidden.extend(self.tokenized_fields(tess).into_iter().map(|(path, _)| path));
-        let context = DeleteContext { kind: "filter".into(), filter: Some(redact_filter(filter, &hidden)), batch: Some(Ulid::generate()), expect: options.expect };
+        let context = DeleteContext { kind: "filter".into(), filter: Some(redact_filter(filter, &hidden)), batch: Some(Ulid::generate()), expect: options.expect, by: None };
         if options.dry_run {
             let (roots, matched) = self.delete_roots(tess, &parsed).await?;
-            let plan = self.plan_cascade(&roots.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), &HashSet::new()).await?;
+            let plan = self.plan_cascade(&roots.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), &HashSet::new(), Some(&super::coordinator::LatticeParticipants(self))).await?;
             return Ok(super::writes::Outcome { value: summary(None, true, matched, plan, true), replayed: false });
         }
         let batch = context.batch.map(|b| b.to_string());
@@ -525,11 +687,11 @@ impl HexDBEngine {
             .into());
         }
         let filter = if recursive { json!({ "path": { "$startsWith": folder } }) } else { json!({ "path": folder }) };
-        let context = DeleteContext { kind: "folder".into(), filter: Some(json!({ "folder": folder, "recursive": recursive })), batch: Some(Ulid::generate()), expect: options.expect };
+        let context = DeleteContext { kind: "folder".into(), filter: Some(json!({ "folder": folder, "recursive": recursive })), batch: Some(Ulid::generate()), expect: options.expect, by: None };
         let summary_filter = Filter::parse(&filter)?;
         if options.dry_run {
             let (roots, matched) = self.delete_roots(tess, &summary_filter).await?;
-            let plan = self.plan_cascade(&roots.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), &HashSet::new()).await?;
+            let plan = self.plan_cascade(&roots.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), &HashSet::new(), Some(&super::coordinator::LatticeParticipants(self))).await?;
             return Ok(super::writes::Outcome { value: summary(None, true, matched, plan, true), replayed: false });
         }
         let batch = context.batch.map(|b| b.to_string());
@@ -545,7 +707,7 @@ impl HexDBEngine {
     async fn plan_delete_where(&self, tess: &str, filter: &Filter, options: DeleteOptions, batch: Option<String>) -> Result<(Vec<BatchItem>, DeleteSummary)> {
         let (roots, matched) = self.delete_roots(tess, filter).await?;
         let keys: Vec<DocKey> = roots.iter().map(|(k, _)| k.clone()).collect();
-        let plan = self.plan_cascade(&keys, &HashSet::new()).await?;
+        let plan = self.plan_cascade(&keys, &HashSet::new(), Some(&super::coordinator::LatticeParticipants(self))).await?;
         if !plan.blocked.is_empty() {
             return Err(blocked_error(&plan).into());
         }
@@ -966,7 +1128,7 @@ fn set_null(doc: &mut Document, field: &str) {
 }
 
 /// A (possibly dotted) field of a JSON object.
-fn get_path<'a>(json: &'a Value, field: &str) -> Option<&'a Value> {
+pub(crate) fn get_path<'a>(json: &'a Value, field: &str) -> Option<&'a Value> {
     field.split('.').try_fold(json, |node, part| node.get(part))
 }
 
@@ -1004,7 +1166,7 @@ impl HexDBEngine {
         let ctx = context();
         let batch = ctx.batch.unwrap_or_else(Ulid::generate);
         let now = jiff::Timestamp::now().as_millisecond();
-        let (at, by) = (now_text(), caller_login());
+        let (at, by) = (now_text(), ctx.by.clone().unwrap_or_else(caller_login));
         let trash_days = self.config.storage.trash_days as i64;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut files = Vec::new();
@@ -1487,9 +1649,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A partition's part of a linked delete on a split lattice: it votes no if its index
+    /// lists a child it wasn't shown, and holds the parent so a new child waits.
+    #[tokio::test]
+    async fn a_partition_preparing_a_linked_delete_checks_and_holds_children() {
+        use crate::engine::coordinator::Cascade;
+        let (engine, dir) = crate::engine::test_engine().await;
+        engine.create_tessellation("customers", "user").unwrap();
+        link(&engine, "messages", json!({ "customer_id": { "type": "string", "nullable": true, "parent": { "tessellation": "customers", "on_delete": "cascade" } } })).await;
+        let ada = engine.insert_json("customers", json!({ "name": "Ada" }), None).await.unwrap().id;
+        let first = engine.insert_json("messages", json!({ "customer_id": ada.to_string() }), None).await.unwrap().id;
+        let cascade = |seen: Vec<DocKey>| Cascade { parents: vec![DocKey::new("customers", ada)], seen };
+
+        // A child the coordinator wasn't shown: this partition votes no.
+        assert!(!engine.prepare_local_with(ulid::Ulid::generate(), 0, vec![], &[], Some(&cascade(vec![]))).await.unwrap());
+        // Shown: it votes yes and holds the parent, so a new child naming it waits.
+        let tx = ulid::Ulid::generate();
+        assert!(engine.prepare_local_with(tx, 0, vec![], &[], Some(&cascade(vec![DocKey::new("messages", first)]))).await.unwrap());
+        engine.prepared.set_wait(std::time::Duration::from_millis(200));
+        let held = engine.insert_json("messages", json!({ "customer_id": ada.to_string() }), None).await.unwrap_err();
+        assert!(format!("{:#}", held).contains("prepared"), "{:#}", held);
+        // A message without that parent doesn't wait.
+        engine.insert_json("messages", json!({ "customer_id": null }), None).await.unwrap();
+        engine.finish_prepared(tx, false).await.unwrap();
+        engine.insert_json("messages", json!({ "customer_id": ada.to_string() }), None).await.unwrap();
+        engine.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// On a split lattice, children and parents can be in any partition, and a hex only
-    /// sees its own: deletes with linked children, and enforced links to a parent in
-    /// another partition, are refused before anything is written (until stage 3).
+    /// sees its own: a delete with linked children asks every partition (refused untouched
+    /// when one can't be reached), and an enforced link to a parent in another partition is
+    /// refused before anything is written.
     #[tokio::test]
     async fn split_lattices_refuse_links_across_partitions() {
         use crate::partitioning::{Partition, PartitionMap};
@@ -1506,9 +1697,10 @@ mod tests {
         let map = engine.partition_map();
         let conflict = |e: &anyhow::Error| matches!(kind(e), Some(EngineError::Conflict(m)) if m.starts_with("cross_partition"));
 
-        // A parent with linked children: refused, and still there.
+        // A parent with linked children: its delete asks every partition, and partition 1
+        // has no Overseer here, so it's refused untouched.
         let refused = engine.delete_document("customers", &ada.to_string(), None).await.unwrap_err();
-        assert!(conflict(&refused), "{:#}", refused);
+        assert!(matches!(kind(&refused), Some(EngineError::PartitionUnavailable(_))), "{:#}", refused);
         assert!(exists(&engine, "customers", &ada).await);
         // A tessellation without children deletes as usual.
         let note = engine.insert_json("notes", json!({ "text": "x" }), None).await.unwrap().id;
