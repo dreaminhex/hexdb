@@ -49,7 +49,7 @@ A survey of the code found five assumptions that stage 2 breaks. Each would lose
 - **Cascading deletes and enforced parent links** whose documents fall in different partitions are refused (`cross_partition`) in stage 2, before anything is written. A child and its parent rarely share a partition (their IDs hash independently), so in practice a multi-partition lattice can't use enforced links until stage 3. See "Decisions needed".
 - **Transactions** compute the partition of every operation up front. If they span more than one, the transaction is refused with 409 `cross_partition` and nothing is written. `DeleteWhere` operations can't be placed up front, so they're refused on a multi-partition lattice.
 - **Unique indexes:** creating one is refused on a multi-partition lattice, and so is turning partitioning on with one. Upserts keyed by a unique index go with them. They come back in stage 3 with reservation documents.
-- **Queues** live in the partition their name hashes to. Queue calls route there, and dead-lettering to a queue in another partition is refused until stage 3.
+- **Queues** (as built): every queue's messages are system documents (`_queue_<name>`) of partition 0, and queue calls route there, so a queue and its dead-letter queue are always in one partition. Spreading queues over partitions by name was the first plan; it's left for later, since it would need cross-partition dead-lettering (stage 3, step 7).
 
 ### Reads
 

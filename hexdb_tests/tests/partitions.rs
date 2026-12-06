@@ -366,6 +366,23 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     assert_eq!(res.status, 409, "{}", res.body);
     assert_eq!(b.request(Method::GET, &format!("/invoices/{}", invoice), None, &[])?.status, 200);
 
+    // Queues are partition 0's, whichever hex is asked: a message used through partition 1's
+    // hex goes to its dead-letter queue in one commit there.
+    for queue in [json!({ "name": "dead" }), json!({ "name": "jobs", "max_receives": 1, "dead_letter": "dead" })] {
+        let res = b.request(Method::POST, "/queues", Some(&queue), &[])?;
+        assert_eq!(res.status, 201, "{}", res.body);
+    }
+    let res = b.request(Method::POST, "/queues/jobs/messages", Some(&json!({ "messages": [{ "body": "once" }] })), &[])?;
+    assert!(res.status.is_success(), "{}", res.body);
+    let got = b.request(Method::POST, "/queues/jobs/receive", Some(&json!({})), &[])?.body;
+    let receipt = got["messages"][0]["receipt"].clone();
+    assert!(receipt.is_string(), "{}", got);
+    assert_eq!(b.request(Method::POST, "/queues/jobs/nack", Some(&json!({ "receipts": [receipt] })), &[])?.body["released"], 1);
+    let again = a.request(Method::POST, "/queues/jobs/receive", Some(&json!({})), &[])?.body;
+    assert!(again["messages"].as_array().is_some_and(Vec::is_empty), "received once already: {}", again);
+    let dead = b.request(Method::POST, "/queues/dead/receive", Some(&json!({ "wait_seconds": 5 })), &[])?.body;
+    assert_eq!(dead["messages"][0]["body"], "once", "{}", dead);
+
     // No hex holds a partitioned lattice whole: a lattice backup is refused, partition by partition instead.
     let res = a.request(Method::POST, "/backup", None, &[])?;
     assert_eq!(res.status, 503, "{}", res.body);
