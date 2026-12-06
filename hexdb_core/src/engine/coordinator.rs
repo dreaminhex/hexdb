@@ -356,6 +356,15 @@ struct TxCall {
     /// `deletes::foreign_parents`), so this partition doesn't refuse them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     parents_held: bool,
+    /// A restore's prepare: documents go back as they were stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restoring: bool,
+    /// A prepare as the files subsystem (a restore or purge of the trash).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    internal: bool,
+    /// A question about the delete history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<super::deletes::HistoryCall>,
 }
 
 /// The answer to a `TxCall`. Sent with 200 even for a refusal, so the refusal (a schema
@@ -373,6 +382,9 @@ struct TxAnswer {
     /// A read or a match: each document (None if it doesn't exist) and its version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     documents: Vec<(Option<Document>, u64)>,
+    /// The answer to a question about the delete history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<Value>,
     /// (kind, message).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<(String, String)>,
@@ -418,7 +430,7 @@ fn error_from_wire(kind: &str, message: String) -> anyhow::Error {
 
 impl HexDBEngine {
     /// Answer a lattice call about a transaction (`path`: `/lattice/tx/prepare`, `/finish`,
-    /// `/decision`, `/read` or `/match`), already authenticated as coming from a hex of this lattice and
+    /// `/decision`, `/read`, `/match` or `/history`), already authenticated as coming from a hex of this lattice and
     /// reaching an Overseer.
     pub async fn answer_tx_call(&self, path: &str, body: &[u8]) -> Value {
         let answer = match self.tx_call(path, body).await {
@@ -440,14 +452,28 @@ impl HexDBEngine {
                 let reads: Vec<(DocKey, u64)> = call.reads.into_iter().map(|(t, id, v)| (DocKey::new(&t, id), v)).collect();
                 let keys = |list: Vec<(String, Ulid)>| list.into_iter().map(|(t, id)| DocKey::new(&t, id)).collect();
                 let cascade = call.cascade.map(|(parents, seen)| Cascade { parents: keys(parents), seen: keys(seen) });
-                let prepare = self.prepare_local_with(call.tx, call.coordinator, items, &reads, cascade.as_ref());
+                let prepare = Box::pin(self.prepare_local_with(call.tx, call.coordinator, items, &reads, cascade.as_ref()));
                 let prepare = async {
                     match call.context {
                         Some(context) => super::deletes::with_delete_context(context, prepare).await,
                         None => prepare.await,
                     }
                 };
-                let vote = if call.parents_held { super::deletes::with_parents_held(prepare).await? } else { prepare.await? };
+                let prepare = async {
+                    if call.parents_held {
+                        super::deletes::with_parents_held(prepare).await
+                    } else {
+                        prepare.await
+                    }
+                };
+                let prepare = async {
+                    if call.restoring {
+                        super::deletes::with_restoring(prepare).await
+                    } else {
+                        prepare.await
+                    }
+                };
+                let vote = if call.internal { crate::files::as_internal(prepare).await? } else { prepare.await? };
                 Ok(TxAnswer { vote: Some(vote), ..Default::default() })
             }
             "finish" => {
@@ -467,6 +493,10 @@ impl HexDBEngine {
                 Ok(TxAnswer { documents, ..Default::default() })
             }
             "decision" => Ok(TxAnswer { decided: self.tx_decision(call.tx).await?, ..Default::default() }),
+            "history" => {
+                let question = call.history.ok_or_else(|| EngineError::Invalid("A history call names its question.".into()))?;
+                Ok(TxAnswer { history: Some(Box::pin(self.answer_history(question)).await?), ..Default::default() })
+            }
             other => Err(EngineError::NotFound(format!("No transaction call '{}'.", other)).into()),
         }
     }
@@ -530,8 +560,17 @@ impl LatticeParticipants<'_> {
         }
     }
 
+    /// A question about the delete history to `partition` (see `HexDBEngine::answer_history`).
+    pub(crate) async fn history(&self, partition: u32, question: super::deletes::HistoryCall) -> Result<Value> {
+        if self.is_mine(partition) {
+            return Box::pin(self.0.answer_history(question)).await;
+        }
+        let call = TxCall { history: Some(question), ..Self::base(partition, Ulid::nil()) };
+        Ok(self.call("/lattice/tx/history", &call).await?.history.unwrap_or(Value::Null))
+    }
+
     fn base(partition: u32, tx: Ulid) -> TxCall {
-        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None, parents_held: false }
+        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None, parents_held: false, restoring: false, internal: false, history: None }
     }
 }
 
@@ -549,6 +588,8 @@ impl Participants for LatticeParticipants<'_> {
             cascade: cascade.map(|c| (pairs(c.parents), pairs(c.seen))),
             context: Some(super::deletes::current_context()),
             parents_held: super::deletes::parents_held(),
+            restoring: super::deletes::is_restoring(),
+            internal: crate::files::is_internal(),
             ..Self::base(partition, tx)
         };
         self.call("/lattice/tx/prepare", &call).await?.vote.ok_or_else(|| anyhow!("partition {} answered a prepare without a vote", partition))

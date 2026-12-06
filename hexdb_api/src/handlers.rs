@@ -1629,10 +1629,9 @@ pub async fn get_delete(Path(batch): Path<String>, State(engine): Engine, Auth(p
         return Err(missing());
     }
     let trashed: Vec<Value> = engine
-        .trashed_in_batch(&batch)
+        .trashed_documents(&batch)
         .await?
         .iter()
-        .filter_map(HexDBEngine::trashed_document)
         .map(|d| json!({ "tessellation": d.tessellation, "id": d.id.to_string() }))
         .collect();
     body["in_trash"] = json!(trashed);

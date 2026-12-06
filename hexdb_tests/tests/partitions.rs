@@ -275,6 +275,24 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     assert_eq!(a.request(Method::GET, &format!("/messages/{}", here), None, &[])?.status, 404);
     assert_eq!(b.request(Method::GET, &format!("/messages/{}", there), None, &[])?.status, 404, "the child in partition 1 went too");
 
+    // Its history is one batch, merged from both partitions, and restoring it puts back
+    // what both deleted, together.
+    let res = b.request(Method::GET, "/deletes?limit=1", None, &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    let batch = res.body["batches"][0]["batch"].as_str().unwrap_or_default().to_string();
+    assert_eq!(res.body["batches"][0]["counts"]["messages"], 2, "{}", res.body);
+    assert_eq!(res.body["batches"][0]["counts"]["customers"], 1, "{}", res.body);
+    let res = b.request(Method::GET, &format!("/deletes/{}", batch), None, &[])?;
+    assert_eq!(res.body["in_trash"].as_array().map_or(0, Vec::len), 3, "{}", res.body);
+    let res = b.request(Method::POST, &format!("/deletes/{}/restore", batch), None, &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(res.body["restored"]["messages"], 2, "{}", res.body);
+    assert_eq!(a.request(Method::GET, &format!("/customers/{}", ada), None, &[])?.status, 200);
+    assert_eq!(a.request(Method::GET, &format!("/messages/{}", here), None, &[])?.status, 200);
+    assert_eq!(b.request(Method::GET, &format!("/messages/{}", there), None, &[])?.status, 200);
+    let res = a.request(Method::POST, &format!("/deletes/{}/restore", batch), None, &[])?;
+    assert_eq!(res.status, 409, "restored once: {}", res.body);
+
     // An enforced link from partition 1 to a parent in partition 0: a two-phase write that
     // holds the parent there. A parent that doesn't exist is refused.
     let grace = a.request(Method::POST, "/customers", Some(&json!({ "name": "Grace" })), &[])?.body["id"].as_str().unwrap_or_default().to_string();

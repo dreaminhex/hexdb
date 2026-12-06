@@ -358,7 +358,7 @@ pub struct Revocation {
     pub expires_at: i64,
 }
 
-/// `POST /lattice/tx/prepare`, `/lattice/tx/finish`, `/lattice/tx/decision`, `/lattice/tx/read`, `/lattice/tx/match`: a transaction
+/// `POST /lattice/tx/prepare`, `/lattice/tx/finish`, `/lattice/tx/decision`, `/lattice/tx/read`, `/lattice/tx/match`, `/lattice/tx/history`: a transaction
 /// across partitions, between partitions' Overseers (see hexdb_core's engine::coordinator).
 /// Refusals come back in the answer, under the lattice signature.
 pub async fn tx_call(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {

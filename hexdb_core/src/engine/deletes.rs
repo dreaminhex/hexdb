@@ -98,6 +98,11 @@ pub(crate) fn parents_held() -> bool {
     PARENTS_HELD.try_with(|_| ()).is_ok()
 }
 
+/// Run `f` as a restore (documents go back as they were stored).
+pub(crate) async fn with_restoring<F: Future>(f: F) -> F::Output {
+    RESTORING.scope((), f).await
+}
+
 pub(crate) async fn with_cascade_planned<F: Future>(f: F) -> F::Output {
     CASCADE_PLANNED.scope((), f).await
 }
@@ -867,8 +872,247 @@ fn summary(batch: Option<String>, dry_run: bool, matched: usize, plan: CascadePl
     }
 }
 
+/// The filter a `GET /deletes` query makes (its limit and offset aside).
+fn deletes_filter(query: &DeletesQuery) -> Result<Filter> {
+    let mut conditions = Map::new();
+    if let Some(by) = query.by.as_deref().filter(|s| !s.is_empty()) {
+        conditions.insert("by".into(), json!(by));
+    }
+    if let Some(kind) = query.kind.as_deref().filter(|s| !s.is_empty()) {
+        conditions.insert("kind".into(), json!(kind));
+    }
+    if let Some(tess) = query.tessellation.as_deref().filter(|s| !s.is_empty()) {
+        conditions.insert(format!("counts.{}", tess), json!({ "$exists": true }));
+    }
+    let mut time = Map::new();
+    if let Some(since) = query.since {
+        time.insert("$gte".into(), json!(since));
+    }
+    if let Some(until) = query.until {
+        time.insert("$lt".into(), json!(until));
+    }
+    if !time.is_empty() {
+        conditions.insert("time".into(), Value::Object(time));
+    }
+    Filter::parse(&Value::Object(conditions))
+}
+
+/// Merge a partition's record of a batch into another's: counts, restored counts and
+/// purged sums, files and detached links together, the earliest time.
+fn merge_record(into: &mut Value, other: &Value) {
+    for field in ["counts", "restored"] {
+        let Some(theirs) = other.get(field).and_then(Value::as_object) else { continue };
+        if !into.get(field).is_some_and(Value::is_object) {
+            into[field] = json!({});
+        }
+        if let Some(mine) = into[field].as_object_mut() {
+            for (key, n) in theirs {
+                let sum = mine.get(key).and_then(Value::as_u64).unwrap_or(0) + n.as_u64().unwrap_or(0);
+                mine.insert(key.clone(), json!(sum));
+            }
+        }
+    }
+    for field in ["files", "detached"] {
+        let theirs = other.get(field).and_then(Value::as_array).cloned().unwrap_or_default();
+        if theirs.is_empty() {
+            continue;
+        }
+        if !into.get(field).is_some_and(Value::is_array) {
+            into[field] = json!([]);
+        }
+        if let Some(mine) = into[field].as_array_mut() {
+            mine.extend(theirs);
+        }
+    }
+    if let Some(n) = other.get("purged").and_then(Value::as_u64) {
+        into["purged"] = json!(into.get("purged").and_then(Value::as_u64).unwrap_or(0) + n);
+    }
+    for field in ["restored_at", "restored_by", "purged_at", "purged_by"] {
+        if into.get(field).is_none_or(Value::is_null) {
+            if let Some(value) = other.get(field).filter(|v| !v.is_null()) {
+                into[field] = value.clone();
+            }
+        }
+    }
+    if other.get("trashed") == Some(&json!(false)) {
+        into["trashed"] = json!(false);
+    }
+    if let (Some(mine), Some(theirs)) = (into.get("time").and_then(Value::as_i64), other.get("time").and_then(Value::as_i64)) {
+        into["time"] = json!(mine.min(theirs));
+    }
+}
+
+/// What one partition would write to restore or purge a delete batch: its items, the
+/// documents the caller's role must be allowed (true for files), and its part of the summary.
+pub(crate) struct HistoryPlan {
+    pub items: Vec<BatchItem>,
+    pub checks: Vec<(Document, bool)>,
+    pub summary: RestoreSummary,
+    pub purged: usize,
+}
+
+/// A question about the delete history to one partition (see `HexDBEngine::answer_history`).
+/// Each partition keeps the history of what it deleted; a batch across partitions has a
+/// record in each.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum HistoryCall {
+    /// (batch ID, time) of every batch matching the query, its limit and offset aside.
+    List { query: DeletesQuery },
+    /// The records of these batches, those this partition has.
+    Records { batches: Vec<String> },
+    /// The documents of a batch still in this partition's trash.
+    Trash { batch: String },
+    /// What restoring (or purging) a batch would write here, for `by`.
+    Plan { batch: String, by: String, purge: bool },
+}
+
+#[derive(Serialize, Deserialize)]
+struct PlanWire {
+    items: Vec<super::prepared::PreparedItem>,
+    checks: Vec<(Document, bool)>,
+    summary: RestoreSummary,
+    purged: usize,
+}
+
+impl HexDBEngine {
+    /// Answer a question about this partition's delete history.
+    pub(crate) async fn answer_history(&self, call: HistoryCall) -> Result<Value> {
+        Ok(match call {
+            HistoryCall::List { query } => {
+                if !self.tessellation_exists(DELETES_TESSELLATION) {
+                    return Ok(json!([]));
+                }
+                let found = self.matching_documents(DELETES_TESSELLATION, &deletes_filter(&query)?).await?;
+                json!(found.iter().map(|d| (d.id.to_string(), d.data_json()["time"].as_i64().unwrap_or(0))).collect::<Vec<_>>())
+            }
+            HistoryCall::Records { batches } => {
+                let mut out = Vec::new();
+                for batch in &batches {
+                    if let Some(record) = self.local_delete_batch(batch).await? {
+                        out.push(batch_json(&record));
+                    }
+                }
+                json!(out)
+            }
+            HistoryCall::Trash { batch } => json!(self.trashed_in_batch(&batch).await?.iter().filter_map(Self::trashed_document).collect::<Vec<_>>()),
+            HistoryCall::Plan { batch, by, purge } => {
+                let plan = if purge { self.plan_purge(&batch, &by).await? } else { self.plan_restore(&batch, &by).await? };
+                match plan {
+                    None => Value::Null,
+                    Some(plan) => serde_json::to_value(PlanWire {
+                        items: plan.items.iter().map(super::prepared::PreparedItem::from_batch).collect::<Result<_>>()?,
+                        checks: plan.checks,
+                        summary: plan.summary,
+                        purged: plan.purged,
+                    })?,
+                }
+            }
+        })
+    }
+
+    /// Ask every partition (this hex's own directly) about the delete history.
+    async fn ask_history(&self, call: impl Fn() -> HistoryCall) -> Result<Vec<(u32, Value)>> {
+        let net = super::coordinator::LatticeParticipants(self);
+        let partitions: Vec<u32> = self.partition_map().partitions.iter().map(|p| p.id).collect();
+        let answers = futures::future::try_join_all(partitions.iter().map(|p| net.history(*p, call()))).await?;
+        Ok(partitions.into_iter().zip(answers).collect())
+    }
+
+    /// `delete_batches` on a split lattice: every partition's matching batch IDs, ordered
+    /// and paged here, then the page's records merged from every partition.
+    async fn delete_batches_across(&self, query: &DeletesQuery) -> Result<(Vec<Value>, usize)> {
+        let mut times: HashMap<String, i64> = HashMap::new();
+        for (_, answer) in self.ask_history(|| HistoryCall::List { query: query.clone() }).await? {
+            for (id, time) in serde_json::from_value::<Vec<(String, i64)>>(answer)? {
+                let earliest = times.entry(id).or_insert(time);
+                *earliest = (*earliest).min(time);
+            }
+        }
+        let total = times.len();
+        let mut ordered: Vec<(String, i64)> = times.into_iter().collect();
+        ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        let page: Vec<String> = ordered.into_iter().skip(query.offset.unwrap_or(0)).take(query.limit.unwrap_or(100).clamp(1, 1000)).map(|(id, _)| id).collect();
+        let mut records = self.batch_records(&page).await?;
+        Ok((page.iter().filter_map(|id| records.remove(id)).collect(), total))
+    }
+
+    /// The records of `batches` (canonical IDs) from every partition, merged per batch.
+    async fn batch_records(&self, batches: &[String]) -> Result<HashMap<String, Value>> {
+        let mut out: HashMap<String, Value> = HashMap::new();
+        if batches.is_empty() {
+            return Ok(out);
+        }
+        for (_, answer) in self.ask_history(|| HistoryCall::Records { batches: batches.to_vec() }).await? {
+            for record in serde_json::from_value::<Vec<Value>>(answer)? {
+                let Some(id) = record["batch"].as_str().map(str::to_string) else { continue };
+                match out.get_mut(&id) {
+                    Some(into) => merge_record(into, &record),
+                    None => {
+                        out.insert(id, record);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The documents of a batch still in the trash, from every partition.
+    pub async fn trashed_documents(&self, batch: &str) -> Result<Vec<Document>> {
+        if self.partition_map().is_single() {
+            return Ok(self.trashed_in_batch(batch).await?.iter().filter_map(Self::trashed_document).collect());
+        }
+        let mut out = Vec::new();
+        for (_, answer) in self.ask_history(|| HistoryCall::Trash { batch: batch.to_string() }).await? {
+            out.extend(serde_json::from_value::<Vec<Document>>(answer)?);
+        }
+        Ok(out)
+    }
+
+    /// Each partition's plan to restore or purge a batch, from those with a record of it.
+    async fn history_plans(&self, batch: &str, by: &str, purge: bool) -> Result<BTreeMap<u32, HistoryPlan>> {
+        let mut plans = BTreeMap::new();
+        if self.partition_map().is_single() {
+            let plan = if purge { self.plan_purge(batch, by).await? } else { self.plan_restore(batch, by).await? };
+            plans.extend(plan.map(|p| (self.my_partition().unwrap_or(0), p)));
+        } else {
+            for (partition, answer) in self.ask_history(|| HistoryCall::Plan { batch: batch.to_string(), by: by.to_string(), purge }).await? {
+                if answer.is_null() {
+                    continue;
+                }
+                let wire: PlanWire = serde_json::from_value(answer)?;
+                let items = wire.items.iter().map(super::prepared::PreparedItem::to_batch).collect();
+                plans.insert(partition, HistoryPlan { items, checks: wire.checks, summary: wire.summary, purged: wire.purged });
+            }
+        }
+        if plans.is_empty() {
+            return Err(EngineError::NotFound(format!("There's no delete batch {}.", batch)).into());
+        }
+        Ok(plans)
+    }
+
+    /// Commit the plans of a restore or purge: one commit on one partition; on a split
+    /// lattice one two-phase commit, which also holds enforced parents in partitions the
+    /// batch doesn't restore in. Ok(false) if a document changed since it was planned.
+    async fn commit_plans(&self, plans: BTreeMap<u32, HistoryPlan>) -> Result<bool> {
+        use super::coordinator::{LatticeParticipants, Part};
+        if self.partition_map().is_single() {
+            return self.commit(plans.into_values().flat_map(|p| p.items).collect()).await;
+        }
+        let net = LatticeParticipants(self);
+        let all: Vec<BatchItem> = plans.values().flat_map(|p| p.items.iter().cloned()).collect();
+        let foreign = self.foreign_parents(&all, &net).await?;
+        let mut parts: BTreeMap<u32, Part> = plans.into_iter().map(|(partition, plan)| (partition, Part { items: plan.items, reads: Vec::new(), cascade: None })).collect();
+        for (partition, reads) in foreign {
+            parts.entry(partition).or_insert_with(|| Part { items: Vec::new(), reads: Vec::new(), cascade: None }).reads.extend(reads);
+        }
+        let me = self.my_partition().unwrap_or(0);
+        Ok(with_parents_held(self.coordinate(me, parts, &net, None)).await?.is_some())
+    }
+}
+
 /// Filters for `GET /deletes`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeletesQuery {
     /// Who deleted.
     pub by: Option<String>,
@@ -895,36 +1139,20 @@ pub fn batch_json(record: &Document) -> Value {
 }
 
 impl HexDBEngine {
-    /// Delete batches, newest first, and how many match.
+    /// Delete batches, newest first, and how many match. On a split lattice, each batch is
+    /// merged from every partition it deleted in.
     pub async fn delete_batches(&self, query: &DeletesQuery) -> Result<(Vec<Value>, usize)> {
+        if !self.partition_map().is_single() {
+            return self.delete_batches_across(query).await;
+        }
         if !self.tessellation_exists(DELETES_TESSELLATION) {
             return Ok((Vec::new(), 0));
-        }
-        let mut conditions = Map::new();
-        if let Some(by) = query.by.as_deref().filter(|s| !s.is_empty()) {
-            conditions.insert("by".into(), json!(by));
-        }
-        if let Some(kind) = query.kind.as_deref().filter(|s| !s.is_empty()) {
-            conditions.insert("kind".into(), json!(kind));
-        }
-        if let Some(tess) = query.tessellation.as_deref().filter(|s| !s.is_empty()) {
-            conditions.insert(format!("counts.{}", tess), json!({ "$exists": true }));
-        }
-        let mut time = Map::new();
-        if let Some(since) = query.since {
-            time.insert("$gte".into(), json!(since));
-        }
-        if let Some(until) = query.until {
-            time.insert("$lt".into(), json!(until));
-        }
-        if !time.is_empty() {
-            conditions.insert("time".into(), Value::Object(time));
         }
         let page = self
             .query_documents(
                 DELETES_TESSELLATION,
                 &super::DocumentQuery {
-                    filter: Filter::parse(&Value::Object(conditions))?,
+                    filter: deletes_filter(query)?,
                     sort: vec![crate::filter::SortKey { field: "time".into(), descending: true }],
                     offset: query.offset.unwrap_or(0),
                     limit: query.limit.unwrap_or(100).clamp(1, 1000),
@@ -940,48 +1168,66 @@ impl HexDBEngine {
     /// documents, and its files in the files trash). Returns how many.
     pub async fn purge_batch(&self, batch: &str) -> Result<usize> {
         self.ensure_writable()?;
-        let not_found = || EngineError::NotFound(format!("There's no delete batch {}.", batch));
-        let id = Ulid::from_string(batch).map_err(|_| not_found())?;
+        let by = caller_login();
         for _ in 0..super::MAX_WRITE_RETRIES {
-            let (record, record_seq) = if self.tessellation_exists(DELETES_TESSELLATION) { self.read_latest(&DocKey::new(DELETES_TESSELLATION, id)).await? } else { (None, 0) };
-            let record = record.ok_or_else(not_found)?;
-            let fields = record.data_json();
-            let mut items = Vec::new();
-            for entry in self.trashed_in_batch(batch).await? {
-                let (_, seq) = self.read_latest(&DocKey::new(TRASH_TESSELLATION, entry.id)).await?;
-                if let Some(doc) = Self::trashed_document(&entry) {
-                    if !self.caller_scope(&doc.tessellation, crate::auth::Action::Write).allows(&doc) {
+            let plans = self.history_plans(batch, &by, true).await?;
+            let mut purged = 0;
+            for plan in plans.values() {
+                for (doc, _) in &plan.checks {
+                    if !self.caller_scope(&doc.tessellation, crate::auth::Action::Write).allows(doc) {
                         return Err(EngineError::Forbidden(format!("Your role may not purge documents of '{}'.", doc.tessellation)).into());
                     }
                 }
-                items.push(BatchItem { key: DocKey::new(TRASH_TESSELLATION, entry.id), op: WalOp::Delete { tessellation: TRASH_TESSELLATION.into(), id: entry.id }, expected_seq: Some(seq) });
+                purged += plan.purged;
             }
-            if self.tessellation_exists(crate::files::TRASH_TESSELLATION) {
-                for file in fields["files"].as_array().cloned().unwrap_or_default() {
-                    let Some(file_id) = file["id"].as_str().and_then(|id| Ulid::from_string(id).ok()) else { continue };
-                    let key = DocKey::new(crate::files::TRASH_TESSELLATION, file_id);
-                    let (Some(trashed), seq) = self.read_latest(&key).await? else { continue };
-                    if trashed.data_json().get("from") != file.get("tessellation") {
-                        continue;
-                    }
-                    items.push(BatchItem { key, op: WalOp::Delete { tessellation: crate::files::TRASH_TESSELLATION.into(), id: file_id }, expected_seq: Some(seq) });
-                }
-            }
-            let purged = items.len();
-            let mut map = match fields {
-                Value::Object(map) => map,
-                _ => Map::new(),
-            };
-            map.insert("purged_at".into(), json!(now_text()));
-            map.insert("purged_by".into(), json!(caller_login()));
-            map.insert("purged".into(), json!(purged));
-            let updated = Document { id, tessellation: DELETES_TESSELLATION.into(), data: infer_fields_from_json(&Value::Object(map)), ttl: record.ttl };
-            items.push(BatchItem { key: DocKey::new(DELETES_TESSELLATION, id), op: WalOp::Put(updated), expected_seq: Some(record_seq) });
-            if crate::files::as_internal(self.commit(items)).await? {
+            if crate::files::as_internal(self.commit_plans(plans)).await? {
                 return Ok(purged);
             }
         }
         Err(EngineError::Conflict("The trash is being changed concurrently; try again.".into()).into())
+    }
+
+    /// What purging a batch would write in this partition: its trash entries and trashed
+    /// files deleted, its record marked purged by `by`. None if this partition has no
+    /// record of it.
+    pub(crate) async fn plan_purge(&self, batch: &str, by: &str) -> Result<Option<HistoryPlan>> {
+        let Ok(id) = Ulid::from_string(batch) else { return Ok(None) };
+        if !self.tessellation_exists(DELETES_TESSELLATION) {
+            return Ok(None);
+        }
+        let (Some(record), record_seq) = self.read_latest(&DocKey::new(DELETES_TESSELLATION, id)).await? else { return Ok(None) };
+        let fields = record.data_json();
+        let mut items = Vec::new();
+        let mut checks = Vec::new();
+        for entry in self.trashed_in_batch(batch).await? {
+            let (_, seq) = self.read_latest(&DocKey::new(TRASH_TESSELLATION, entry.id)).await?;
+            if let Some(doc) = Self::trashed_document(&entry) {
+                checks.push((doc, false));
+            }
+            items.push(BatchItem { key: DocKey::new(TRASH_TESSELLATION, entry.id), op: WalOp::Delete { tessellation: TRASH_TESSELLATION.into(), id: entry.id }, expected_seq: Some(seq) });
+        }
+        if self.tessellation_exists(crate::files::TRASH_TESSELLATION) {
+            for file in fields["files"].as_array().cloned().unwrap_or_default() {
+                let Some(file_id) = file["id"].as_str().and_then(|id| Ulid::from_string(id).ok()) else { continue };
+                let key = DocKey::new(crate::files::TRASH_TESSELLATION, file_id);
+                let (Some(trashed), seq) = self.read_latest(&key).await? else { continue };
+                if trashed.data_json().get("from") != file.get("tessellation") {
+                    continue;
+                }
+                items.push(BatchItem { key, op: WalOp::Delete { tessellation: crate::files::TRASH_TESSELLATION.into(), id: file_id }, expected_seq: Some(seq) });
+            }
+        }
+        let purged = items.len();
+        let mut map = match fields {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        map.insert("purged_at".into(), json!(now_text()));
+        map.insert("purged_by".into(), json!(by));
+        map.insert("purged".into(), json!(purged));
+        let updated = Document { id, tessellation: DELETES_TESSELLATION.into(), data: infer_fields_from_json(&Value::Object(map)), ttl: record.ttl };
+        items.push(BatchItem { key: DocKey::new(DELETES_TESSELLATION, id), op: WalOp::Put(updated), expected_seq: Some(record_seq) });
+        Ok(Some(HistoryPlan { items, checks, summary: RestoreSummary::default(), purged }))
     }
 
     /// The newest deleted version of document `id` of `tess`, from the trash
@@ -1334,8 +1580,20 @@ impl HexDBEngine {
         Ok(())
     }
 
-    /// A delete batch's history record.
+    /// A delete batch's history record; on a split lattice, merged from every partition it
+    /// deleted in.
     pub async fn delete_batch(&self, batch: &str) -> Result<Option<Document>> {
+        if self.partition_map().is_single() {
+            return self.local_delete_batch(batch).await;
+        }
+        let Ok(id) = Ulid::from_string(batch) else { return Ok(None) };
+        let Some(Value::Object(mut map)) = self.batch_records(&[id.to_string()]).await?.remove(&id.to_string()) else { return Ok(None) };
+        map.remove("batch");
+        Ok(Some(Document { id, tessellation: DELETES_TESSELLATION.into(), data: infer_fields_from_json(&Value::Object(map)), ttl: None }))
+    }
+
+    /// This partition's record of a delete batch.
+    async fn local_delete_batch(&self, batch: &str) -> Result<Option<Document>> {
         let Ok(id) = Ulid::from_string(batch) else { return Ok(None) };
         if !self.tessellation_exists(DELETES_TESSELLATION) {
             return Ok(None);
@@ -1366,17 +1624,17 @@ impl HexDBEngine {
         Some(Document { id, tessellation, data, ttl })
     }
 
-    /// Put back everything a delete batch removed, in one commit. Documents
-    /// whose IDs exist again are a conflict, or left out with `skip_existing`.
-    /// The caller needs write access to every document it puts back.
-    pub async fn restore_batch(&self, batch: &str, skip_existing: bool) -> Result<RestoreSummary> {
-        self.ensure_writable()?;
-        for _ in 0..super::MAX_WRITE_RETRIES {
+    /// What restoring a batch would write in this partition: its documents and files put
+    /// back, detached links set again, its record marked restored by `by`. Documents whose
+    /// IDs exist again are left out and listed in `skipped`; the caller's permissions are
+    /// checked by `restore_batch` (`checks`). None if this partition has no record of it.
+    pub(crate) async fn plan_restore(&self, batch: &str, by: &str) -> Result<Option<HistoryPlan>> {
+        {
             let (record, record_seq) = match Ulid::from_string(batch) {
                 Ok(id) if self.tessellation_exists(DELETES_TESSELLATION) => self.read_latest(&DocKey::new(DELETES_TESSELLATION, id)).await?,
                 _ => (None, 0),
             };
-            let record = record.ok_or_else(|| EngineError::NotFound(format!("There's no delete batch {}.", batch)))?;
+            let Some(record) = record else { return Ok(None) };
             let fields = record.data_json();
             if let Some(at) = fields.get("restored_at").and_then(Value::as_str) {
                 return Err(EngineError::Conflict(format!("Delete batch {} was already restored ({}).", batch, at)).into());
@@ -1387,6 +1645,7 @@ impl HexDBEngine {
 
             let mut summary = RestoreSummary { batch: batch.to_string(), ..Default::default() };
             let mut items = Vec::new();
+            let mut checks = Vec::new();
             let mut existing = Vec::new();
             for entry in self.trashed_in_batch(batch).await? {
                 let (entry_now, entry_seq) = self.read_latest(&DocKey::new(TRASH_TESSELLATION, entry.id)).await?;
@@ -1397,9 +1656,7 @@ impl HexDBEngine {
                 if !self.tessellation_info(&doc.tessellation).is_some_and(|t| t.is_user_data()) {
                     return Err(EngineError::Conflict(format!("The tessellation '{}' no longer exists; create it to restore batch {}.", doc.tessellation, batch)).into());
                 }
-                if !self.caller_scope(&doc.tessellation, crate::auth::Action::Write).allows(&doc) {
-                    return Err(EngineError::Forbidden(format!("Your role may not restore documents in '{}'.", doc.tessellation)).into());
-                }
+                checks.push((doc.clone(), false));
                 let key = DocKey::new(&doc.tessellation, doc.id);
                 let (current, seq) = self.read_latest(&key).await?;
                 if current.is_some() {
@@ -1439,9 +1696,7 @@ impl HexDBEngine {
                     map.remove(*key);
                 }
                 let doc = Document { id, tessellation: tess.to_string(), data: infer_fields_from_json(&Value::Object(map)), ttl: None };
-                if !self.caller_scope(tess, crate::auth::Action::Restore).allows(&doc) {
-                    return Err(EngineError::Forbidden(format!("Your role may not restore files in '{}'.", tess)).into());
-                }
+                checks.push((doc.clone(), true));
                 let key = DocKey::new(tess, id);
                 let (current, seq) = self.read_latest(&key).await?;
                 if current.is_some() {
@@ -1451,16 +1706,6 @@ impl HexDBEngine {
                 *summary.restored.entry(tess.to_string()).or_default() += 1;
                 items.push(BatchItem { key: trash_key, op: WalOp::Delete { tessellation: crate::files::TRASH_TESSELLATION.into(), id }, expected_seq: Some(trash_seq) });
                 items.push(BatchItem { key, op: WalOp::Put(doc), expected_seq: Some(seq) });
-            }
-            if !existing.is_empty() && !skip_existing {
-                let list: Vec<String> = existing.iter().take(10).map(|e| format!("{}/{}", e["tessellation"].as_str().unwrap_or(""), e["id"].as_str().unwrap_or(""))).collect();
-                return Err(EngineError::Conflict(format!(
-                    "{} document(s) or file(s) of batch {} exist again ({}). Restore the rest with skip_existing=true, or delete those first.",
-                    existing.len(),
-                    batch,
-                    list.join(", ")
-                ))
-                .into());
             }
             summary.skipped = existing;
             for link in fields["detached"].as_array().cloned().unwrap_or_default() {
@@ -1485,13 +1730,51 @@ impl HexDBEngine {
                 _ => Map::new(),
             };
             map.insert("restored_at".into(), json!(now_text()));
-            map.insert("restored_by".into(), json!(caller_login()));
+            map.insert("restored_by".into(), json!(by));
             map.insert("restored".into(), json!(summary.restored));
             let record = Document { id: record.id, tessellation: DELETES_TESSELLATION.into(), data: infer_fields_from_json(&Value::Object(map)), ttl: record.ttl };
             items.push(BatchItem { key: DocKey::new(DELETES_TESSELLATION, record.id), op: WalOp::Put(record), expected_seq: Some(record_seq) });
 
+            Ok(Some(HistoryPlan { items, checks, summary, purged: 0 }))
+        }
+    }
+
+    /// Put back everything a delete batch removed, in one commit (on a split lattice, one
+    /// two-phase commit across the partitions it deleted in). Documents whose IDs exist
+    /// again are a conflict, or left out with `skip_existing`. The caller needs write
+    /// access to every document it puts back.
+    pub async fn restore_batch(&self, batch: &str, skip_existing: bool) -> Result<RestoreSummary> {
+        self.ensure_writable()?;
+        let by = caller_login();
+        for _ in 0..super::MAX_WRITE_RETRIES {
+            let plans = self.history_plans(batch, &by, false).await?;
+            let mut summary = RestoreSummary { batch: batch.to_string(), ..Default::default() };
+            for plan in plans.values() {
+                for (doc, file) in &plan.checks {
+                    let (action, what) = if *file { (crate::auth::Action::Restore, "files") } else { (crate::auth::Action::Write, "documents") };
+                    if !self.caller_scope(&doc.tessellation, action).allows(doc) {
+                        return Err(EngineError::Forbidden(format!("Your role may not restore {} in '{}'.", what, doc.tessellation)).into());
+                    }
+                }
+                for (tess, n) in &plan.summary.restored {
+                    *summary.restored.entry(tess.clone()).or_default() += n;
+                }
+                summary.skipped.extend(plan.summary.skipped.iter().cloned());
+                summary.relinked += plan.summary.relinked;
+            }
+            if !summary.skipped.is_empty() && !skip_existing {
+                let list: Vec<String> = summary.skipped.iter().take(10).map(|e| format!("{}/{}", e["tessellation"].as_str().unwrap_or(""), e["id"].as_str().unwrap_or(""))).collect();
+                return Err(EngineError::Conflict(format!(
+                    "{} document(s) or file(s) of batch {} exist again ({}). Restore the rest with skip_existing=true, or delete those first.",
+                    summary.skipped.len(),
+                    batch,
+                    list.join(", ")
+                ))
+                .into());
+            }
+
             // As the files subsystem: file documents go back as they were (no upload).
-            let committed = RESTORING.scope((), crate::files::as_internal(self.commit(items))).await;
+            let committed = RESTORING.scope((), crate::files::as_internal(self.commit_plans(plans))).await;
             match committed {
                 Ok(true) => return Ok(summary),
                 Ok(false) => continue,

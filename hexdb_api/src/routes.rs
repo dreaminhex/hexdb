@@ -156,6 +156,7 @@ pub fn app_router(
         .route("/lattice/tx/decision", post(crate::lattice::tx_call))
         .route("/lattice/tx/read", post(crate::lattice::tx_call))
         .route("/lattice/tx/match", post(crate::lattice::tx_call))
+        .route("/lattice/tx/history", post(crate::lattice::tx_call))
         .route("/lattice/audit", post(crate::lattice::audit))
         .route("/lattice/update-self", post(crate::lattice::update_self))
         .route("/lattice/access", post(crate::lattice::access))
