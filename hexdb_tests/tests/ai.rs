@@ -303,7 +303,8 @@ fn files_are_tagged_and_videos_get_an_ai_thumbnail() -> Result<()> {
     assert_eq!(server.request_as(Some(&writer), Method::POST, "/media/_ai_tag", None, &[])?.status, StatusCode::FORBIDDEN, "it spends tokens: admins only");
     let res = server.request(Method::POST, "/media/_ai_tag", None, &[])?;
     assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.body);
-    assert!(res.body["queued"].as_u64().unwrap() >= 1, "{}", res.body);
+    // TODO 16: if this fails, say what the early file held (already tagged, or not listed).
+    assert!(res.body["queued"].as_u64().unwrap() >= 1, "{}; the early file: {}", res.body, server.get_doc("media", &early)?.unwrap_or_default());
     wait_for(&server, &early, "the early file's tags", |d| d["ai"]["status"] == "done")?;
 
     // A field some role can't see is never sent, so the AI can't repeat it to that role.
