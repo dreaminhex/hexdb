@@ -1,0 +1,110 @@
+# Design: partitioning stages 4 and 5 (out of preview)
+
+Status: proposal, 2026-12-07. Builds on `partitioning.md` (sections "Backups and restore" and "Adding and removing partitions"), `partitioning-stage-2.md` and `partitioning-stage-3.md`.
+
+Partitioning leaves preview when both are done:
+- **Stage 5 first: consistent backups and point-in-time restore of a split lattice.** Today each partition backs up and ships its own history, and a restore can show one partition a moment ahead of another. This is the more important stage (user, 2026-12-07).
+- **Stage 4 second: growing a live lattice.** New hexes discover the lattice with its key, form a partition, and slices move to it while the lattice keeps serving.
+
+## Stage 5: one consistent point across partitions
+
+### The problem
+
+A transaction across partitions commits at different moments in each partition (stage 3: prepare, decide in the coordinator's partition, then finish in each). Restoring every partition to the same wall-clock time T can't make them agree. Two things go wrong:
+- **Clock skew.** Each partition's history is stamped by its own hexes' clocks.
+- **The same T falls at different points of one transaction.** At T, one partition may have applied its part and another not yet.
+
+### Cuts
+
+A **cut** is one consistent point: for each partition, a position in its history.
+- Partition 0's Overseer takes a cut every `partitioning.cut_interval_ms` (default 1000).
+- Taking one: pause new commit **decisions** for transactions across partitions (not prepares, not single-partition writes), read every partition's published position, record the cut, resume. The pause is one round trip to each partition's Overseer, a few milliseconds.
+- The cut record (`_cuts`, in partition 0's system stream, so it's shipped and replicated like the map) holds its time (partition 0's clock), the map epoch, and each partition's position.
+- A partition that doesn't answer within the timeout: the cut is skipped (logged; the dashboard shows the last cut's age). Restore precision degrades; correctness doesn't.
+
+### Why a cut is consistent
+
+- **Decided before the pause:** the decision is in the coordinator's history at or before its position in the cut. Each participant has either applied its part (before its position) or still holds the prepared record at its position. Prepares come before decisions.
+- **Decided after the pause:** no participant applied its part before its position, since finishing comes after deciding.
+- So restoring each partition to its position and then running stage 3 recovery gives every transaction entirely or not at all:
+  - A prepared record whose coordinator has a commit decision at the cut is applied.
+  - Any other prepared record is dropped: no `_tx` record means aborted, as today. Begin always precedes prepare, so a missing record means the decision came after the cut.
+- Single-partition writes need nothing: each partition's position is a prefix of its own history.
+
+### Point-in-time restore
+
+- `hexdb restore --to <time>` on a split lattice picks the latest cut at or before `<time>`. Precision is the cut interval, said in the output and the docs.
+- Each partition restores from its own shipped history to its position in that cut. Shipping gains a "restore to position" target next to "restore to time".
+- Then the map at the cut's epoch is restored, and recovery runs before the lattice takes writes.
+- The restore checks first that every partition's shipped history covers its position, and refuses otherwise. This is the same proof rule as today's PITR.
+
+### Backups (`POST /backup`, scheduled backups, drills)
+
+- A lattice backup takes a fresh cut and has each partition back up at exactly its position. Each partition's snapshot point is taken under the same decision pause.
+  - To check in code: that a hex can fix a snapshot point (memtable freeze plus SST list) quickly enough to hold the pause. If it can't, the backup copies to a position at or past the cut and records the cut, and restore rolls forward from the snapshot through shipped history to the cut.
+- `contents.hxe` lists the cut. `verify-backup` and the drills check that every partition's part is present and at its position.
+
+### Tests
+
+- A soak variant: transfers across partitions, failovers, cuts every 200 ms, then restore to several cuts. Each restored lattice must balance its books.
+- Unit tests:
+  - a cut taken mid-transaction, at every step of the protocol;
+  - a skipped cut;
+  - a restore refused for missing coverage.
+
+## Stage 4: growing a live lattice
+
+### Discovery: new hexes find the lattice by its key
+
+- Hexes started with the lattice's key already discover it (lattice-wide discovery, `network.peers`, multicast). A hex the map doesn't place is "unplaced": it's never elected and holds no data (stage 2).
+- New: unplaced hexes are listed on the Partitions page and in `GET /status/partitions`, grouped by `partitioning.join_as`. That is an optional label, so hexes started together ("p2") show as one group.
+- **Forming a partition:** an administrator picks a group of unplaced hexes and presses **Form partition**. Partition 0 commits a new map: a new partition with those hexes and no slices yet. The new group elects its Overseer (majority vote, as in 2.9).
+  - Three hexes are needed so the partition can fail over on its own. With fewer, the page warns but allows it.
+
+### Moving slices (rebalancing)
+
+After a partition forms, the Overseer of partition 0 plans moves toward an even spread and runs them one slice at a time, each move a sequence of steps whose state is stored in `_moves`. For each slice s, from partition A to partition B (per `partitioning.md`):
+
+1. **Copy:** B's Overseer copies s from A: a snapshot, then A's change feed for s. This includes `_unique` reservations, which are placed by slice.
+2. **Catch up** until B is within a few changes of A.
+3. **Fence:** A stops taking writes and prepares for s: 421 "moving", which routers hold for up to 10 s as during a handover. A waits until no prepared transaction holds a document of s, records its last position for s, and B applies up to it.
+4. **Flip:** partition 0 commits the map with s on B and the epoch plus one. Routers resend held writes, which now go to B.
+5. **Release:** A keeps s read-only for a grace period, then deletes it.
+
+A crash at any step leaves s owned by exactly one partition. Before the flip it's A, and B's copy is discarded. After the flip it's B, which has everything up to the fence. Moves can be paused, and undone by moving the slice back.
+
+### Interactions
+
+- **Cuts (stage 5):** a cut records the map epoch. B ignores slices it doesn't own at that epoch, so a restore to a cut taken mid-copy discards B's partial copy.
+- **Delete history and the trash** stay in the partition that recorded them; history is already merged across partitions (stage 3). A restore from the trash writes into the slice's current owner.
+  - To check in code: restore plans use the current map, not the recording partition.
+- **Removing a partition** is the same steps in reverse: its slices move out, then its hexes become unplaced and can be retired.
+- **The empty-only rule** (stage 2) is lifted once moves pass the soak.
+
+### Tests
+
+- A soak variant: the transfer workload while a third partition forms and slices move, with failovers of A, B and partition 0 during each step.
+- Then the books balance, and a restore to cuts taken mid-move balances too.
+
+## Order of work
+
+1. Stage 5:
+   1. cuts (record, pause, interval, dashboard age);
+   2. shipping restore to a position;
+   3. restore of a split lattice to a cut, with recovery;
+   4. backups and drills at a cut;
+   5. soak with restores.
+2. Stage 4:
+   1. unplaced hexes listed and grouped (`join_as`);
+   2. Form partition;
+   3. one slice move with all five steps and crash tests;
+   4. the planner, pause and undo;
+   5. removing a partition;
+   6. soak with moves; lift the empty-only rule.
+3. Drop "preview" from the docs and the admin UI; release as 2.10.
+
+## Open questions
+
+1. Cut interval: 1 s by default (restore precision 1 s)?
+2. Forming a partition: administrator-confirmed (proposed), or automatic when enough unplaced hexes with the same `join_as` appear?
+3. Rebalancing: run on its own after a partition forms (proposed, pausable), or wait for an administrator to start it?
