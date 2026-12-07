@@ -103,6 +103,16 @@ A crash at any step leaves s owned by exactly one partition. Before the flip it'
    6. soak with moves; lift the empty-only rule.
 3. Drop "preview" from the docs and the admin UI; release as 3.0 (user, 2026-12-07: a major release).
 
+## Progress
+
+- **Stage 5, step 1 (done):** `engine::cuts`.
+  - Every commit decision passes a gate (`Cuts::deciding`).
+  - `POST /lattice/tx/cut` holds the gate and answers the partition's history and position (`CutCall::Hold`). A second call releases it (`CutCall::Release`), answering whether the hold was still in place. A hold ends by itself after 2 s.
+  - Partition 0's Overseer holds every partition, then releases them all, and records `_cuts` only if every hold was still in place at its release. The record holds the time, the epoch and the positions, with a 30-day TTL and no replica acknowledgements.
+  - Configured by `partitioning.cut_interval_ms`; `last_cut_ms` is in `GET /status/partitions`.
+  - Unit test: a hold stops decisions until it's released or expires.
+  - Left for step 4: the cut age on the dashboard, and the TTL following the point-in-time retention.
+
 ## Decisions (user, 2026-12-07)
 
 1. Cuts every 1 s by default (`partitioning.cut_interval_ms = 1000`): restore precision 1 s.

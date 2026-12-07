@@ -49,6 +49,8 @@ const NO_ACK_TESSELLATIONS: &[&str] = &[
     REPLICATION_TESSELLATION,
     crate::plugins::PLUGIN_CURSORS_TESSELLATION,
     super::files::QUARANTINE_TESSELLATION,
+    // A lost cut only makes restores less precise.
+    super::cuts::CUTS_TESSELLATION,
 ];
 
 /// Tessellations that stay on the hex that wrote them and never replicate: the

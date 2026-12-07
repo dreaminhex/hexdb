@@ -2101,6 +2101,7 @@ pub async fn get_partitions(State(engine): Engine, Auth(principal): Auth) -> Api
         "this_hex": map.partition_of_hex(&engine.id.to_string()),
         "sends_epochs": engine.sends_partition_epochs().await,
         "rejected_versions": engine.rejected_partition_maps(),
+        "last_cut_ms": engine.last_cut_ms(),
     }))
     .into_response())
 }

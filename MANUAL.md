@@ -3161,7 +3161,8 @@ role = "oracle"
 | `replication.min_acks`, `ack_timeout_ms`, `forward_writes`, `quorum` | 0, 5000, true, 0 | See [Durability options](#durability-options) |
 | `replication.slicing`, `slice_copies`, `recent_changes` | true, 1, 20000 | See [Slicing](#slicing) |
 | `partitioning.enabled` | false | See [Partitioning (preview)](#partitioning-preview) |
-| `partitioning.prepare_timeout_ms` | 10000 | How long a write across partitions waits for every partition to prepare before it's aborted. Not used until writes across partitions are supported |
+| `partitioning.prepare_timeout_ms` | 10000 | How long a write across partitions waits for every partition to prepare before it's aborted |
+| `partitioning.cut_interval_ms` | 1000 | How often partition 0's Overseer records a cut, a point consistent across all partitions (0 turns cuts off). Each cut holds commit decisions of writes across partitions for a few milliseconds; writes within one partition never wait. `GET /status/partitions` shows `last_cut_ms` on that hex |
 | `plugins.enabled`, `registry` | true, `plugins.json` | Plugin loading |
 | `plugins.require_full_sandbox` | false | Refuse to start a sandboxed process plugin when the sandbox can't be fully enforced (see [Isolation](#isolation)) |
 | `functions.scripts`, `python`, `node` | true, `python3`/`python`, `node` | Script runtimes |

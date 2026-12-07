@@ -57,6 +57,8 @@ pub use schemas::MigrationStatus;
 pub use history::ChangeReader;
 mod transactions;
 pub(crate) mod coordinator;
+pub(crate) mod cuts;
+pub use cuts::{CutPosition, CUTS_TESSELLATION};
 pub(crate) mod unique;
 pub(crate) mod prepared;
 mod sealing;
@@ -342,6 +344,8 @@ pub struct HexDBEngine {
     /// The candidate this hex last voted for to lead its partition, and until when
     /// it votes for no other (`discovery::grant_vote`).
     pub(crate) vote: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    /// Cuts across partitions (see `engine::cuts`).
+    pub(crate) cuts: cuts::Cuts,
     /// A role change committed but its seal-policy refresh not yet run (its request went away).
     pub(crate) seal_refresh_pending: std::sync::atomic::AtomicBool,
     /// The next policy refresh also seals what WAL replay put in the hex.
@@ -652,6 +656,7 @@ impl HexDBEngine {
             ai_gate: Default::default(),
             active_peers_seen: std::sync::atomic::AtomicUsize::new(0),
             vote: Default::default(),
+            cuts: Default::default(),
             seal_refresh_pending: std::sync::atomic::AtomicBool::new(false),
             seal_pending: std::sync::atomic::AtomicBool::new(true),
             embeddings: Default::default(),

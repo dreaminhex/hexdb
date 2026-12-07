@@ -203,6 +203,29 @@ pub fn spawn_transaction_recovery_task(engine: Arc<HexDBEngine>, shutdown_rx: wa
     });
 }
 
+/// On partition 0's Overseer of a split lattice, take a cut every
+/// `partitioning.cut_interval_ms` (see `crate::engine::cuts`).
+pub fn spawn_cut_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {
+    let every = engine.config.partitioning.cut_interval_ms;
+    if every == 0 {
+        return;
+    }
+    crate::tasks::supervise_background("cuts", shutdown_rx.clone(), move || {
+        let (engine, mut shutdown_rx) = (engine.clone(), shutdown_rx.clone());
+        async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(every)) => {}
+                }
+                if let Err(e) = engine.take_cut().await {
+                    tracing::debug!("✂️ Taking a cut failed: {:#}", e);
+                }
+            }
+        }
+    });
+}
+
 /// Evict expired documents from memory every `interval`.
 pub fn spawn_ttl_sweep_task(engine: Arc<HexDBEngine>, interval: Duration, shutdown_rx: watch::Receiver<()>) {
     crate::tasks::supervise_background("TTL sweep", shutdown_rx.clone(), move || {

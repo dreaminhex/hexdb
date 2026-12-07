@@ -272,16 +272,24 @@ pub struct PartitioningConfig {
     /// prepare its part before it aborts (see `crate::engine::coordinator`).
     #[serde(default = "default_prepare_timeout_ms")]
     pub prepare_timeout_ms: u64,
+    /// How often partition 0's Overseer takes a cut, a point consistent across partitions
+    /// that point-in-time restore goes back to (0 turns cuts off; see `crate::engine::cuts`).
+    #[serde(default = "default_cut_interval_ms")]
+    pub cut_interval_ms: u64,
 }
 
 impl Default for PartitioningConfig {
     fn default() -> Self {
-        PartitioningConfig { enabled: false, prepare_timeout_ms: default_prepare_timeout_ms() }
+        PartitioningConfig { enabled: false, prepare_timeout_ms: default_prepare_timeout_ms(), cut_interval_ms: default_cut_interval_ms() }
     }
 }
 
 fn default_prepare_timeout_ms() -> u64 {
     10_000
+}
+
+fn default_cut_interval_ms() -> u64 {
+    1_000
 }
 
 /// How writes are replicated and where they may be made.

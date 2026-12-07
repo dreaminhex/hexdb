@@ -152,6 +152,7 @@ pub fn app_router(
         .route("/lattice/chunks/{id}", get(crate::lattice::chunk))
         .route("/lattice/revoke", post(crate::lattice::revoke))
         .route("/lattice/tx/prepare", post(crate::lattice::tx_call))
+        .route("/lattice/tx/cut", post(crate::lattice::tx_call))
         .route("/lattice/tx/finish", post(crate::lattice::tx_call))
         .route("/lattice/tx/decision", post(crate::lattice::tx_call))
         .route("/lattice/tx/read", post(crate::lattice::tx_call))

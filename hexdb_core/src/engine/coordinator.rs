@@ -165,6 +165,8 @@ impl HexDBEngine {
     /// Record the decision for a transaction that's preparing; returns the decision that
     /// stands (another may have been recorded first).
     async fn decide(&self, record: &TxRecord, state: TxState) -> Result<TxState> {
+        // Not while a cut holds decisions (see `engine::cuts`).
+        let _deciding = self.cuts.deciding().await;
         let key = DocKey::new(TX_TESSELLATION, record.tx);
         let (doc, seq) = self.read_latest(&key).await?;
         let Some(doc) = doc else { return Ok(TxState::Aborted) };
@@ -368,6 +370,8 @@ struct TxCall {
     /// A step of building a unique index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     index: Option<super::unique::IndexCall>,
+    #[serde(default)]
+    cut: Option<super::cuts::CutCall>,
 }
 
 /// The answer to a `TxCall`. Sent with 200 even for a refusal, so the refusal (a schema
@@ -504,6 +508,10 @@ impl HexDBEngine {
                 let step = call.index.ok_or_else(|| EngineError::Invalid("An index call names its step.".into()))?;
                 Ok(TxAnswer { value: Some(Box::pin(self.answer_index(step)).await?), ..Default::default() })
             }
+            "cut" => {
+                let step = call.cut.ok_or_else(|| EngineError::Invalid("A cut call names its step.".into()))?;
+                Ok(TxAnswer { value: Some(self.answer_cut(step).await?), ..Default::default() })
+            }
             other => Err(EngineError::NotFound(format!("No transaction call '{}'.", other)).into()),
         }
     }
@@ -587,8 +595,17 @@ impl LatticeParticipants<'_> {
         Ok(self.call("/lattice/tx/index", &call, Some(Duration::from_secs(3600))).await?.value.unwrap_or(Value::Null))
     }
 
+    /// A step of taking a cut in `partition` (see `engine::cuts`).
+    pub(crate) async fn cut(&self, partition: u32, step: super::cuts::CutCall) -> Result<Value> {
+        if self.is_mine(partition) {
+            return self.0.answer_cut(step).await;
+        }
+        let call = TxCall { cut: Some(step), ..Self::base(partition, Ulid::nil()) };
+        Ok(self.call("/lattice/tx/cut", &call, Some(Duration::from_secs(3))).await?.value.unwrap_or(Value::Null))
+    }
+
     fn base(partition: u32, tx: Ulid) -> TxCall {
-        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None, parents_held: false, restoring: false, internal: false, history: None, index: None }
+        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None, parents_held: false, restoring: false, internal: false, history: None, index: None, cut: None }
     }
 }
 
