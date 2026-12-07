@@ -47,11 +47,14 @@ The thread: a promise HexDB makes on one server (all or nothing, nothing twice, 
     - The trade-off, stated plainly: a partition needs three hexes to fail over by itself. With two, the survivor can't win a majority, and waits.
     - After the fix, the soak runs clean: no flapping, books balance.
 
-## Still a preview
+## Why it's still called a preview
 
-- Partitioning stays off by default and not for production data. What's left:
-  - A lattice can still only be split while it's empty. Moving data between partitions is the next stage.
-  - Backups of a split lattice are taken per partition at nearly the same time, not as one consistent point. Consistent backups come after that.
+- With 2.9.0, writes on a split lattice keep the same guarantees as on one server: all or nothing, never twice, links and unique values enforced. That's tested by crashing every step of the protocol and by the soak test above.
+- "Preview" is about two operational features that aren't built yet, not about whether writes are correct:
+  - **Growing a live lattice.** Today you split a lattice when it's new and empty. Moving existing data between partitions, so a running lattice can be split, is the next stage.
+  - **Point-in-time backups across partitions.** Each partition backs itself up, at nearly the same moment. A restore can show one partition a moment ahead of another. Backups taken as one consistent point across all partitions come after that.
+- Those two matter for running a production database: you need to be able to grow it, and restore it exactly. Until both are in, partitioning stays opt-in (off unless you turn it on), and we say plainly what it doesn't do yet.
+- Unsplit lattices, which is every lattice unless you turn partitioning on, are unaffected.
 - Smaller limits in 2.9.0:
   - Update-by-filter and bulk delete-by-filter with an `Idempotency-Key` don't yet span partitions.
   - A keyed plain write that needs a unique-value reservation in another partition is refused (409 `cross_partition`); a transaction does it.

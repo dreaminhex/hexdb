@@ -384,14 +384,18 @@ impl HexDBEngine {
         let record = PreparedRecord::from_document(&doc)?;
         let mut items = vec![BatchItem { key, op: WalOp::Delete { tessellation: TX_PREPARED_TESSELLATION.into(), id: tx }, expected_seq: Some(seq) }];
         if commit {
-            items.extend(record.batch());
+            // Applied without their versions: they were checked at prepare and held since, so
+            // nothing else changed them. And a new Overseer numbers what it replicated in its
+            // own sequence, so the versions seen at prepare (on the Overseer of the time) would
+            // never match there, and a transaction decided as committed couldn't apply its part.
+            // The record's own version still makes this apply once.
+            items.extend(record.batch().into_iter().map(|item| BatchItem { expected_seq: None, ..item }));
         }
         match APPLYING.scope(tx, self.commit_prepared(items)).await? {
             // The record's deletion takes `first`; its items follow in order.
             Some(first) if commit => Ok(record.items.iter().enumerate().map(|(i, item)| (DocKey::new(&item.tessellation, item.id), first + 1 + i as u64)).collect()),
             Some(_) => Ok(Vec::new()),
-            // The documents were held, so their versions can't have changed; the record can,
-            // if this was finished concurrently. Then this answers once that commit is on the
+            // Only the record's version is checked; it changes if this was finished concurrently. Then this answers once that commit is on the
             // replicas `min_acks` asks for, as that call does, so the coordinator can't forget
             // its decision while this partition might still lose the commit.
             None => match self.read_latest(&DocKey::new(TX_PREPARED_TESSELLATION, tx)).await? {
@@ -401,7 +405,7 @@ impl HexDBEngine {
                     }
                     Ok(Vec::new())
                 }
-                (Some(_), _) => Err(anyhow!("prepared transaction {} couldn't be applied: a held document changed", tx)),
+                (Some(_), _) => Err(anyhow!("prepared transaction {} couldn't be applied; it will be tried again", tx)),
             },
         }
     }

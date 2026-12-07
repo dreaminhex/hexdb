@@ -948,6 +948,13 @@ impl Follower {
     async fn stream(&mut self) -> Result<Duration> {
         let (base, cursor, catalog_due) = {
             let s = self.session.as_ref().unwrap();
+            // Fencing: a hex whose vote is bound to another candidate stops polling (each
+            // poll acknowledges what it has applied), so an Overseer being replaced, which
+            // may not know it yet, can't count it towards `min_acks` and answer a write
+            // that the new Overseer won't have.
+            if crate::network::discovery::fenced_from(&self.engine, &s.overseer_id) {
+                return Ok(Duration::from_millis(500));
+            }
             (s.base.clone(), s.cursor, s.last_catalog.elapsed() >= CATALOG_EVERY)
         };
         if catalog_due {

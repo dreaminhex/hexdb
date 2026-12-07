@@ -296,7 +296,14 @@ async fn server() -> anyhow::Result<()> {
         // Of hexes started together, only the first to listen keeps an Overseer claim.
         let group: Vec<_> = peers.iter().filter(|p| engine.in_my_group(&p.id)).cloned().collect();
         let (local, settled) = hexdb_core::network::discovery::settle_start(local, group);
-        let role = hexdb_core::network::discovery::elect_in_group(&engine, &local, settled);
+        let mut role = hexdb_core::network::discovery::elect_in_group(&engine, &local, settled.clone());
+        // On a split lattice a restarted hex leads again only with its partition's majority
+        // vote, like a takeover: it may have been replaced while it was down, and claiming
+        // the role back would make two Overseers, one of whose writes are then dropped.
+        // Lost, it starts as a replica and the discovery rounds elect as usual.
+        if role == ROLE_OVERSEER && !hexdb_core::network::discovery::win_votes(&engine, &local, &settled).await {
+            role = hexdb_core::network::discovery::follower_role(&local);
+        }
         if role != engine.role() {
             info!("🎖️ With its data loaded, this hex starts as {} (not {}).", role, engine.role());
             engine.set_role(&role);

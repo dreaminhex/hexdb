@@ -420,6 +420,9 @@ pub async fn elect(method: Method, uri: Uri, headers: HeaderMap, axum::extract::
 #[derive(Debug, Deserialize)]
 pub struct VoteRequest {
     pub candidate: hexdb_core::network::discovery::PeerHex,
+    /// The candidate lost and frees the vote it got.
+    #[serde(default)]
+    pub release: bool,
 }
 
 /// A hex of this partition asks for this hex's vote to take over as its Overseer
@@ -427,6 +430,10 @@ pub struct VoteRequest {
 pub async fn vote(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
     verify_signature(&engine, &headers, &method, &uri, &body)?;
     let input: VoteRequest = serde_json::from_slice(&body).map_err(|e| ApiError::invalid(e.to_string()))?;
+    if input.release {
+        hexdb_core::network::discovery::release_vote(&engine, &input.candidate.id);
+        return Ok(Json(serde_json::json!({ "granted": false })).into_response());
+    }
     let granted = hexdb_core::network::discovery::grant_vote(&engine, &input.candidate).await;
     Ok(Json(serde_json::json!({ "granted": granted })).into_response())
 }

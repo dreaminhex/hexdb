@@ -141,7 +141,8 @@ fn transfers_across_partitions_survive_failovers() -> Result<()> {
     }
 
     let stop = AtomicBool::new(false);
-    let confirmed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    // Each transfer answered 200: its key, and when and how (for tracing a failure in the logs).
+    let confirmed: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
     let attempts = AtomicU64::new(0);
     let failovers = AtomicU64::new(0);
     std::thread::scope(|scope| -> Result<()> {
@@ -198,7 +199,9 @@ fn transfers_across_partitions_survive_failovers() -> Result<()> {
                     for _ in 0..20 {
                         match send(servers, &mut rng, Method::POST, "/transactions", Some(&tx), &[("Idempotency-Key", key.as_str())]) {
                             Ok(res) if res.status == 200 => {
-                                confirmed.lock().unwrap().push(key.clone());
+                                let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                                let detail = format!("answered at unix {:.3}: {} (p{}) -> {} (p{}), {}; {}", at, from, from_p, to, to_p, amount, res.body);
+                                confirmed.lock().unwrap().push((key.clone(), detail));
                                 break;
                             }
                             // Refused (a version moved on, a hold): definitely not applied.
@@ -236,11 +239,10 @@ fn transfers_across_partitions_survive_failovers() -> Result<()> {
         failovers.load(Ordering::Relaxed)
     );
     assert!(failovers.load(Ordering::Relaxed) > 0 || seconds < 30, "no failover happened");
-    let mut rng = Rng(seed);
     let mut last = String::new();
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
-        match check_books(&servers, &mut rng, &accounts, &confirmed) {
+        match check_books(&servers, &accounts, &confirmed) {
             Ok(()) => return Ok(()),
             Err(e) if Instant::now() < deadline => {
                 last = format!("{:#}", e);
@@ -254,7 +256,7 @@ fn transfers_across_partitions_survive_failovers() -> Result<()> {
 /// The invariants: each transfer at most once; each account's balance is its start plus
 /// what the transfers moved (so none is applied in half); the total never changes; every
 /// transfer answered 200 is there.
-fn check_books(servers: &[Mutex<TestServer>], rng: &mut Rng, accounts: &[Vec<String>; 2], confirmed: &[String]) -> Result<()> {
+fn check_books(servers: &[Mutex<TestServer>], accounts: &[Vec<String>; 2], confirmed: &[(String, String)]) -> Result<()> {
     // Each partition's transfers from its own Overseer, page by page (a merged list pages
     // only through the first 1,000).
     let mut transfers = Vec::new();
@@ -289,22 +291,32 @@ fn check_books(servers: &[Mutex<TestServer>], rng: &mut Rng, accounts: &[Vec<Str
         *delta.entry(t["from"].as_str().unwrap_or_default().to_string()).or_default() -= amount;
         *delta.entry(t["to"].as_str().unwrap_or_default().to_string()).or_default() += amount;
     }
-    if let Some(missing) = confirmed.iter().find(|k| !keys.contains(*k)) {
-        bail!("transfer {} was answered 200 but isn't there", missing);
-    }
+    // Every problem at once, so one failed run can be traced in the logs.
+    let mut problems: Vec<String> = confirmed
+        .iter()
+        .filter(|(key, _)| !keys.contains(key))
+        .map(|(key, detail)| format!("transfer {} was answered 200 but isn't there ({})", key, detail))
+        .collect();
     let mut total = 0;
-    for id in accounts.iter().flatten() {
-        let res = send(servers, rng, Method::GET, &format!("/accounts/{}", id), None, &[])?;
+    // Balances from their partition's Overseer, like the transfers: a replica may still be
+    // catching up (one whose vote binds to a candidate stops copying for a while).
+    for (partition, id) in accounts.iter().enumerate().flat_map(|(p, ids)| ids.iter().map(move |id| (p, id))) {
+        let leader = overseer_of(servers, partition).ok_or_else(|| anyhow::anyhow!("partition {} has no Overseer", partition))?;
+        let res = servers[leader].lock().unwrap().request(Method::GET, &format!("/accounts/{}", id), None, &[("x-hexdb-partition-local", "1")])?;
         let balance = res.body["balance"].as_i64().ok_or_else(|| anyhow::anyhow!("account {}: {} {}", id, res.status, res.body))?;
         let expected = START_BALANCE + delta.get(id).copied().unwrap_or(0);
         if balance != expected {
-            bail!("account {} holds {}, but its transfers make it {} (a transfer applied in half)", id, balance, expected);
+            problems.push(format!("account {} (p{}) holds {}, but its transfers make it {} (a transfer applied in half)", id, partition, balance, expected));
         }
         total += balance;
     }
     let want = START_BALANCE * (2 * ACCOUNTS_PER_PARTITION) as i64;
     if total != want {
-        bail!("the total is {}, not {}", total, want);
+        problems.push(format!("the total is {}, not {}", total, want));
+    }
+    if !problems.is_empty() {
+        bail!("{}", problems.join("
+"));
     }
     println!("soak: books balance ({} transfers applied)", transfers.len());
     Ok(())
