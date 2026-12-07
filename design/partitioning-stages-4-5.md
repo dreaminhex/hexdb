@@ -103,8 +103,12 @@ A crash at any step leaves s owned by exactly one partition. Before the flip it'
    6. soak with moves; lift the empty-only rule.
 3. Drop "preview" from the docs and the admin UI; release as 3.0 (user, 2026-12-07: a major release).
 
-## Open questions
+## Decisions (user, 2026-12-07)
 
-1. Cut interval: 1 s by default (restore precision 1 s)?
-2. Forming a partition: administrator-confirmed (proposed), or automatic when enough unplaced hexes with the same `join_as` appear?
-3. Rebalancing: run on its own after a partition forms (proposed, pausable), or wait for an administrator to start it?
+1. Cuts every 1 s by default (`partitioning.cut_interval_ms = 1000`): restore precision 1 s.
+2. Forming a partition is administrator-confirmed, with notifications. When unplaced hexes appear, administrators are notified:
+   - in the admin UI: a dashboard alert and a badge on the Partitions page;
+   - by email: once per group, through the existing alert and email channels.
+   Form partition stays a manual action.
+3. Rebalancing runs on its own after a partition forms, one slice at a time, and can be paused or undone from the Partitions page.
+4. Stages 4 and 5 ship as 3.0, a major release.
