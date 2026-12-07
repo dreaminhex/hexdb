@@ -174,6 +174,7 @@ pub fn app_router(
         .route("/lattice/share-download", post(crate::lattice::share_download))
         .route("/lattice/throttle", post(crate::lattice::throttle))
         .route("/lattice/elect", post(crate::lattice::elect))
+        .route("/lattice/vote", post(crate::lattice::vote))
         .route("/lattice/retire", post(crate::lattice::retire))
         .route("/lattice/control/hexes", get(crate::lattice::control_hexes))
         .route("/lattice/control/retire", post(crate::lattice::control_retire))

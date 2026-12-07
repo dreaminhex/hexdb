@@ -339,6 +339,9 @@ pub struct HexDBEngine {
     pub(crate) ai_gate: crate::ai::AiGate,
     /// Active peers as last counted (`check_quorum` falls back on it when the peer list is busy).
     pub(crate) active_peers_seen: std::sync::atomic::AtomicUsize,
+    /// The candidate this hex last voted for to lead its partition, and until when
+    /// it votes for no other (`discovery::grant_vote`).
+    pub(crate) vote: std::sync::Mutex<Option<(String, std::time::Instant)>>,
     /// A role change committed but its seal-policy refresh not yet run (its request went away).
     pub(crate) seal_refresh_pending: std::sync::atomic::AtomicBool,
     /// The next policy refresh also seals what WAL replay put in the hex.
@@ -648,6 +651,7 @@ impl HexDBEngine {
             seal_policy: Default::default(),
             ai_gate: Default::default(),
             active_peers_seen: std::sync::atomic::AtomicUsize::new(0),
+            vote: Default::default(),
             seal_refresh_pending: std::sync::atomic::AtomicBool::new(false),
             seal_pending: std::sync::atomic::AtomicBool::new(true),
             embeddings: Default::default(),

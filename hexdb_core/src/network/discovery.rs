@@ -973,11 +973,91 @@ pub async fn discovery_round(engine: &HexDBEngine, interval: Duration, on_time: 
 
     let local = local_identity(engine).await;
     *engine.identity_cache.write().unwrap() = Some(local.clone());
-    let role = elect_in_group(engine, &local, live);
+    let role = elect_in_group(engine, &local, live.clone());
+    if role == ROLE_OVERSEER && local.role != ROLE_OVERSEER && !win_votes(engine, &local, &live, interval).await {
+        return;
+    }
     if role != local.role {
         info!("🎖️ Role changed: {} -> {}.", local.role, role);
         engine.set_role(&role);
     }
+}
+
+/// How many hexes the map puts in this hex's partition, on a split lattice (None otherwise).
+fn split_group_size(engine: &HexDBEngine) -> Option<usize> {
+    let map = engine.partition_map();
+    if map.is_single() {
+        return None;
+    }
+    let mine = map.partition_of_hex(&engine.id.to_string())?;
+    map.partitions.iter().find(|p| p.id == mine).map(|p| p.hexes.len())
+}
+
+/// On a split lattice, a hex taking over its partition (no sitting Overseer) needs the
+/// votes of a majority of the hexes the map puts there, its own included. Each hex votes
+/// for one candidate at a time (`grant_vote`), so two can't both win; and a hex cut off
+/// from the others (a starved CPU, a broken link), which sees them all as lost, can't
+/// win alone while the sitting Overseer goes on accepting writes, whose loser's writes
+/// would be dropped when the two meet. A one-partition lattice elects as before.
+async fn win_votes(engine: &HexDBEngine, local: &PeerHex, live: &[PeerHex], interval: Duration) -> bool {
+    let Some(group) = split_group_size(engine) else { return true };
+    let needed = group / 2 + 1;
+    if !take_vote(engine, &local.id, interval) {
+        return false;
+    }
+    let ask = serde_json::json!({ "candidate": local });
+    let asks = live.iter().filter(|p| engine.in_my_group(&p.id)).map(|peer| {
+        let ask = &ask;
+        async move {
+            let answer = crate::replication::post_to_peer_for(engine, peer, "/lattice/vote", ask, Duration::from_secs(2)).await;
+            matches!(answer.ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()), Some(v) if v["granted"] == true)
+        }
+    });
+    let votes = 1 + futures::future::join_all(asks).await.into_iter().filter(|granted| *granted).count();
+    if votes < needed {
+        // Free its own vote, so a better-placed peer can win the next round.
+        let mut vote = engine.vote.lock().unwrap();
+        if vote.as_ref().is_some_and(|(id, _)| *id == local.id) {
+            *vote = None;
+        }
+        info!("🗳️ This hex would lead its partition, but has {} of the {} votes needed; not taking over this round.", votes, needed);
+        return false;
+    }
+    true
+}
+
+/// Record a vote for `candidate`, unless this hex voted for another one recently.
+fn take_vote(engine: &HexDBEngine, candidate: &str, interval: Duration) -> bool {
+    let mut vote = engine.vote.lock().unwrap();
+    let now = std::time::Instant::now();
+    if let Some((id, until)) = vote.as_ref() {
+        if id != candidate && *until > now {
+            return false;
+        }
+    }
+    // Long enough for the winner to take the role and be seen sitting by the voters.
+    *vote = Some((candidate.to_string(), now + (interval * LOST_AFTER_ROUNDS).max(Duration::from_secs(3))));
+    true
+}
+
+/// A peer of this hex's partition asks for its vote to take over (see `win_votes`). Granted
+/// unless this hex leads, sees another hex of the partition leading, is further along the
+/// same history than the candidate (it would lose writes this hex has), or voted for
+/// another candidate recently.
+pub async fn grant_vote(engine: &HexDBEngine, candidate: &PeerHex) -> bool {
+    if !engine.in_my_group(&candidate.id) || candidate.id == engine.id.to_string() || engine.role() == ROLE_OVERSEER {
+        return false;
+    }
+    let sitting = engine.peers.lock().await.iter().any(|m| m.status == "active" && m.hex.id != candidate.id && m.hex.role == ROLE_OVERSEER && engine.in_my_group(&m.hex.id));
+    if sitting {
+        return false;
+    }
+    let me = local_identity(engine).await;
+    if me.replication_source == candidate.replication_source && me.applied_seq > candidate.applied_seq {
+        return false;
+    }
+    let interval = Duration::from_secs(engine.config.network.discovery_interval_seconds.max(1));
+    take_vote(engine, &candidate.id, interval)
 }
 
 /// The discovery addresses of the members this hex has heard from within the

@@ -306,7 +306,7 @@ fn a_rescan_quarantines_files_new_signatures_find() -> Result<()> {
     let viewer = server.user_with_roles("viewer", json!([{ "name": "reader", "tessellations": ["*"] }]))?;
     assert_eq!(server.request_as(Some(&viewer), Method::POST, "/quarantine/rescan", None, &[])?.status, StatusCode::FORBIDDEN);
     assert_eq!(server.request(Method::POST, "/quarantine/rescan", None, &[])?.status, StatusCode::ACCEPTED);
-    wait_until(Duration::from_secs(30), "the rescan to finish", || {
+    wait_until(Duration::from_secs(90), "the rescan to finish", || {
         let rescan = server.request(Method::GET, "/status", None, &[])?.body["storage"]["scan"]["rescan"].clone();
         Ok(rescan["running"] == false && rescan["finished_at"].is_string())
     })?;

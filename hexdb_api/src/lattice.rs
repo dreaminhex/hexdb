@@ -417,6 +417,20 @@ pub async fn elect(method: Method, uri: Uri, headers: HeaderMap, axum::extract::
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+#[derive(Debug, Deserialize)]
+pub struct VoteRequest {
+    pub candidate: hexdb_core::network::discovery::PeerHex,
+}
+
+/// A hex of this partition asks for this hex's vote to take over as its Overseer
+/// (`discovery::grant_vote`).
+pub async fn vote(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
+    verify_signature(&engine, &headers, &method, &uri, &body)?;
+    let input: VoteRequest = serde_json::from_slice(&body).map_err(|e| ApiError::invalid(e.to_string()))?;
+    let granted = hexdb_core::network::discovery::grant_vote(&engine, &input.candidate).await;
+    Ok(Json(serde_json::json!({ "granted": granted })).into_response())
+}
+
 /// Store an audit event recorded on a replica.
 pub async fn audit(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
     authorize(&engine, &headers, &method, &uri, &body)?;
