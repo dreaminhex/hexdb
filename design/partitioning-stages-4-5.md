@@ -101,7 +101,7 @@ A crash at any step leaves s owned by exactly one partition. Before the flip it'
    4. the planner, pause and undo;
    5. removing a partition;
    6. soak with moves; lift the empty-only rule.
-3. Drop "preview" from the docs and the admin UI; release as 2.10.
+3. Drop "preview" from the docs and the admin UI; release as 3.0 (user, 2026-12-07: a major release).
 
 ## Open questions
 
