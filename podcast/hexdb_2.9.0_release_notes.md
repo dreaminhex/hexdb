@@ -52,6 +52,11 @@ The thread: a promise HexDB makes on one server (all or nothing, nothing twice, 
   - **Votes that expired too soon.** A vote lasted 3 seconds. Under load, a voter could take longer than that to notice the winner had taken over, and then vote for someone else. Now a vote holds until the voter sees the winner leading, or sees it gone (at most 20 seconds). A candidate that loses releases its votes right away, so failover isn't held up.
   - **An Overseer that didn't know it was replaced.** If an Overseer is too busy to answer, the others can correctly elect a new one while the old one keeps accepting writes. Those writes still got confirmed by replicas that hadn't switched over yet. Now a hex that has voted for a new candidate stops confirming the old Overseer's writes (fencing). The old one can no longer report success: its clients get a "try again" error instead of a success that later disappears.
 
+## Also in 2.9.0: a security update
+
+- On December 7, 2026, two advisories were published for serde_json, the JSON library HexDB uses everywhere: RUSTSEC-2026-0649 (deserializing a raw value from a map skipped JSON validation) and RUSTSEC-2026-0650 (parsing untrusted input could overflow the stack).
+- HexDB's dependency audit, which runs on every push, caught them the same day. 2.9.0 ships serde_json 1.0.157, which fixes both.
+
 ## Why it's still called a preview
 
 - With 2.9.0, writes on a split lattice keep the same guarantees as on one server: all or nothing, never twice, links and unique values enforced. That's tested by crashing every step of the protocol and by the soak test above.
