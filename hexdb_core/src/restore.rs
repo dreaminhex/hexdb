@@ -22,6 +22,7 @@ use crate::engine::continuous::{parse_journal_name, parse_segment_name, BaseInde
 use crate::objstore::{ObjectStore, StoreConfig};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
+use crate::wal::RestoreLimit;
 use std::path::{Path, PathBuf};
 
 /// What a restore rebuilt.
@@ -59,8 +60,60 @@ pub async fn restore(store: StoreConfig, prefix: &str, until: Option<i64>, to: &
     }
     let prefix = prefix.trim_matches('/');
     let store = ObjectStore::new(store)?;
+    let states = shipped_states(&store, prefix, keys).await?;
+    restore_states(store, prefix, states, until, to, keys).await
+}
 
-    // Every history's shipped state.
+/// Rebuild `to` (an empty or missing folder) as history `history` was at sequence `seq`:
+/// a position a cut across partitions recorded (see `engine::cuts`). Refused unless the
+/// history shipped under `prefix` holds every commit up to exactly that position.
+pub async fn restore_to_position(store: StoreConfig, prefix: &str, history: &str, seq: u64, to: &Path, keys: &KeyRing) -> Result<RestoreReport> {
+    if to.exists() && std::fs::read_dir(to)?.next().is_some() {
+        bail!("{} isn't empty: restore into a new folder", to.display());
+    }
+    let prefix = prefix.trim_matches('/');
+    let store = ObjectStore::new(store)?;
+    let states = shipped_states(&store, prefix, keys).await?;
+    let state = states.into_iter().find(|s| s.history == history).ok_or_else(|| anyhow!("history {} isn't shipped under {}", history, prefix))?;
+    let bi = state
+        .bases
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.indexed && b.sequence <= seq)
+        .max_by_key(|(_, b)| b.sequence)
+        .map(|(i, _)| i)
+        .ok_or_else(|| anyhow!("history {} has no checked base at or before sequence {}", history, seq))?;
+    let root = format!("{}/history/{}", prefix, state.history);
+    let (store, state) = (&store, &state);
+    into_place(to, |staging| async move { rebuild(store, &root, state, bi, RestoreLimit::Seq(seq), true, &staging, keys).await }).await
+}
+
+/// Rebuild into a staging folder beside `to`, then rename it into place; the staging folder
+/// is removed if the rebuild fails.
+async fn into_place<F, Fut>(to: &Path, rebuild: F) -> Result<RestoreReport>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<RestoreReport>>,
+{
+    let name = to.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("{} isn't a folder name", to.display()))?;
+    let staging = to.with_file_name(format!("{}.restoring-{}", name, ulid::Ulid::generate().to_string().to_ascii_lowercase()));
+    std::fs::create_dir_all(&staging).with_context(|| format!("can't create {}", staging.display()))?;
+    let report = match rebuild(staging.clone()).await {
+        Ok(report) => report,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    if to.exists() {
+        std::fs::remove_dir(to).with_context(|| format!("can't replace the empty folder {}", to.display()))?;
+    }
+    std::fs::rename(&staging, to).with_context(|| format!("can't move the restored data into {}", to.display()))?;
+    Ok(report)
+}
+
+/// Every history's shipped state under `prefix`.
+async fn shipped_states(store: &ObjectStore, prefix: &str, keys: &KeyRing) -> Result<Vec<ShipState>> {
     let mut states: Vec<ShipState> = Vec::new();
     for object in store.list(&format!("{}/history/", prefix)).await? {
         let Some(rest) = object.key.strip_prefix(&format!("{}/history/", prefix)) else { continue };
@@ -79,7 +132,11 @@ pub async fn restore(store: StoreConfig, prefix: &str, until: Option<i64>, to: &
     if states.iter().all(|s| s.bases.is_empty()) {
         bail!("there's nothing shipped under {}", prefix);
     }
+    Ok(states)
+}
 
+/// [`restore`] once the states are read.
+async fn restore_states(store: ObjectStore, prefix: &str, states: Vec<ShipState>, until: Option<i64>, to: &Path, keys: &KeyRing) -> Result<RestoreReport> {
     // The target: an explicit moment, or the latest one a history proves.
     // A history proves a moment only once a base is at or before it (a first pass's boundary
     // can come before its base).
@@ -119,28 +176,14 @@ pub async fn restore(store: StoreConfig, prefix: &str, until: Option<i64>, to: &
         );
     }
     let root = format!("{}/history/{}", prefix, state.history);
-
     // Everything goes into a staging folder beside the target, renamed into place at the end.
-    let name = to.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("{} isn't a folder name", to.display()))?;
-    let staging = to.with_file_name(format!("{}.restoring-{}", name, ulid::Ulid::generate().to_string().to_ascii_lowercase()));
-    std::fs::create_dir_all(&staging).with_context(|| format!("can't create {}", staging.display()))?;
-    let result = rebuild(&store, &root, &state, bi, target, until.is_some(), &staging, keys).await;
-    let report = match result {
-        Ok(report) => report,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(e);
-        }
-    };
-    if to.exists() {
-        std::fs::remove_dir(to).with_context(|| format!("can't replace the empty folder {}", to.display()))?;
-    }
-    std::fs::rename(&staging, to).with_context(|| format!("can't move the restored data into {}", to.display()))?;
-    Ok(report)
+    let explicit = until.is_some();
+    let (store, state) = (&store, &state);
+    into_place(to, |staging| async move { rebuild(store, &root, state, bi, RestoreLimit::Time(target), explicit, &staging, keys).await }).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn rebuild(store: &ObjectStore, root: &str, state: &ShipState, bi: usize, target: i64, explicit: bool, to: &Path, keys: &KeyRing) -> Result<RestoreReport> {
+async fn rebuild(store: &ObjectStore, root: &str, state: &ShipState, bi: usize, limit: RestoreLimit, explicit: bool, to: &Path, keys: &KeyRing) -> Result<RestoreReport> {
     let base = &state.bases[bi];
     let base_prefix = format!("{}/base/{:020}/", root, base.sequence);
 
@@ -193,6 +236,7 @@ async fn rebuild(store: &ObjectStore, root: &str, state: &ShipState, bi: usize, 
         list
     };
     let (mut count, mut cut) = (0, false);
+    let (mut last_seq, mut last_time) = (base.sequence, base.created);
     for (first, key, len) in segments {
         let bytes = store.get(&key).await?.ok_or_else(|| anyhow!("{} vanished", key))?;
         if len.is_some_and(|l| l != bytes.len() as u64) {
@@ -201,11 +245,26 @@ async fn rebuild(store: &ObjectStore, root: &str, state: &ShipState, bi: usize, 
         let path = to.join("wal").join(format!("{:020}.wal", first));
         write_new(&path, &bytes)?;
         count += 1;
-        if crate::wal::cut_after_time(&path, keys, target, base.indexed)? {
+        let kept = crate::wal::cut_after(&path, keys, limit, base.indexed)?;
+        if kept.last_seq > 0 {
+            (last_seq, last_time) = (kept.last_seq, kept.last_time);
+        }
+        if kept.cut {
             cut = true;
             break;
         }
     }
+    // A position is restored only if the history holds every commit up to exactly it (a
+    // moment's proof is the state's `proven_until`, checked before).
+    let target = match limit {
+        RestoreLimit::Time(target) => target,
+        RestoreLimit::Seq(seq) => {
+            if last_seq != seq {
+                bail!("history {} is shipped through sequence {}, not {}: shipping may be behind", state.history, last_seq, seq);
+            }
+            last_time
+        }
+    };
 
     // The catalog as of the target: the newest journal entry since the base took its catalog.
     let mut catalog_from = None;

@@ -113,6 +113,14 @@ A crash at any step leaves s owned by exactly one partition. Before the flip it'
   - Unit test: a hold stops decisions until it's released or expires.
   - Left for step 4: the cut age on the dashboard, and the TTL following the point-in-time retention.
 
+- **Stage 5, step 2 (done):** restore to a position.
+  - `wal::cut_after` cuts a segment at a time or at a sequence number (`RestoreLimit`). A sequence number inside a commit is an error, since cuts record positions between commits.
+  - `restore::restore_to_position(store, prefix, history, seq, to, keys)` takes the newest checked base at or before `seq` in that history, then the chained segments, cut exactly at `seq`. It refuses unless the history holds every commit up to exactly `seq` ("shipped through N, not M").
+  - The catalog journal entry used is the newest one at or before the last kept commit's time, as a time restore picks it.
+  - Time restores share the same staging and rename code (`into_place`).
+  - Unit test: a batch is kept whole, a position inside a commit is refused, and a position past the end reports where the history ends.
+  - The end-to-end test against S3 comes with step 3.
+
 ## Decisions (user, 2026-12-07)
 
 1. Cuts every 1 s by default (`partitioning.cut_interval_ms = 1000`): restore precision 1 s.

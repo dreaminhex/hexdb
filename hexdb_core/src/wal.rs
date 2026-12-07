@@ -575,6 +575,31 @@ pub fn replay(dir: &Path, keys: &crate::crypt::KeyRing, mut apply: impl FnMut(Wa
 /// `strict` (a shipped, closed segment), bytes that don't frame a whole record are
 /// an error rather than the end of the segment.
 pub fn cut_after_time(path: &Path, keys: &crate::crypt::KeyRing, until: i64, strict: bool) -> Result<bool> {
+    Ok(cut_after(path, keys, RestoreLimit::Time(until), strict)?.cut)
+}
+
+/// Where a point-in-time restore stops: after the last commit at or before a moment, or
+/// exactly at a sequence number (a position a cut across partitions recorded).
+#[derive(Debug, Clone, Copy)]
+pub enum RestoreLimit {
+    Time(i64),
+    Seq(u64),
+}
+
+/// What [`cut_after`] kept of a segment.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CutOutcome {
+    /// A later record was found and cut off: the segment is the restore's last.
+    pub cut: bool,
+    /// The last sequence number and commit time kept (0 when none was).
+    pub last_seq: u64,
+    pub last_time: i64,
+}
+
+/// [`cut_after_time`] for either kind of limit. A position inside a commit is an error: a
+/// cut records positions between commits.
+pub fn cut_after(path: &Path, keys: &crate::crypt::KeyRing, limit: RestoreLimit, strict: bool) -> Result<CutOutcome> {
+    let mut kept = CutOutcome::default();
     let bytes = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let mut offset = 0usize;
     while offset < bytes.len() {
@@ -590,15 +615,26 @@ pub fn cut_after_time(path: &Path, keys: &crate::crypt::KeyRing, until: i64, str
         }
         let len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap_or_default()) as usize;
         let record = decode_record(keys, &bytes[offset + 4..offset + 4 + len]).with_context(|| format!("unreadable record in {}", path.display()))?;
-        if record.time > until {
+        let beyond = match limit {
+            RestoreLimit::Time(until) => record.time > until,
+            RestoreLimit::Seq(until) => {
+                if record.seq <= until && record.last_seq() > until {
+                    bail!("sequence {} falls inside a commit ({}..={}) in {}", until, record.seq, record.last_seq(), path.display());
+                }
+                record.seq > until
+            }
+        };
+        if beyond {
             let file = OpenOptions::new().write(true).open(path)?;
             file.set_len(offset as u64)?;
             file.sync_all()?;
-            return Ok(true);
+            kept.cut = true;
+            return Ok(kept);
         }
+        (kept.last_seq, kept.last_time) = (record.last_seq(), record.time);
         offset += 4 + len;
     }
-    Ok(false)
+    Ok(kept)
 }
 
 fn read_segment(path: &Path, keys: &crate::crypt::KeyRing, is_last: bool, stats: &mut ReplayStats, apply: &mut dyn FnMut(WalRecord) -> bool) -> Result<()> {
@@ -736,6 +772,44 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hexdb-wal-test-{}", Ulid::generate()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn a_segment_is_cut_at_a_position_between_commits() {
+        let write = |records: Vec<WalRecord>| async move {
+            let dir = temp_dir();
+            let wal = WalWriter::start(&dir, &key(), 0, true, 1).unwrap();
+            for record in records {
+                wal.append(record).await.unwrap().wait().await.unwrap();
+            }
+            wal.shutdown().await.unwrap();
+            let segment = list_segments(&dir).unwrap().remove(0).1;
+            (dir, segment)
+        };
+        // Commits 1, 2..=3 (a batch of two) and 4.
+        let batch = WalRecord { seq: 2, time: 1002, created: Vec::new(), origin: None, op: WalOp::Batch(vec![put(2).op, put(3).op]) };
+        let records = || vec![put(1), batch.clone(), put(4)];
+
+        let (dir, segment) = write(records()).await;
+        let kept = cut_after(&segment, &key(), RestoreLimit::Seq(3), true).unwrap();
+        assert!(kept.cut);
+        assert_eq!((kept.last_seq, kept.last_time), (3, 1002));
+        let mut seqs = Vec::new();
+        replay(&dir, &key(), |r| seqs.push(r.seq)).unwrap();
+        assert_eq!(seqs, vec![1, 2], "the batch is kept whole, commit 4 is cut");
+        fs::remove_dir_all(&dir).ok();
+
+        // A position inside a commit isn't one a cut records.
+        let (dir, segment) = write(records()).await;
+        assert!(cut_after(&segment, &key(), RestoreLimit::Seq(2), true).is_err());
+        fs::remove_dir_all(&dir).ok();
+
+        // A position past the end keeps everything and says where it ends.
+        let (dir, segment) = write(records()).await;
+        let kept = cut_after(&segment, &key(), RestoreLimit::Seq(9), true).unwrap();
+        assert!(!kept.cut);
+        assert_eq!(kept.last_seq, 4);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
