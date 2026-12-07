@@ -391,9 +391,18 @@ impl HexDBEngine {
             Some(first) if commit => Ok(record.items.iter().enumerate().map(|(i, item)| (DocKey::new(&item.tessellation, item.id), first + 1 + i as u64)).collect()),
             Some(_) => Ok(Vec::new()),
             // The documents were held, so their versions can't have changed; the record can,
-            // if this was finished concurrently.
-            None if self.read_latest(&DocKey::new(TX_PREPARED_TESSELLATION, tx)).await?.0.is_none() => Ok(Vec::new()),
-            None => Err(anyhow!("prepared transaction {} couldn't be applied: a held document changed", tx)),
+            // if this was finished concurrently. Then this answers once that commit is on the
+            // replicas `min_acks` asks for, as that call does, so the coordinator can't forget
+            // its decision while this partition might still lose the commit.
+            None => match self.read_latest(&DocKey::new(TX_PREPARED_TESSELLATION, tx)).await? {
+                (None, gone) => {
+                    if gone > 0 {
+                        self.wait_for_acks(gone, &[TX_PREPARED_TESSELLATION]).await?;
+                    }
+                    Ok(Vec::new())
+                }
+                (Some(_), _) => Err(anyhow!("prepared transaction {} couldn't be applied: a held document changed", tx)),
+            },
         }
     }
 }

@@ -237,18 +237,24 @@ pub async fn slice_snapshot(
     // Served by replicas: no Overseer check.
     verify_signature(&engine, &headers, &method, &uri, b"")?;
     let Query(params) = params?;
-    let (source_id, applied_seq) = {
+    let slices = params.slices.unwrap_or(hexdb_core::slicing::ALL_SLICES);
+    // An Overseer serves slices only of other partitions: its history holds what they had
+    // when the lattice was split (nothing, since a lattice splits only while empty), and
+    // nothing it writes changes them. A new Overseer of their partition collects them so.
+    let foreign = engine.is_writable() && !engine.partition_map().is_single() && slices & engine.owned_slices() == 0;
+    let (source_id, applied_seq) = if foreign {
+        (engine.history_id(), engine.changes.published_seq())
+    } else {
         let status = engine.replication.lock().unwrap();
         (status.history.clone().unwrap_or_default(), status.applied_seq)
     };
-    if engine.is_writable() || source_id.is_empty() {
+    if (engine.is_writable() && !foreign) || source_id.is_empty() {
         return Err(ApiError::new(StatusCode::CONFLICT, "not_a_replica", "Only a replica serves its slices this way."));
     }
     let after = match params.after.as_deref() {
         Some(a) => Some(Ulid::from_string(a).map_err(|_| ApiError::invalid("after must be a document ID."))?),
         None => None,
     };
-    let slices = params.slices.unwrap_or(hexdb_core::slicing::ALL_SLICES);
     let (documents, next) = if engine.tessellation_exists(&tess) {
         let (reading, limit) = (engine.clone(), params.limit.unwrap_or(500).clamp(1, 5000));
         hexdb_core::tasks::in_background(async move { reading.snapshot_page(&tess, after, limit, slices).await }).await?

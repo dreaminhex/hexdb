@@ -204,7 +204,8 @@ impl SystemFollower {
     /// Every tessellation's definition (indexes, schemas, quotas) from partition 0.
     async fn sync_catalog(&mut self, base: &str) -> Result<()> {
         let meta: SnapshotMeta = self.get_ok(&format!("{}/lattice/catalog?scope=catalog", base)).await?;
-        for (name, info) in &meta.tessellations {
+        // Those this partition keeps itself (an older partition 0 sends them too) stay as they are.
+        for (name, info) in meta.tessellations.iter().filter(|(name, _)| !self.engine.kept_per_partition(name)) {
             self.engine.ensure_replicated_tessellation(name)?;
             self.engine.set_replicated_kind(name, &info.kind)?;
             self.engine.reconcile_indexes(name, &info.indexes).await?;

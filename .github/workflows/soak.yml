@@ -1,0 +1,49 @@
+name: Soak
+
+# Partitioning stage 3: transfers across partitions with failovers, on a lattice of two
+# partitions of three hexes each (hexdb_tests/tests/partition_soak.rs). Minutes long, so
+# it runs on demand. A nightly schedule comes once it passes reliably: it still finds
+# failover problems (hexes trading the Overseer role back and forth under load).
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: How long the workload runs (seconds)
+        default: '600'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  partitions:
+    name: Transfers across partitions
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        run: cargo build --locked -p hexdb_api -p hexdb_tests --tests
+      - name: Soak
+        env:
+          SOAK_SECONDS: ${{ inputs.seconds || '600' }}
+          HEXDB_TEST_KEEP: "1"
+          HEXDB_TEST_DIR: ${{ runner.temp }}/hexdb-tests
+        run: cargo test --locked -p hexdb_tests --test partition_soak -- --ignored --nocapture
+      - name: Keep the test servers' logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: soak-logs
+          path: |
+            ${{ runner.temp }}/hexdb-tests/*/server.log
+            ${{ runner.temp }}/hexdb-tests/*/test.txt

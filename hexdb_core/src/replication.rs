@@ -475,8 +475,16 @@ impl HexDBEngine {
             // A hex outside partition 0 leaves out what its replicas get from partition 0 directly.
             FeedScope::Group => !self.from_system_stream(tessellation),
             FeedScope::System => self.in_system_scope(tessellation),
-            FeedScope::Catalog => true,
+            // Every definition but those each partition keeps itself (the trash, the delete
+            // history, transaction records, reservations...): another partition's indexes on
+            // those aren't its own, and copying them would drop one it's building.
+            FeedScope::Catalog => !self.kept_per_partition(tessellation),
         }
+    }
+
+    /// A system tessellation each partition (or hex) keeps for itself, definition and all.
+    pub fn kept_per_partition(&self, tessellation: &str) -> bool {
+        self.is_system_tessellation(tessellation) && !self.in_system_scope(tessellation)
     }
 
     /// [`Self::snapshot_meta`] for a feed scope.
@@ -1257,7 +1265,9 @@ impl Follower {
                     if page.source_id != cursor.source_id {
                         bail!("'{}' follows another history now", holder.name);
                     }
-                    if *position.get_or_insert(page.applied_seq) != page.applied_seq {
+                    // The Overseer of another partition moves on, but nothing it writes is in
+                    // these slices (see the slice snapshot).
+                    if *position.get_or_insert(page.applied_seq) != page.applied_seq && engine.in_my_group(&holder.id) {
                         bail!("'{}' moved on while its slices were being copied", holder.name);
                     }
                     let writes: Vec<ReplicaWrite> = page.documents.into_iter().map(ReplicaWrite::Put).collect();
