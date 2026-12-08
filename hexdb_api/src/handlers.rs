@@ -648,6 +648,14 @@ pub async fn continuous_backups(State(engine): Engine, Auth(principal): Auth) ->
     principal.require_action(Action::Maintenance)?;
     let mut status = engine.continuous_status();
     status["this_hex_ships"] = json!(engine.is_writable());
+    // A split lattice restores to cuts: partition 0's Overseer takes them.
+    if !engine.partition_map().is_single() {
+        status["cuts"] = json!({
+            "last": engine.last_cut_ms(),
+            "interval_ms": engine.config.partitioning.cut_interval_ms,
+            "taken_here": engine.my_partition() == Some(0) && engine.is_writable(),
+        });
+    }
     Ok(Json(status).into_response())
 }
 

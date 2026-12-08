@@ -448,6 +448,10 @@ function ContinuousCard() {
   const failing = !!c.failing_since
   // The first pass ships a whole base and can take minutes; until it's done nothing else is known.
   const firstPass = !c.last_pass && !failing ? c.in_progress : null
+  // A split lattice restores to the latest cut at or before a moment; late cuts lose precision.
+  const cuts = c.cuts?.taken_here ? c.cuts : null
+  const cutAge = cuts?.last ? Date.now() - cuts.last : null
+  const cutsLate = !!cuts && (cutAge === null || cutAge > Math.max(10 * cuts.interval_ms, 30_000))
   return (
     <Card>
       <CardHeader>
@@ -491,7 +495,14 @@ function ContinuousCard() {
           <span>Oldest restorable moment: {when(c.oldest_restorable)}</span>
           <span>Latest restorable moment: {when(c.latest_restorable)}</span>
           <span>Last base: {when(c.last_base?.created)}</span>
+          {cuts && <span>Last cut: {cutAge === null ? "none yet" : `${Math.max(0, Math.round(cutAge / 1000))} s ago`}</span>}
         </div>
+        {cutsLate && (
+          <p className="flex items-start gap-2 text-amber-600 dark:text-amber-400">
+            <IconAlertTriangle className="mt-0.5 size-4 shrink-0" /> No recent cut across the partitions: a partition isn't answering, so a restore can
+            only go back to the last cut taken.
+          </p>
+        )}
       </CardContent>
     </Card>
   )

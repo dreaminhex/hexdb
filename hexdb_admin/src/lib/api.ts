@@ -1225,6 +1225,8 @@ export interface ContinuousBackups {
   waiting?: string | null
   /** The pass running now: when it started and its step (base backup, file content, changes, retention). */
   in_progress?: { since: number; step: string } | null
+  /** A split lattice: the cuts a restore goes back to (taken by partition 0's Overseer). */
+  cuts?: { last: number | null; interval_ms: number; taken_here: boolean }
 }
 
 export interface NewUser {

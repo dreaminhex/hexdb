@@ -505,7 +505,7 @@ async fn latest_cut(folder: &Path, target: i64, config: &crate::config::HexConfi
     engine.shutdown().await?;
     found?.ok_or_else(|| {
         anyhow!(
-            "partition 0 holds no cut at or before {}: cuts are taken while the lattice is split (partitioning.cut_interval_ms) and kept 30 days. To restore one partition by itself, pass --prefix <prefix>/partition-N.",
+            "partition 0 holds no cut at or before {}: cuts are taken while the lattice is split (partitioning.cut_interval_ms) and kept as long as the point-in-time retention. To restore one partition by itself, pass --prefix <prefix>/partition-N.",
             when(target)
         )
     })

@@ -28,7 +28,7 @@ pub const CUTS_TESSELLATION: &str = "_cuts";
 const HOLD_FOR: Duration = Duration::from_secs(2);
 /// How long a hold waits for decisions already being recorded.
 const HOLD_WAIT: Duration = Duration::from_secs(1);
-/// Cuts are kept this long (their TTL).
+/// Cuts are kept this long (their TTL) when shipping for point-in-time restore is off.
 const KEEP_FOR_DAYS: i64 = 30;
 
 /// A step of taking a cut, sent to each partition's Overseer.
@@ -354,6 +354,15 @@ impl HexDBEngine {
         Err(anyhow!("Backup {} at a cut failed, and its parts were removed: {}", name, failures.join("; ")))
     }
 
+    /// How long a cut is kept: as long as a point-in-time restore can reach back (the retention
+    /// window, plus the base before it that retention keeps), and a day to spare.
+    fn keep_cuts_ms(&self) -> i64 {
+        match self.continuous_config() {
+            Some(c) => (c.retention_days as i64 + 1) * 86_400_000 + c.base_hours as i64 * 3_600_000,
+            None => KEEP_FOR_DAYS * 86_400_000,
+        }
+    }
+
     /// When this hex last recorded a cut (epoch millis): partition 0's Overseer, which takes them.
     pub fn last_cut_ms(&self) -> Option<i64> {
         self.cuts.last_ms()
@@ -390,7 +399,7 @@ impl HexDBEngine {
             id: cut,
             tessellation: CUTS_TESSELLATION.into(),
             data: crate::document::infer_fields_from_json(&data),
-            ttl: Some(now + KEEP_FOR_DAYS * 86_400_000),
+            ttl: Some(now + self.keep_cuts_ms()),
         };
         self.ensure_system_tessellation(CUTS_TESSELLATION)?;
         self.commit(vec![BatchItem { key: DocKey::new(CUTS_TESSELLATION, cut), op: WalOp::Put(doc), expected_seq: None }]).await?;
