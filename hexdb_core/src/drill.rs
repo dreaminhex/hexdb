@@ -170,7 +170,17 @@ impl HexDBEngine {
         state.skipped_in_row = 0;
 
         info!("🧪 Restore drill: checking backup {}.", name);
+        // Partition 0's part of a backup at a cut: the other partitions' parts must be there too.
+        let missing_parts = self.missing_cut_parts(newest).await;
         match self.check_in_child(VERIFY_ARG, &folder, serde_json::to_vec(&self.config)?).await {
+            Ok(report) if report.ok && !missing_parts.is_empty() => {
+                record.outcome = "failed".into();
+                record.reason = Some(format!("this part restores, but not every partition's part is there: {}", missing_parts.join("; ")));
+                record.report = Some(serde_json::to_value(&report)?);
+                error!("❌ Restore drill: backup {}: {}.", name, record.reason.as_deref().unwrap_or_default());
+                self.audit("system", "backup.verify_failed", &name, json!({ "missing_parts": missing_parts })).await;
+                self.raise_drill(&record, &format!("Backup {} was taken at a cut across partitions, and not every partition's part is on that partition's Overseer:\n- {}\n\nWithout every part the lattice can't be restored to that point. If a partition's Overseer changed since, the part is on the previous one. Take a new backup.", name, missing_parts.join("\n- "))).await;
+            }
             Ok(report) if report.ok => {
                 state.last_ok = Some(now);
                 info!("🧪 Restore drill: backup {} restores ({} documents, {} file chunks, {} ms).", name, report.content.documents, report.content.chunks, report.millis);

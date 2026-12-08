@@ -76,6 +76,12 @@ pub async fn verify_backup(backup: &Path, config: &HexConfig, keys: Arc<KeyRing>
     if manifest["complete"].as_bool() == Some(false) {
         report.source.push_str(" (holds only one hex's part of the lattice)");
     }
+    if let Some(cut) = manifest["cut"]["id"].as_str() {
+        report.source.push_str(&format!(
+            " (partition {}'s part, of {}, of a lattice backup at cut {}: the other parts are on the other partitions' Overseers)",
+            manifest["cut"]["partition"], manifest["cut"]["partitions"], cut
+        ));
+    }
 
     // Every file the backup wrote is there, at its length.
     let listed: Option<BTreeMap<String, u64>> = match crate::crypt::read_sealed_file(&backup.join(BACKUP_CONTENTS), &keys)? {

@@ -287,6 +287,15 @@ fn lattice_backup_elsewhere(engine: &HexDBEngine, request: &Request) -> bool {
     matches!(crate::handlers::backup_scope(scope.as_deref()), Ok(hexdb_core::engine::BackupScope::Lattice)) && !engine.backup_coverage().1
 }
 
+/// A lattice backup of a split lattice is taken at a cut by partition 0's Overseer.
+fn split_lattice_backup(engine: &HexDBEngine, request: &Request) -> Option<u32> {
+    if request.method() != Method::POST || request.uri().path() != "/backup" || engine.partition_map().is_single() {
+        return None;
+    }
+    let scope = axum::extract::Query::<crate::handlers::BackupQuery>::try_from_uri(request.uri()).ok().and_then(|q| q.0.scope);
+    matches!(crate::handlers::backup_scope(scope.as_deref()), Ok(hexdb_core::engine::BackupScope::Lattice)).then_some(0)
+}
+
 fn handled_locally(method: &Method, path: &str) -> bool {
     // A rolling update runs on the Overseer, so it's the one that can say how it's going.
     // Quarantine lives on the Overseer (it scans every upload), so reads of it go there too.
@@ -534,7 +543,7 @@ pub async fn forward_writes(State(engine): State<Arc<HexDBEngine>>, request: Req
     // So does a lattice backup sent to a replica that doesn't hold the whole lattice.
     let partial = (!engine.is_writable() && engine.is_partial_replica() && !answers_without_data(&path)) || lattice_backup_elsewhere(&engine, &request);
     // A write that another partition must run goes to that partition's Overseer.
-    let elsewhere = keyed_transaction_partition(&engine, &request).or_else(|| routed_partition(&engine, request.method(), &path)).filter(|p| Some(*p) != engine.my_partition());
+    let elsewhere = keyed_transaction_partition(&engine, &request).or_else(|| routed_partition(&engine, request.method(), &path)).or_else(|| split_lattice_backup(&engine, &request)).filter(|p| Some(*p) != engine.my_partition());
     // An Overseer handing its role over passes writes on to the next one.
     let writing_here = engine.is_writable() && !hexdb_core::updates::stepping_down();
     let mut request = request;

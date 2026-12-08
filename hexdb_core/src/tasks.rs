@@ -206,6 +206,7 @@ pub fn spawn_transaction_recovery_task(engine: Arc<HexDBEngine>, shutdown_rx: wa
 /// On partition 0's Overseer of a split lattice, take a cut every
 /// `partitioning.cut_interval_ms` (see `crate::engine::cuts`).
 pub fn spawn_cut_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {
+    engine.set_shared();
     let every = engine.config.partitioning.cut_interval_ms;
     if every == 0 {
         return;

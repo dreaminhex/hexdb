@@ -383,10 +383,35 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     let dead = b.request(Method::POST, "/queues/dead/receive", Some(&json!({ "wait_seconds": 5 })), &[])?.body;
     assert_eq!(dead["messages"][0]["body"], "once", "{}", dead);
 
-    // No hex holds a partitioned lattice whole: a lattice backup is refused, partition by partition instead.
-    let res = a.request(Method::POST, "/backup", None, &[])?;
-    assert_eq!(res.status, 503, "{}", res.body);
-    assert!(res.body.to_string().contains("partition by partition"), "{}", res.body);
+    // A lattice backup is taken at a cut, one part per partition on its Overseer. Sent to B,
+    // it goes to partition 0's Overseer (A), which takes it.
+    let res = b.request(Method::POST, "/backup", Some(&json!({ "name": "at-cut" })), &[])?;
+    assert_eq!(res.status, 201, "{}", res.body);
+    assert_eq!(res.body["cut"]["partitions"], 2, "{}", res.body);
+    assert_eq!(res.body["cut"]["positions"].as_array().map(Vec::len), Some(2), "{}", res.body);
+    let manifest = |s: &TestServer| -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(s.dir().join("backups/at-cut/backup.json"))?)?) };
+    let (ma, mb) = (manifest(&a)?, manifest(&b)?);
+    assert_eq!((ma["cut"]["partition"].clone(), mb["cut"]["partition"].clone()), (json!(0), json!(1)), "{} {}", ma, mb);
+    assert_eq!(ma["cut"]["id"], mb["cut"]["id"], "one cut");
+    assert!(ma["complete"] == true && mb["complete"] == true && mb["scope"] == "partition", "{}", mb);
+    // A's drill checks its own part and that B's is there; without B's part it fails.
+    let drill = |name: &str| -> Result<Value> {
+        let before = a.request(Method::GET, "/backups/drill", None, &[])?.body["last"]["at"].as_i64();
+        let res = a.request(Method::POST, "/backups/drill", None, &[])?;
+        assert!(res.status.is_success(), "{}", res.body);
+        let mut last = Value::Null;
+        wait_until(Duration::from_secs(60), name, || {
+            last = a.request(Method::GET, "/backups/drill", None, &[])?.body["last"].clone();
+            Ok(last["at"].as_i64() != before)
+        })?;
+        Ok(last)
+    };
+    let ok = drill("the drill")?;
+    assert_eq!(ok["outcome"], "ok", "{}", ok);
+    std::fs::remove_dir_all(b.dir().join("backups/at-cut"))?;
+    let failed = drill("the drill without B's part")?;
+    assert_eq!(failed["outcome"], "failed", "{}", failed);
+    assert!(failed["reason"].as_str().unwrap_or_default().contains("partition 1"), "{}", failed);
 
     // What can't be merged yet is refused, not answered from one partition.
     for (path, body) in [("/orders/_aggregate", json!({ "group_by": [], "aggregates": [{ "op": "count" }] })), ("/sql", json!({ "query": "SELECT COUNT(*) FROM orders" }))] {

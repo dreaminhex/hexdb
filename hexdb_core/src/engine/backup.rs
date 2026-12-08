@@ -22,6 +22,8 @@
 //      replica's file content can lag). A lattice backup (the default scope)
 //      refuses to run unless both are complete; the API forwards it to the
 //      Overseer from a hex that isn't. A hex backup records them and runs anyway.
+//      A split lattice's lattice backup is one part per partition, all at one
+//      cut (see `cuts::backup_at_cut`).
 //
 // Restoring is starting a hex on the backup folder (with the same encryption
 // keys): recovery replays the copied WAL segments on top of the SSTables, as
@@ -56,6 +58,9 @@ pub enum BackupScope {
     Lattice,
     /// Whatever this hex holds (a sliced replica's part, say).
     Hex,
+    /// One partition's part of a split lattice's backup at a cut, on that partition's
+    /// Overseer (see `backup_at_cut`).
+    Partition,
 }
 
 impl BackupScope {
@@ -63,8 +68,30 @@ impl BackupScope {
         match self {
             BackupScope::Lattice => "lattice",
             BackupScope::Hex => "hex",
+            BackupScope::Partition => "partition",
         }
     }
+}
+
+/// The cut a split lattice's backup was taken at, in each part's `backup.json`.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+pub struct BackupCut {
+    pub id: String,
+    /// This part's partition, and how many partitions the lattice had.
+    pub partition: u32,
+    pub partitions: u32,
+    /// The partition map's epoch on this hex when it fixed its position.
+    pub epoch: u64,
+    /// Every part's position (in the answer to the backup request; not in the parts' manifests).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positions: Vec<super::CutPosition>,
+}
+
+/// A part of a backup at a cut: the backup tells `pinned` its sequence once its position is
+/// fixed and checked, while the cut's hold is in place; the copying goes on after that.
+pub(crate) struct PartOfCut<'a> {
+    pub(crate) cut: ulid::Ulid,
+    pub(crate) pinned: &'a mut Option<tokio::sync::oneshot::Sender<std::result::Result<u64, String>>>,
 }
 
 /// What a backup wrote.
@@ -97,6 +124,9 @@ pub struct BackupInfo {
     /// catalog changes from then on (see `continuous`).
     #[serde(skip)]
     pub catalog_at: i64,
+    /// A split lattice's backup: the cut its parts were taken at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut: Option<BackupCut>,
 }
 
 /// Every file of a backup and its length (sealed: the paths carry tessellation names), so a
@@ -151,7 +181,7 @@ impl CopyStats {
     }
 }
 
-fn invalid(message: String) -> anyhow::Error {
+pub(crate) fn invalid(message: String) -> anyhow::Error {
     crate::engine::EngineError::Invalid(message).into()
 }
 
@@ -244,7 +274,7 @@ impl CopyJob {
 }
 
 /// Backup names: letters, digits, `-` and `_`.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 100 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
@@ -271,8 +301,17 @@ impl HexDBEngine {
         (crate::slicing::count(r.slices_held), complete)
     }
 
-    /// Write a consistent backup of this hex's data (see the module comment).
+    /// Write a consistent backup of this hex's data (see the module comment). A lattice
+    /// backup of a split lattice is taken at a cut, one part per partition (`backup_at_cut`).
     pub async fn backup(&self, name: Option<&str>, scope: BackupScope) -> Result<BackupInfo> {
+        match scope {
+            BackupScope::Lattice if !self.partition_map().is_single() => self.backup_at_cut(name).await,
+            BackupScope::Partition => Err(invalid("A partition's part is taken only as part of a lattice backup at a cut.".into())),
+            _ => self.backup_with(name, scope, None).await,
+        }
+    }
+
+    pub(crate) async fn backup_with(&self, name: Option<&str>, scope: BackupScope, mut part: Option<PartOfCut<'_>>) -> Result<BackupInfo> {
         let started = std::time::Instant::now();
         let root = self.backup_dir();
         if root.starts_with(&self.storage_dir) {
@@ -290,12 +329,14 @@ impl HexDBEngine {
         };
         // What the backup covers, at that position.
         let role = self.role();
-        let (slices, documents_complete) = self.backup_coverage();
-        if scope == BackupScope::Lattice && !self.partition_map().is_single() {
-            return Err(crate::engine::EngineError::Unavailable(
-                "A partitioned lattice (a preview) is backed up partition by partition: ask each partition's Overseer for scope=hex. The backups aren't one consistent point across partitions yet.".into(),
-            )
-            .into());
+        let (slices, mut documents_complete) = self.backup_coverage();
+        let map = self.partition_map();
+        if scope == BackupScope::Partition {
+            // The part holds its whole partition: an Overseer not rebuilding.
+            documents_complete = self.is_writable() && self.replication.lock().unwrap().rebuilding.is_none();
+            if !documents_complete {
+                return Err(crate::engine::EngineError::Unavailable(format!("This {} isn't its partition's Overseer with all of its data right now, so it can't take the partition's part.", role)).into());
+            }
         }
         if scope == BackupScope::Lattice && !documents_complete {
             return Err(crate::engine::EngineError::Unavailable(format!(
@@ -305,7 +346,7 @@ impl HexDBEngine {
             .into());
         }
         let missing_file_chunks = self.missing_file_chunks().await?;
-        if scope == BackupScope::Lattice && missing_file_chunks > 0 {
+        if scope != BackupScope::Hex && missing_file_chunks > 0 {
             return Err(crate::engine::EngineError::Unavailable(format!(
                 "{} chunk(s) of file content aren't on this hex yet, so a lattice backup here would miss them. Try again shortly.",
                 missing_file_chunks
@@ -333,6 +374,17 @@ impl HexDBEngine {
             fs::remove_dir_all(&partial).with_context(|| format!("can't clear {}", partial.display()))?;
         }
         fs::create_dir_all(partial.join("wal")).with_context(|| format!("can't create {}", partial.display()))?;
+        let cut = part.as_ref().map(|p| BackupCut {
+            id: p.cut.to_string(),
+            partition: self.my_partition().unwrap_or(0),
+            partitions: map.partitions.len() as u32,
+            epoch: map.epoch,
+            positions: Vec::new(),
+        });
+        // Fixed and checked: the cut's hold can be released while the copy goes on.
+        if let Some(pinned) = part.as_mut().and_then(|p| p.pinned.take()) {
+            let _ = pinned.send(Ok(sequence));
+        }
 
         // The copying runs on the blocking pool; compaction stays held off.
         let (_compaction, tables) = self.sst.hold_tables().await;
@@ -359,6 +411,7 @@ impl HexDBEngine {
                 "complete": complete,
                 "scope": scope.as_str(),
                 "missing_file_chunks": missing_file_chunks,
+                "cut": cut,
             }),
         };
         let result = tokio::task::spawn_blocking(move || job.run())
@@ -380,6 +433,7 @@ impl HexDBEngine {
                 scope: scope.as_str().to_string(),
                 missing_file_chunks,
                 catalog_at,
+                cut,
             });
 
         match result {

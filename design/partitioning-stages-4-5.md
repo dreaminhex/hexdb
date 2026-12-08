@@ -128,6 +128,14 @@ A crash at any step leaves s owned by exactly one partition. Before the flip it'
   - The map comes back with partition 0 (`_partitions`). Commits prepared but undecided at the cut are settled by the usual recovery when the hexes start.
   - Test: `point_in_time.rs` `a_split_lattice_restores_to_one_cut`. Transactions set one counter on an account in each partition. Each partition, restored and started by itself, shows the counter from before the moment.
 
+- **Stage 5, step 4 (done):** backups and drills at a cut.
+  - Answered: a hex fixes a backup's position in milliseconds (a WAL rotation under the state lock), so each part is fixed inside the cut's hold. The parts' positions needn't equal the hold's positions: any positions read while every partition holds its decisions are a cut.
+  - User decision (2026-12-08): each part stays a local backup folder on its partition's Overseer (no upload to the object store).
+  - `POST /backup` (scope lattice) on a split lattice goes to partition 0's Overseer: `cuts::backup_at_cut` holds every partition, has each fix its part (`CutCall::Backup`, which answers once the position is fixed and copies on), releases, and waits for every part (`CutCall::BackupState`). A lost hold or a failed part removes every part (`CutCall::Discard`, deferred while a part still copies); a lost hold is tried three times.
+  - Each part's `backup.json` has `cut` (id, partition, partitions, epoch); `verify-backup` names it. The drill on partition 0's Overseer also asks each partition's Overseer for its part.
+  - Test: `partitions.rs` (the backup at a cut, forwarded from partition 1, and the drill with and without partition 1's part).
+  - Still open from step 1: the cut age on the dashboard, and the cut TTL following the point-in-time retention.
+
 ## Decisions (user, 2026-12-07)
 
 1. Cuts every 1 s by default (`partitioning.cut_interval_ms = 1000`): restore precision 1 s.
