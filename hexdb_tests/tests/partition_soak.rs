@@ -5,12 +5,18 @@
 //! At the end: no money appeared or vanished, every transfer is applied whole or not at
 //! all, none twice, and every one that was answered 200 is there.
 //!
+//! Partitioning stage 5: with `HEXDB_TEST_S3_ENDPOINT` set, the partitions also ship their
+//! history and take a cut every 200 ms. Afterwards the lattice is restored to the cuts at
+//! three moments of the run; each restored lattice, started as one hex per partition, must
+//! balance its books too and hold every transfer answered 200 well before its cut.
+//!
 //! Ignored by default (minutes long): the scheduled `soak` workflow runs it. Locally:
 //! `cargo test -p hexdb_tests --test partition_soak -- --ignored --nocapture`, with
 //! `SOAK_SECONDS` (default 180) for how long the workload runs.
 
 use anyhow::{bail, Result};
-use hexdb_tests::{TestOptions, TestServer, TEST_ADMIN_PASSWORD};
+use hexdb_core::objstore::{ObjectStore, StoreConfig};
+use hexdb_tests::{ApiResponse, TestOptions, TestServer, TEST_ADMIN_PASSWORD, TEST_ENCRYPTION_KEY};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +29,22 @@ const START_BALANCE: i64 = 1_000;
 const WORKERS: usize = 4;
 /// Hexes 0-2 form partition 0, 3-5 partition 1.
 const HEXES: usize = 6;
+
+/// Where the partitions ship their history, when a test store is configured (as in point_in_time.rs).
+fn store_config() -> Option<StoreConfig> {
+    let endpoint = std::env::var("HEXDB_TEST_S3_ENDPOINT").ok()?;
+    Some(StoreConfig {
+        endpoint,
+        bucket: "hexdb-pitr-tests".into(),
+        region: "us-east-1".into(),
+        access_key_id: std::env::var("HEXDB_TEST_S3_KEY").unwrap_or_else(|_| "rustfsadmin".into()),
+        secret_access_key: std::env::var("HEXDB_TEST_S3_SECRET").unwrap_or_else(|_| "rustfsadmin".into()),
+    })
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
 
 fn wait_until(timeout: Duration, what: &str, mut check: impl FnMut() -> Result<bool>) -> Result<()> {
     let deadline = Instant::now() + timeout;
@@ -68,7 +90,7 @@ fn hex(ports: &[u16], i: usize) -> TestOptions {
         // A write is kept by a replica before it's acknowledged, so killing an Overseer
         // loses nothing acknowledged (without it, a failover can lose one partition's part
         // of a committed transfer: replication is asynchronous by default).
-        extra_toml: "\n[partitioning]\nenabled = true\n\n[replication]\nmin_acks = 1\n".into(),
+        extra_toml: "\n[partitioning]\nenabled = true\ncut_interval_ms = 200\n\n[replication]\nmin_acks = 1\n".into(),
         ..Default::default()
     }
 }
@@ -122,6 +144,26 @@ fn transfers_across_partitions_survive_failovers() -> Result<()> {
     let servers: Vec<Mutex<TestServer>> = started.into_iter().map(Mutex::new).collect();
     wait_until(Duration::from_secs(90), "an Overseer in each partition", || Ok(overseer_of(&servers, 0).is_some() && overseer_of(&servers, 1).is_some()))?;
 
+    // Shipping for point-in-time restore, lattice-wide, when a store is configured.
+    let store = store_config();
+    let prefix = format!("soak-{}", seed);
+    if let Some(config) = &store {
+        tokio::runtime::Runtime::new()?.block_on(ObjectStore::new(config.clone())?.ensure_bucket())?;
+        let changes = json!({
+            "backup.continuous.enabled": true,
+            "backup.continuous.endpoint": config.endpoint,
+            "backup.continuous.bucket": config.bucket,
+            "backup.continuous.prefix": prefix,
+            "backup.continuous.access_key_id": config.access_key_id,
+            "backup.continuous.secret_access_key": config.secret_access_key,
+            "backup.continuous.max_lag_seconds": 10,
+        });
+        let leader = overseer_of(&servers, 0).unwrap_or(0);
+        let res = servers[leader].lock().unwrap().request(Method::PUT, "/config", Some(&json!({ "changes": changes, "comment": "soak shipping" })), &[])?;
+        assert!(res.status.is_success(), "{}", res.body);
+        println!("soak: shipping to {}/{}", config.bucket, prefix);
+    }
+
     // Accounts: inserted through each partition's Overseer, so they land in its partition.
     let mut accounts: [Vec<String>; 2] = [Vec::new(), Vec::new()];
     for (partition, list) in accounts.iter_mut().enumerate() {
@@ -141,8 +183,11 @@ fn transfers_across_partitions_survive_failovers() -> Result<()> {
     }
 
     let stop = AtomicBool::new(false);
-    // Each transfer answered 200: its key, and when and how (for tracing a failure in the logs).
-    let confirmed: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    // Each transfer answered 200: its key, when and how (for tracing a failure in the logs),
+    // and when it was answered (epoch millis).
+    let confirmed: Mutex<Vec<(String, String, i64)>> = Mutex::new(Vec::new());
+    // Moments of the run a restore goes back to.
+    let mut moments = Vec::new();
     let attempts = AtomicU64::new(0);
     let failovers = AtomicU64::new(0);
     std::thread::scope(|scope| -> Result<()> {
@@ -201,7 +246,7 @@ fn transfers_across_partitions_survive_failovers() -> Result<()> {
                             Ok(res) if res.status == 200 => {
                                 let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
                                 let detail = format!("answered at unix {:.3}: {} (p{}) -> {} (p{}), {}; {}", at, from, from_p, to, to_p, amount, res.body);
-                                confirmed.lock().unwrap().push((key.clone(), detail));
+                                confirmed.lock().unwrap().push((key.clone(), detail, now_ms()));
                                 break;
                             }
                             // Refused (a version moved on, a hold): definitely not applied.
@@ -213,7 +258,11 @@ fn transfers_across_partitions_survive_failovers() -> Result<()> {
             }));
         }
 
-        std::thread::sleep(Duration::from_secs(seconds));
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_secs(seconds) / 4);
+            moments.push(now_ms());
+        }
+        std::thread::sleep(Duration::from_secs(seconds) / 4);
         stop.store(true, Ordering::Relaxed);
         for worker in workers {
             worker.join().map_err(|_| anyhow::anyhow!("a worker panicked"))?;
@@ -239,16 +288,80 @@ fn transfers_across_partitions_survive_failovers() -> Result<()> {
         failovers.load(Ordering::Relaxed)
     );
     assert!(failovers.load(Ordering::Relaxed) > 0 || seconds < 30, "no failover happened");
+    let live = |partition: usize, path: &str| -> Result<ApiResponse> {
+        let leader = overseer_of(&servers, partition).ok_or_else(|| anyhow::anyhow!("partition {} has no Overseer", partition))?;
+        let res = servers[leader].lock().unwrap().request(Method::GET, path, None, &[("x-hexdb-partition-local", "1")]);
+        res
+    };
+    let all: Vec<(String, String)> = confirmed.iter().map(|(k, d, _)| (k.clone(), d.clone())).collect();
+    settle(&live, &accounts, &all).map_err(|e| anyhow::anyhow!("{:#} (seed {})", e, seed))?;
+    let Some(config) = store else { return Ok(()) };
+
+    // Stage 5: restore to the cut at each moment. First let shipping pass the last moment.
+    let last_moment = *moments.last().unwrap_or(&0);
+    let shipped = wait_until(Duration::from_secs(180), "shipping past the last moment", || {
+        Ok((0..2).all(|p| live(p, "/backups/continuous").is_ok_and(|r| r.body["latest_restorable"].as_i64().unwrap_or(0) > last_moment + 1000)))
+    });
+    if let Err(e) = shipped {
+        println!("soak: {:#}; restoring anyway", e);
+    }
+    let lattice = format!("soak-{}", ports[0]);
+    let dir = servers[0].lock().unwrap().dir().to_path_buf();
+    let hex_config = hexdb_core::config::load_config_from(Some(&dir.join("hexdb.toml")))?;
+    for server in &servers {
+        let _ = server.lock().unwrap().stop();
+    }
+    let keys = std::sync::Arc::new(hexdb_core::crypt::KeyRing::new(&hexdb_core::crypt::decode_encryption_key(TEST_ENCRYPTION_KEY)?, &[]));
+    let mut restored_ok = 0;
+    for (n, moment) in moments.iter().enumerate() {
+        let to = dir.join(format!("restored-{}", n));
+        let report = match tokio::runtime::Runtime::new()?.block_on(hexdb_core::restore::restore_to_cut(config.clone(), &prefix, Some(*moment), &to, &hex_config, keys.clone())) {
+            Ok(report) => report,
+            Err(e) => bail!("restoring to the cut at moment {} ({}) failed: {:#} (seed {})", n, moment, e, seed),
+        };
+        println!("soak: moment {}: cut {} at {} (asked {}; {} later cut(s) passed over), hexes {:?}", n, report.cut, report.time, moment, report.skipped.len(), report.hexes);
+        // One hex per partition, on the restored folders, as one lattice.
+        let rports = [TestServer::free_port()?, TestServer::free_port()?];
+        let mut restored = Vec::new();
+        for (i, partition) in [0u32, 1].iter().enumerate() {
+            let options = TestOptions {
+                lattice: Some(lattice.clone()),
+                discovery_port: Some(rports[i]),
+                peers: vec![format!("127.0.0.1:{}", rports[1 - i])],
+                discovery_interval_seconds: Some(1),
+                extra_toml: "\n[partitioning]\nenabled = true\n".into(),
+                ..Default::default()
+            };
+            let mut server = TestServer::start_with(options)?;
+            server.stop()?;
+            std::fs::remove_dir_all(server.data_dir())?;
+            std::fs::rename(to.join(format!("partition-{}", partition)), server.data_dir())?;
+            server.launch()?;
+            restored.push(server);
+        }
+        wait_until(Duration::from_secs(120), "each restored partition to elect its hex", || Ok(role(&restored[0])? == "Overseer" && role(&restored[1])? == "Overseer"))?;
+        let read = |partition: usize, path: &str| restored[partition].request(Method::GET, path, None, &[("x-hexdb-partition-local", "1")]);
+        // Transfers answered 200 well before the cut was recorded are in it.
+        let before: Vec<(String, String)> = confirmed.iter().filter(|(_, _, at)| *at < report.time - 3000).map(|(k, d, _)| (k.clone(), d.clone())).collect();
+        settle(&read, &accounts, &before).map_err(|e| anyhow::anyhow!("the lattice restored to cut {} (moment {}): {:#} (seed {})", report.cut, n, e, seed))?;
+        restored_ok += 1;
+    }
+    println!("soak: {} restores to cuts balance", restored_ok);
+    Ok(())
+}
+
+/// Wait (up to 3 minutes) for the books to balance, as recovery finishes what's left.
+fn settle(read: &dyn Fn(usize, &str) -> Result<ApiResponse>, accounts: &[Vec<String>; 2], confirmed: &[(String, String)]) -> Result<()> {
     let mut last = String::new();
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
-        match check_books(&servers, &accounts, &confirmed) {
+        match check_books(read, accounts, confirmed) {
             Ok(()) => return Ok(()),
             Err(e) if Instant::now() < deadline => {
                 last = format!("{:#}", e);
                 std::thread::sleep(Duration::from_secs(2));
             }
-            Err(e) => bail!("{:#} (seed {}; earlier: {})", e, seed, last),
+            Err(e) => bail!("{:#} (earlier: {})", e, last),
         }
     }
 }
@@ -256,20 +369,18 @@ fn transfers_across_partitions_survive_failovers() -> Result<()> {
 /// The invariants: each transfer at most once; each account's balance is its start plus
 /// what the transfers moved (so none is applied in half); the total never changes; every
 /// transfer answered 200 is there.
-fn check_books(servers: &[Mutex<TestServer>], accounts: &[Vec<String>; 2], confirmed: &[(String, String)]) -> Result<()> {
+fn check_books(read: &dyn Fn(usize, &str) -> Result<ApiResponse>, accounts: &[Vec<String>; 2], confirmed: &[(String, String)]) -> Result<()> {
     // Each partition's transfers from its own Overseer, page by page (a merged list pages
     // only through the first 1,000).
     let mut transfers = Vec::new();
     for partition in 0..2 {
-        let leader = overseer_of(servers, partition).ok_or_else(|| anyhow::anyhow!("partition {} has no Overseer", partition))?;
-        let server = servers[leader].lock().unwrap();
         let mut after: Option<String> = None;
         loop {
             let path = match &after {
                 Some(a) => format!("/transfers?limit=1000&after={}", a),
                 None => "/transfers?limit=1000".to_string(),
             };
-            let res = server.request(Method::GET, &path, None, &[("x-hexdb-partition-local", "1")])?;
+            let res = read(partition, &path)?;
             if res.status != 200 {
                 bail!("reading partition {}'s transfers: {} {}", partition, res.status, res.body);
             }
@@ -301,8 +412,7 @@ fn check_books(servers: &[Mutex<TestServer>], accounts: &[Vec<String>; 2], confi
     // Balances from their partition's Overseer, like the transfers: a replica may still be
     // catching up (one whose vote binds to a candidate stops copying for a while).
     for (partition, id) in accounts.iter().enumerate().flat_map(|(p, ids)| ids.iter().map(move |id| (p, id))) {
-        let leader = overseer_of(servers, partition).ok_or_else(|| anyhow::anyhow!("partition {} has no Overseer", partition))?;
-        let res = servers[leader].lock().unwrap().request(Method::GET, &format!("/accounts/{}", id), None, &[("x-hexdb-partition-local", "1")])?;
+        let res = read(partition, &format!("/accounts/{}", id))?;
         let balance = res.body["balance"].as_i64().ok_or_else(|| anyhow::anyhow!("account {}: {} {}", id, res.status, res.body))?;
         let expected = START_BALANCE + delta.get(id).copied().unwrap_or(0);
         if balance != expected {

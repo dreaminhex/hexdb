@@ -167,7 +167,7 @@ impl HexDBEngine {
                     };
                 });
                 match tokio::time::timeout(HOLD_FOR, sequence).await {
-                    Ok(Ok(Ok(seq))) => Ok(json!({ "seq": seq })),
+                    Ok(Ok(Ok(seq))) => Ok(json!({ "seq": seq, "hex": self.id.to_string() })),
                     Ok(Ok(Err(e))) => Err(anyhow!("{}", e)),
                     Ok(Err(_)) => Err(anyhow!("the part stopped before fixing its position")),
                     Err(_) => Err(anyhow!("the part took longer than the hold to fix its position")),
@@ -284,15 +284,15 @@ impl HexDBEngine {
             let (local_pin, remote_pins) = tokio::join!(local_sequence, futures::future::join_all(others_ref.iter().map(|p| net.cut(*p, CutCall::Backup(cut, name.to_string())))));
             let whole = release_all().await.iter().all(|r| r.as_ref().is_ok_and(|v| v["whole"] == true));
             let mut failures = Vec::new();
-            let mut sequences = vec![(0u32, None)];
+            let mut sequences: Vec<(u32, Option<(u64, String)>)> = vec![(0, None)];
             match local_pin {
-                Ok(Ok(seq)) => sequences[0].1 = Some(seq),
+                Ok(Ok(seq)) => sequences[0].1 = Some((seq, self.id.to_string())),
                 Ok(Err(e)) => failures.push(format!("partition 0: {}", e)),
                 Err(_) => failures.push("partition 0: the part stopped before fixing its position".into()),
             }
             for (p, pin) in others_ref.iter().zip(remote_pins) {
-                match pin.and_then(|v| v["seq"].as_u64().ok_or_else(|| anyhow!("no position in the answer"))) {
-                    Ok(seq) => sequences.push((*p, Some(seq))),
+                match pin.and_then(|v| Ok((v["seq"].as_u64().ok_or_else(|| anyhow!("no position in the answer"))?, v["hex"].as_str().unwrap_or_default().to_string()))) {
+                    Ok(part) => sequences.push((*p, Some(part))),
                     Err(e) => failures.push(format!("partition {}: {:#}", p, e)),
                 }
             }
@@ -331,10 +331,17 @@ impl HexDBEngine {
         if whole && failures.is_empty() {
             let mut info = local_result?;
             if let Some(c) = info.cut.as_mut() {
-                c.positions = sequences
+                c.parts = sequences
                     .iter()
-                    .filter_map(|(p, s)| Some(CutPosition { partition: *p, history: positions.iter().find(|x| x.partition == *p)?.history.clone(), seq: (*s)? }))
+                    .filter_map(|(p, s)| s.as_ref().map(|(sequence, hex)| super::backup::BackupPart { partition: *p, hex: hex.clone(), sequence: *sequence }))
                     .collect();
+                // Partition 0's part names every part, for `hexdb restore-map`.
+                let path = std::path::Path::new(&info.path).join(super::backup::BACKUP_MANIFEST);
+                let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                manifest["cut"]["parts"] = serde_json::to_value(&c.parts)?;
+                let tmp = path.with_extension("json.tmp");
+                std::fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)?;
+                std::fs::rename(&tmp, &path)?;
             }
             tracing::info!("📦 Backup {} taken at cut {} across {} partitions.", name, cut, map.partitions.len());
             return Ok(Some(info));

@@ -136,6 +136,12 @@ A crash at any step leaves s owned by exactly one partition. Before the flip it'
   - Test: `partitions.rs` (the backup at a cut, forwarded from partition 1, and the drill with and without partition 1's part).
   - Still open from step 1: the cut age on the dashboard, and the cut TTL following the point-in-time retention.
 
+- **Stage 5, step 3b (done):** a restored split lattice starts as one hex per partition.
+  - Found while writing the soak: a split lattice elects by a majority of the hexes the map lists, so a lone restored hex of a three-hex partition could never lead, and nothing could change the map. User decision (2026-12-08): rewrite the map.
+  - `restore_to_cut` rewrites partition 0's restored map (epoch + 1) to list only the hex each folder restores as (its catalog's ID); the other partitions take it from partition 0's system stream. For a backup at a cut, partition 0's part lists every part's hex, and `hexdb restore-map <part>` does the same rewrite.
+  - Found by the soak: a partition's Overseer killed before shipping its last seconds leaves the latest cuts uncovered (its successor ships a history of its own). The restore now tries the newest cuts that look covered, newest first (up to 10), passing over any whose position a history didn't ship, and reports them.
+- **Stage 5, step 5 (in progress):** the soak (`partition_soak.rs`) ships to S3 with cuts every 200 ms when `HEXDB_TEST_S3_ENDPOINT` is set, restores to the cuts at three moments, starts each restored lattice (one hex per partition) and checks its books and every transfer answered 200 at least 3 s before its cut. The Soak workflow has the RustFS service.
+
 ## Decisions (user, 2026-12-07)
 
 1. Cuts every 1 s by default (`partitioning.cut_interval_ms = 1000`): restore precision 1 s.

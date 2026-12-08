@@ -4,7 +4,7 @@
 //! partition owns.
 
 use anyhow::{bail, Result};
-use hexdb_tests::{TestOptions, TestServer, TEST_ADMIN_PASSWORD};
+use hexdb_tests::{TestOptions, TestServer, TEST_ADMIN_PASSWORD, TEST_ENCRYPTION_KEY};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -388,11 +388,12 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     let res = b.request(Method::POST, "/backup", Some(&json!({ "name": "at-cut" })), &[])?;
     assert_eq!(res.status, 201, "{}", res.body);
     assert_eq!(res.body["cut"]["partitions"], 2, "{}", res.body);
-    assert_eq!(res.body["cut"]["positions"].as_array().map(Vec::len), Some(2), "{}", res.body);
+    assert_eq!(res.body["cut"]["parts"].as_array().map(Vec::len), Some(2), "{}", res.body);
     let manifest = |s: &TestServer| -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(s.dir().join("backups/at-cut/backup.json"))?)?) };
     let (ma, mb) = (manifest(&a)?, manifest(&b)?);
     assert_eq!((ma["cut"]["partition"].clone(), mb["cut"]["partition"].clone()), (json!(0), json!(1)), "{} {}", ma, mb);
     assert_eq!(ma["cut"]["id"], mb["cut"]["id"], "one cut");
+    assert_eq!(ma["cut"]["parts"], res.body["cut"]["parts"], "partition 0's part names every part");
     assert!(ma["complete"] == true && mb["complete"] == true && mb["scope"] == "partition", "{}", mb);
     // A's drill checks its own part and that B's is there; without B's part it fails.
     let drill = |name: &str| -> Result<Value> {
@@ -412,6 +413,11 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
     let failed = drill("the drill without B's part")?;
     assert_eq!(failed["outcome"], "failed", "{}", failed);
     assert!(failed["reason"].as_str().unwrap_or_default().contains("partition 1"), "{}", failed);
+    // `hexdb restore-map` on partition 0's part lists only the hexes that took the parts.
+    let hex_config = hexdb_core::config::load_config_from(Some(&a.dir().join("hexdb.toml")))?;
+    let keys = std::sync::Arc::new(hexdb_core::crypt::KeyRing::new(&hexdb_core::crypt::decode_encryption_key(TEST_ENCRYPTION_KEY)?, &[]));
+    let hexes = tokio::runtime::Runtime::new()?.block_on(hexdb_core::restore::restore_map(&a.dir().join("backups/at-cut"), &hex_config, keys))?;
+    assert_eq!(hexes, vec![(0, hex_id(&a)?), (1, hex_id(&b)?)]);
 
     // What can't be merged yet is refused, not answered from one partition.
     for (path, body) in [("/orders/_aggregate", json!({ "group_by": [], "aggregates": [{ "op": "count" }] })), ("/sql", json!({ "query": "SELECT COUNT(*) FROM orders" }))] {

@@ -260,7 +260,7 @@ async fn rebuild(store: &ObjectStore, root: &str, state: &ShipState, bi: usize, 
         RestoreLimit::Time(target) => target,
         RestoreLimit::Seq(seq) => {
             if last_seq != seq {
-                bail!("history {} is shipped through sequence {}, not {}: shipping may be behind", state.history, last_seq, seq);
+                bail!("history {} is {} {}, not {}: shipping may be behind", state.history, NOT_SHIPPED, last_seq, seq);
             }
             last_time
         }
@@ -408,6 +408,11 @@ pub struct CutRestoreReport {
     pub epoch: u64,
     /// Each partition's restore, in partition order, into `<to>/partition-N`.
     pub partitions: Vec<(u32, RestoreReport)>,
+    /// The hex each partition's folder restores as: the restored map lists only these.
+    pub hexes: Vec<(u32, String)>,
+    /// Later cuts passed over, and why: a partition hadn't shipped its position (its Overseer
+    /// stopped first).
+    pub skipped: Vec<String>,
 }
 
 /// True if a split lattice shipped under `prefix`: its partitions ship under
@@ -419,6 +424,10 @@ pub async fn shipped_split(store: StoreConfig, prefix: &str) -> Result<bool> {
 
 /// How far back from the target the cut is looked for first; then everything kept.
 const CUT_WINDOWS_MS: [i64; 2] = [60_000, 3_600_000];
+/// How many cuts a restore tries, newest first, when a partition didn't ship its position.
+const CUT_TRIES: usize = 10;
+/// Part of the error for a position a history didn't ship.
+const NOT_SHIPPED: &str = "shipped through sequence";
 
 /// Rebuild a split lattice, shipped under `<prefix>/partition-N`, at the latest cut at or
 /// before `until` (None: the latest partition 0 proves). Partition 0 is restored to `until`
@@ -435,59 +444,148 @@ pub async fn restore_to_cut(store: StoreConfig, prefix: &str, until: Option<i64>
     let scratch = to.with_file_name(format!(".{}.finding-cut-{}", name, ulid::Ulid::generate().to_string().to_ascii_lowercase()));
     let found = async {
         let p0 = restore(store.clone(), &format!("{}/partition-0", prefix), until, &scratch, &keys).await.context("partition 0, to find the cut")?;
-        latest_cut(&scratch, p0.target.unwrap_or(i64::MAX), config, keys.clone()).await
+        let object_store = ObjectStore::new(store.clone())?;
+        candidate_cuts(&scratch, p0.target.unwrap_or(i64::MAX), &object_store, prefix, config, keys.clone()).await
     }
     .await;
     let _ = std::fs::remove_dir_all(&scratch);
-    let (cut, time, epoch, positions) = found?;
+    let candidates = found?;
     let created = !to.exists();
-    let restored = async {
-        let mut partitions = Vec::with_capacity(positions.len());
-        for position in &positions {
-            let folder = to.join(format!("partition-{}", position.partition));
-            let report = restore_to_position(store.clone(), &format!("{}/partition-{}", prefix, position.partition), &position.history, position.seq, &folder, &keys)
-                .await
-                .with_context(|| format!("partition {} at the cut", position.partition))?;
-            partitions.push((position.partition, report));
-        }
-        Ok::<_, anyhow::Error>(partitions)
-    }
-    .await;
-    match restored {
-        Ok(partitions) => Ok(CutRestoreReport { cut, time, epoch, partitions }),
-        Err(e) => {
-            // Nothing half restored: drop the partitions already in place.
+    let mut skipped = Vec::new();
+    for (cut, time, epoch, positions) in candidates.into_iter().take(CUT_TRIES) {
+        let restored = async {
+            let mut partitions = Vec::with_capacity(positions.len());
             for position in &positions {
-                let _ = std::fs::remove_dir_all(to.join(format!("partition-{}", position.partition)));
+                let folder = to.join(format!("partition-{}", position.partition));
+                let report = restore_to_position(store.clone(), &format!("{}/partition-{}", prefix, position.partition), &position.history, position.seq, &folder, &keys)
+                    .await
+                    .with_context(|| format!("partition {} at cut {}", position.partition, cut))?;
+                partitions.push((position.partition, report));
             }
-            if created {
-                let _ = std::fs::remove_dir(to);
+            let ids: Vec<u32> = positions.iter().map(|p| p.partition).collect();
+            let hexes = one_hex_per_partition(to, &ids, config, keys.clone()).await.context("rewriting the restored partition map")?;
+            Ok::<_, anyhow::Error>((partitions, hexes))
+        }
+        .await;
+        match restored {
+            Ok((partitions, hexes)) => return Ok(CutRestoreReport { cut, time, epoch, partitions, hexes, skipped }),
+            Err(e) => {
+                // Nothing half restored: drop the partitions already in place.
+                for position in &positions {
+                    let _ = std::fs::remove_dir_all(to.join(format!("partition-{}", position.partition)));
+                }
+                // A position past what its history shipped (its Overseer stopped before shipping
+                // it, and its successor ships a history of its own): an earlier cut, then.
+                if format!("{:#}", e).contains(NOT_SHIPPED) {
+                    skipped.push(format!("{:#}", e));
+                    continue;
+                }
+                if created {
+                    let _ = std::fs::remove_dir(to);
+                }
+                return Err(e);
             }
-            Err(e)
         }
     }
+    if created {
+        let _ = std::fs::remove_dir(to);
+    }
+    bail!("no cut at or before {} is shipped by every partition (tried {}): {}", when(until.unwrap_or(i64::MAX)), skipped.len(), skipped.join("; "))
 }
 
-/// The latest whole cut recorded at or before `target` in the restored partition 0 at
-/// `folder`: (cut ID, time, map epoch, positions).
-async fn latest_cut(folder: &Path, target: i64, config: &crate::config::HexConfig, keys: std::sync::Arc<KeyRing>) -> Result<(String, i64, u64, Vec<crate::engine::CutPosition>)> {
+/// A restored split lattice comes back with one hex per partition: the hex its folder restores
+/// as (its catalog's ID). A split lattice elects an Overseer by a majority of the hexes the map
+/// puts in the partition, so a lone restored hex of a three-hex partition could never lead.
+/// Partition 0's map is rewritten (epoch + 1) to list only the restored hexes; the other
+/// partitions take it from partition 0's system stream, as every map. More hexes are added to
+/// each partition afterwards (`PUT /status/partitions`), and copy from its Overseer.
+async fn one_hex_per_partition(to: &Path, partitions: &[u32], config: &crate::config::HexConfig, keys: std::sync::Arc<KeyRing>) -> Result<Vec<(u32, String)>> {
+    let mut hexes = Vec::with_capacity(partitions.len());
+    for p in partitions {
+        hexes.push((*p, restored_hex(&to.join(format!("partition-{}", p)), &keys).with_context(|| format!("partition {}", p))?.0.to_string()));
+    }
+    list_only(&to.join("partition-0"), &hexes, config, keys).await?;
+    Ok(hexes)
+}
+
+/// The hex a data folder starts as: its catalog's ID and name.
+fn restored_hex(folder: &Path, keys: &KeyRing) -> Result<(ulid::Ulid, String)> {
+    let catalog = crate::catalog::Catalog::load(folder, keys)?.with_context(|| format!("{} has no catalog", folder.display()))?;
+    let id = ulid::Ulid::from_string(&catalog.hex_id).with_context(|| format!("the hex ID in {} doesn't read", folder.display()))?;
+    Ok((id, catalog.hex_name))
+}
+
+/// For partition 0's part of a split lattice's backup at a cut (`folder`): rewrite its map to
+/// list only the hexes that took the parts (from its `backup.json`), as a point-in-time restore
+/// does, so one hex started on each part leads its partition. Returns the parts' hexes.
+pub async fn restore_map(folder: &Path, config: &crate::config::HexConfig, keys: std::sync::Arc<KeyRing>) -> Result<Vec<(u32, String)>> {
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join(crate::engine::backup::BACKUP_MANIFEST)).with_context(|| format!("{} isn't a backup", folder.display()))?)?;
+    if manifest["cut"]["partition"] != 0 {
+        bail!("{} isn't partition 0's part of a backup at a cut", folder.display());
+    }
+    let parts: Vec<crate::engine::backup::BackupPart> = serde_json::from_value(manifest["cut"]["parts"].clone()).context("the backup doesn't list its parts")?;
+    if parts.is_empty() {
+        bail!("the backup doesn't list its parts");
+    }
+    let hexes: Vec<(u32, String)> = parts.into_iter().map(|p| (p.partition, p.hex)).collect();
+    list_only(folder, &hexes, config, keys).await?;
+    Ok(hexes)
+}
+
+/// Commit a map in partition 0's data `folder` (opened offline as the hex it starts as) that
+/// lists, for each partition, only the hexes in `hexes` (epoch + 1).
+async fn list_only(folder: &Path, hexes: &[(u32, String)], config: &crate::config::HexConfig, keys: std::sync::Arc<KeyRing>) -> Result<()> {
+    use crate::engine::{HexDBEngine, HexIdentity};
+    let (id, name) = restored_hex(folder, &keys)?;
+    let mut config = config.clone();
+    config.storage.path = folder.to_string_lossy().into_owned();
+    // Offline: no replica will acknowledge.
+    config.replication.min_acks = 0;
+    // Opened as the hex it restores as, so its saved identity stays the same.
+    let identity = HexIdentity { id, name, hex_type: crate::network::discovery::ROLE_OVERSEER.into() };
+    let engine = HexDBEngine::open(config, identity, keys).await?;
+    let written = async {
+        let current = engine.partition_map();
+        let mut next = crate::partitioning::PartitionMap { epoch: current.epoch + 1, partitions: current.partitions.clone() };
+        for part in &mut next.partitions {
+            part.hexes = hexes.iter().filter(|(p, _)| *p == part.id).map(|(_, h)| h.clone()).collect();
+        }
+        next.validate()?;
+        engine.put_system_document(crate::partitioning::PARTITIONS_TESSELLATION, ulid::Ulid::generate(), next.to_document(), None).await
+    }
+    .await;
+    engine.shutdown().await?;
+    written
+}
+
+type Cut = (String, i64, u64, Vec<crate::engine::CutPosition>);
+
+/// The cuts recorded at or before `target` in the restored partition 0 at `folder`, newest
+/// first, that every partition's shipped history looks to cover: a checked base at or before
+/// its position, and either a later segment shipped or a moment proven at or after the cut.
+/// (Whether a position inside the newest shipped segment is there is known only by reading
+/// it, so the restore checks each position exactly and moves on to the next cut if needed.)
+/// Looked for in the last minute, then the last hour, then everything kept.
+async fn candidate_cuts(folder: &Path, target: i64, store: &ObjectStore, prefix: &str, config: &crate::config::HexConfig, keys: std::sync::Arc<KeyRing>) -> Result<Vec<Cut>> {
     use crate::engine::{HexDBEngine, HexIdentity, CUTS_TESSELLATION};
     let mut config = config.clone();
     config.storage.path = folder.to_string_lossy().into_owned();
     let identity = HexIdentity { id: ulid::Ulid::generate(), name: "restore".into(), hex_type: crate::network::discovery::ROLE_OVERSEER.into() };
-    let engine = HexDBEngine::open(config, identity, keys).await?;
+    let engine = HexDBEngine::open(config, identity, keys.clone()).await?;
     let found = async {
+        let mut states: std::collections::HashMap<u32, Vec<ShipState>> = std::collections::HashMap::new();
         let windows = CUT_WINDOWS_MS.iter().map(|w| Some(ulid::Ulid::from_parts(target.saturating_sub(*w).max(0) as u64, 0))).chain([None]);
+        let mut any = false;
         for start in windows {
-            let (mut after, mut best) = (start, None::<(String, i64, u64, Vec<crate::engine::CutPosition>)>);
+            let (mut after, mut cuts) = (start, Vec::<Cut>::new());
             loop {
                 let page = engine.list_documents(CUTS_TESSELLATION, after, 1000).await?;
                 for doc in &page.documents {
                     let data = doc.data_json();
                     let time = data["time"].as_i64().unwrap_or(i64::MAX);
-                    if time <= target && best.as_ref().is_none_or(|b| time >= b.1) {
+                    if time <= target {
                         let positions = serde_json::from_value(data["positions"].clone()).with_context(|| format!("cut {} doesn't read", doc.id))?;
-                        best = Some((doc.id.to_string(), time, data["epoch"].as_u64().unwrap_or_default(), positions));
+                        cuts.push((doc.id.to_string(), time, data["epoch"].as_u64().unwrap_or_default(), positions));
                     }
                 }
                 match page.next {
@@ -495,20 +593,41 @@ async fn latest_cut(folder: &Path, target: i64, config: &crate::config::HexConfi
                     None => break,
                 }
             }
-            if best.is_some() {
-                return Ok(best);
+            any |= !cuts.is_empty();
+            cuts.sort_by_key(|c| std::cmp::Reverse(c.1));
+            let mut covered = Vec::new();
+            for cut in cuts {
+                let mut all = true;
+                for position in &cut.3 {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = states.entry(position.partition) {
+                        entry.insert(shipped_states(store, &format!("{}/partition-{}", prefix, position.partition), &keys).await.unwrap_or_default());
+                    }
+                    let state = states[&position.partition].iter().find(|s| s.history == position.history);
+                    all &= state.is_some_and(|s| s.bases.iter().any(|b| b.indexed && b.sequence <= position.seq) && (s.segments_through > position.seq || s.proven_until >= cut.1));
+                }
+                if all {
+                    covered.push(cut);
+                }
+            }
+            if !covered.is_empty() {
+                return Ok(covered);
             }
         }
-        Ok::<_, anyhow::Error>(None)
+        if any {
+            bail!("no cut at or before {} is shipped by every partition: a partition's Overseer stopped before shipping, or shipping is behind", when(target));
+        }
+        Ok::<_, anyhow::Error>(Vec::new())
     }
     .await;
     engine.shutdown().await?;
-    found?.ok_or_else(|| {
-        anyhow!(
+    let cuts = found?;
+    if cuts.is_empty() {
+        bail!(
             "partition 0 holds no cut at or before {}: cuts are taken while the lattice is split (partitioning.cut_interval_ms) and kept as long as the point-in-time retention. To restore one partition by itself, pass --prefix <prefix>/partition-N.",
             when(target)
-        )
-    })
+        );
+    }
+    Ok(cuts)
 }
 
 #[cfg(test)]

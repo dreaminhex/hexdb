@@ -210,6 +210,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Before starting a split lattice's backup taken at a cut: rewrite the partition map in
+    /// partition 0's part to list only the hexes that took the parts, so one hex started on
+    /// each part leads its partition (add the others afterwards)
+    RestoreMap {
+        /// Partition 0's part (a backup folder whose backup.json names the cut)
+        folder: PathBuf,
+    },
     /// Upload files to a files tessellation (needs a token with write access)
     Put {
         /// The files tessellation, e.g. media
@@ -849,6 +856,17 @@ async fn run() -> Result<()> {
             let report = hexdb_core::verify::verify_backup(&folder, &config, Arc::new(keys)).await?;
             print_verify_report(&report, json)
         }
+        Commands::RestoreMap { folder } => {
+            let config = load_unwrapped(config_path).await?;
+            let keys = config.key_ring().context("The lattice's storage key (storage.encryption_key or [storage.key]) is needed to open the backup")?;
+            let hexes = hexdb_core::restore::restore_map(&folder, &config, Arc::new(keys)).await?;
+            println!("The map in {} now lists one hex per partition:", folder.display());
+            for (partition, hex) in &hexes {
+                println!("  partition {}: hex {} (start it on that partition's part)", partition, hex);
+            }
+            println!("Start each part on its hex's machine; each leads its partition. Then add more hexes to each partition (PUT /status/partitions on partition 0's Overseer).");
+            Ok(())
+        }
         Commands::Restore { endpoint, bucket, prefix, region, until, to, check } => {
             let config = load_unwrapped(config_path).await?;
             let keys = config.key_ring().context("The lattice's storage key (storage.encryption_key or [storage.key]) is needed to read what was shipped")?;
@@ -890,7 +908,13 @@ async fn run() -> Result<()> {
                         print_verify_report(&verified, false)?;
                     }
                 }
-                println!("To start it: start each partition's first hex (its Overseer) on its folder, with the same storage key and the lattice's config; the other hexes in each group join and copy from it. Commits prepared but not decided at the cut are settled as the hexes start.");
+                for skipped in &report.skipped {
+                    println!("  passed over a later cut: {}", skipped);
+                }
+                for (partition, hex) in &report.hexes {
+                    println!("  partition {} restores as hex {}", partition, hex);
+                }
+                println!("To start it: start one hex on each partition's folder, with the same storage key and the lattice's config. The restored map lists only those hexes, so each leads its partition; commits prepared but not decided at the cut are settled as they start. Then add more hexes to each partition (PUT /status/partitions on partition 0's Overseer): they join and copy from it.");
                 return Ok(());
             }
             let report = hexdb_core::restore::restore(store, &prefix, until, &to, &keys).await?;

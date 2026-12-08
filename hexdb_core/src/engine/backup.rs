@@ -82,9 +82,18 @@ pub struct BackupCut {
     pub partitions: u32,
     /// The partition map's epoch on this hex when it fixed its position.
     pub epoch: u64,
-    /// Every part's position (in the answer to the backup request; not in the parts' manifests).
+    /// Every part: its partition, the hex that took it, and its position. In the answer to the
+    /// backup request and in partition 0's part's manifest (`hexdb restore-map` reads it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub positions: Vec<super::CutPosition>,
+    pub parts: Vec<BackupPart>,
+}
+
+/// One partition's part of a backup at a cut.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+pub struct BackupPart {
+    pub partition: u32,
+    pub hex: String,
+    pub sequence: u64,
 }
 
 /// A part of a backup at a cut: the backup tells `pinned` its sequence once its position is
@@ -379,7 +388,7 @@ impl HexDBEngine {
             partition: self.my_partition().unwrap_or(0),
             partitions: map.partitions.len() as u32,
             epoch: map.epoch,
-            positions: Vec::new(),
+            parts: Vec::new(),
         });
         // Fixed and checked: the cut's hold can be released while the copy goes on.
         if let Some(pinned) = part.as_mut().and_then(|p| p.pinned.take()) {
