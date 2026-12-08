@@ -508,6 +508,31 @@ function ContinuousCard() {
   )
 }
 
+/** Hexes waiting to form a partition (administrators), linking to the Partitions page. */
+function PartitionCandidatesCard() {
+  const { me } = useAuth()
+  const allowed = has(me, "admin")
+  const state = usePoll(() => (allowed ? api.partitions() : Promise.resolve(null)), 30_000, [allowed])
+  const count = state.data?.candidates.length ?? 0
+  if (!count) return null
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <IconAlertTriangle className="text-status-warning size-5" /> Hexes waiting to form a partition
+        </CardTitle>
+        <CardDescription>
+          {count} hex{count === 1 ? " is" : "es are"} ready to form a new partition.{" "}
+          <a className="underline" href={href("/partitions")} onClick={linkHandler("/partitions")}>
+            Open the Partitions page
+          </a>
+          .
+        </CardDescription>
+      </CardHeader>
+    </Card>
+  )
+}
+
 /** The restore drill on this hex: whether its newest backup was last proven to restore. */
 function DrillCard() {
   const { me } = useAuth()
@@ -1089,6 +1114,7 @@ export function OverviewPage() {
       </div>
       <div className="px-4 lg:px-6 empty:hidden">
         <AuditArchiveWarning />
+        <PartitionCandidatesCard />
         <ContinuousCard />
         <DrillCard />
       </div>

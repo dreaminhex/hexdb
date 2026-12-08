@@ -3,6 +3,7 @@ import {
   IconBrandGoogleBigQuery,
   IconGauge,
   IconCircleArrowUp,
+  IconHexagons,
   IconDashboard,
   IconFileCode2,
   IconFolders,
@@ -99,6 +100,7 @@ const SECTIONS: { label?: string; items: NavItem[] }[] = [
     items: [
       { title: "Plugins", route: "/plugins", icon: IconPlug, requires: "plugins" },
       { title: "Updates", route: "/updates", icon: IconCircleArrowUp, requires: "admin" },
+      { title: "Partitions", route: "/partitions", icon: IconHexagons, requires: "admin" },
     ],
   },
 ]

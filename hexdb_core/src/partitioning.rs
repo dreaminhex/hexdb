@@ -38,6 +38,8 @@ pub const EPOCH_MISMATCH_CODE: &str = "partition_epoch";
 pub const FIRST_VERSION: &str = "2.6.0";
 /// The first version with partition groups: a map with several partitions needs every hex on it.
 pub const STAGE_2_VERSION: &str = "2.7.0";
+/// Hexes administrators were told can form a partition (in the data folder of partition 0's Overseer).
+const CANDIDATES_NOTIFIED: &str = "partition-candidates.json";
 
 /// One partition: the slices it owns and the hexes of its group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +417,60 @@ impl HexDBEngine {
         self.partitions.changing.store(false, Ordering::Release);
         result?;
         Ok(self.partition_map())
+    }
+
+    /// Hexes that could form a new partition (stage 4), sorted by label then name: on a split
+    /// lattice, active hexes the map doesn't place (they hold nothing and aren't elected); on
+    /// a one-partition lattice, hexes started with `partitioning.join_as` (replicas until then).
+    pub async fn partition_candidates(&self) -> Vec<crate::network::discovery::PeerHex> {
+        let map = self.partition_map();
+        let mut hexes: Vec<crate::network::discovery::PeerHex> = self.peers.lock().await.iter().filter(|p| p.status == "active").map(|p| p.hex.clone()).collect();
+        if let Some(me) = self.identity_cache.read().unwrap().clone() {
+            if !hexes.iter().any(|h| h.id == me.id) {
+                hexes.push(me);
+            }
+        }
+        hexes.retain(|h| if map.is_single() { !h.join_as.is_empty() } else { map.partition_of_hex(&h.id).is_none() });
+        hexes.sort_by(|a, b| (a.join_as.as_str(), a.name.as_str()).cmp(&(b.join_as.as_str(), b.name.as_str())));
+        hexes
+    }
+
+    /// On partition 0's Overseer: tell administrators (email, and the audit trail the
+    /// dashboard reads) about hexes that became candidates to form a partition. A hex is told
+    /// about once, after it's been seen in two rounds in a row (`seen`: the previous round's),
+    /// and remembered in this hex's data folder.
+    pub async fn notice_partition_candidates(&self, seen: &mut std::collections::HashSet<String>) -> Result<()> {
+        if !self.config.partitioning.enabled || !self.leads_partition_zero() {
+            seen.clear();
+            return Ok(());
+        }
+        let candidates = self.partition_candidates().await;
+        let path = self.config.storage_dir().join(CANDIDATES_NOTIFIED);
+        let mut told: std::collections::BTreeSet<String> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let new: Vec<_> = candidates.iter().filter(|h| seen.contains(&h.id) && !told.contains(&h.id)).collect();
+        *seen = candidates.iter().map(|h| h.id.clone()).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let list = new.iter().map(|h| format!("- {} ({}{}), HexDB {}", h.name, if h.join_as.is_empty() { "no label".to_string() } else { format!("label \"{}\"", h.join_as) }, if h.region.is_empty() { String::new() } else { format!(", {}", h.region) }, h.version)).collect::<Vec<_>>().join("
+");
+        let text = format!(
+            "{} hex(es) joined lattice {} and can form a new partition:
+{}
+
+They hold no data of their own until a partition is formed. To form one, open the Partitions page of the admin UI, pick the hexes (three, so the partition can fail over by itself) and press Form partition; slices then move to it while the lattice keeps running.",
+            new.len(),
+            self.config.network.lattice_name,
+            list
+        );
+        info!("🧩 {} hex(es) can form a new partition; administrators are told.", new.len());
+        self.audit("system", "partition.candidates", &self.name, serde_json::json!({ "hexes": new.iter().map(|h| serde_json::json!({ "id": h.id, "name": h.name, "join_as": h.join_as })).collect::<Vec<_>>() })).await;
+        if let Err(e) = self.email_administrators("Hexes are waiting to form a partition", &text).await {
+            warn!("⚠️ Couldn't email administrators about hexes waiting to form a partition: {:#}", e);
+        }
+        told.extend(new.iter().map(|h| h.id.clone()));
+        std::fs::write(&path, serde_json::to_vec(&told)?)?;
+        Ok(())
     }
 
     /// True when every active hex runs a version with partition groups (stage 2).

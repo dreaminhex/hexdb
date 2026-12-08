@@ -2102,7 +2102,22 @@ fn settings_json(engine: &HexDBEngine) -> Result<Value, ApiError> {
 pub async fn get_partitions(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_admin()?;
     let map = engine.partition_map();
+    // Names for the map's hexes, and the hexes that could form a new partition (stage 4).
+    let mut names = serde_json::Map::new();
+    for member in engine.peers.lock().await.iter() {
+        names.insert(member.hex.id.clone(), json!(member.hex.name));
+    }
+    names.insert(engine.id.to_string(), json!(engine.name));
+    let candidates: Vec<Value> = engine
+        .partition_candidates()
+        .await
+        .into_iter()
+        .map(|h| json!({ "id": h.id, "name": h.name, "join_as": h.join_as, "role": h.role, "version": h.version, "region": h.region, "ram_mb": h.ram_mb, "disk_mb": h.disk_mb }))
+        .collect();
     Ok(Json(json!({
+        "names": names,
+        "candidates": candidates,
+        "cut_interval_ms": engine.config.partitioning.cut_interval_ms,
         "enabled": engine.config.partitioning.enabled,
         "epoch": map.epoch,
         "partitions": map.partitions.iter().map(|p| json!({ "id": p.id, "slices": hexdb_core::slicing::list(p.slices), "hexes": p.hexes })).collect::<Vec<_>>(),

@@ -276,11 +276,15 @@ pub struct PartitioningConfig {
     /// that point-in-time restore goes back to (0 turns cuts off; see `crate::engine::cuts`).
     #[serde(default = "default_cut_interval_ms")]
     pub cut_interval_ms: u64,
+    /// A label for the partition this hex is meant to form (stage 4): hexes started with the
+    /// same label are listed together, for an administrator to form a partition of them.
+    #[serde(default)]
+    pub join_as: String,
 }
 
 impl Default for PartitioningConfig {
     fn default() -> Self {
-        PartitioningConfig { enabled: false, prepare_timeout_ms: default_prepare_timeout_ms(), cut_interval_ms: default_cut_interval_ms() }
+        PartitioningConfig { enabled: false, prepare_timeout_ms: default_prepare_timeout_ms(), cut_interval_ms: default_cut_interval_ms(), join_as: String::new() }
     }
 }
 

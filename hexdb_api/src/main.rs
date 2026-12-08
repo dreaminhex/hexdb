@@ -228,6 +228,7 @@ async fn server() -> anyhow::Result<()> {
         lag_ms: None,
         listening_since: 0,
         listening_since_ns: 0,
+        join_as: config.partitioning.join_as.trim().to_string(),
     };
     let role = elect(&provisional, &peers);
     match peers.iter().find(|p| p.role == ROLE_OVERSEER) {
@@ -372,6 +373,7 @@ async fn server() -> anyhow::Result<()> {
     hexdb_core::tasks::spawn_continuous_task(engine.clone(), shutdown_rx.clone());
     hexdb_core::tasks::spawn_transaction_recovery_task(engine.clone(), shutdown_rx.clone());
     hexdb_core::tasks::spawn_cut_task(engine.clone(), shutdown_rx.clone());
+    hexdb_core::tasks::spawn_partition_notice_task(engine.clone(), shutdown_rx.clone());
 
     // Spawn a task to monitor vertices
     info!("🏃‍➡️  Starting the vertex monitoring task (4 of 4)...");

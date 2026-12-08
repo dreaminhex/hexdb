@@ -1208,6 +1208,31 @@ export interface BackupDrill {
   next: number | null
 }
 
+/** A hex that could form a new partition (stage 4). */
+export interface PartitionCandidate {
+  id: string
+  name: string
+  /** Its `partitioning.join_as` label ("" when it has none). */
+  join_as: string
+  role: string
+  version: string
+  region: string
+  ram_mb: number
+  disk_mb: number
+}
+
+/** The partition map and the hexes waiting to form a partition (GET /status/partitions). */
+export interface Partitions {
+  enabled: boolean
+  epoch: number
+  partitions: { id: number; slices: number[]; hexes: string[] }[]
+  this_hex: number | null
+  names: Record<string, string>
+  candidates: PartitionCandidate[]
+  last_cut_ms: number | null
+  cut_interval_ms: number
+}
+
 export interface ContinuousBackups {
   enabled: boolean
   endpoint?: string
@@ -1530,6 +1555,7 @@ export const api = {
   applyPendingSchema: (tess: string) => request<SchemaVersion>("POST", `/tessellations/${enc(tess)}/schemas/pending/apply`),
   discardPendingSchema: (tess: string) => request<void>("DELETE", `/tessellations/${enc(tess)}/schemas/pending`),
   updates: () => request<Updates>("GET", "/updates"),
+  partitions: () => request<Partitions>("GET", "/status/partitions"),
   startRollout: () => request<Rollout>("POST", "/updates/rollout"),
   rollbackSchema: (tess: string, to: number, migration: unknown[] = []) =>
     request<SchemaVersion>("POST", `/tessellations/${enc(tess)}/schemas/rollback`, { to, migration }),

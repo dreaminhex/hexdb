@@ -138,7 +138,7 @@ fn the_map_stays_put_while_partitioning_is_off() -> Result<()> {
 /// definitions reach the other partition through the system stream.
 #[test]
 fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellations() -> Result<()> {
-    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let ports = [TestServer::free_port()?, TestServer::free_port()?, TestServer::free_port()?];
     let a = TestServer::start_with(lattice_hex(&ports, 0, 4096))?;
     let b = TestServer::start_with(lattice_hex(&ports, 1, 1024))?;
     let role = |s: &TestServer| -> Result<String> { Ok(s.request(Method::GET, "/status", None, &[])?.body["hex_type"].as_str().unwrap_or_default().to_string()) };
@@ -158,6 +158,21 @@ fn each_partition_leads_itself_and_partition_zero_serves_the_system_tessellation
         Ok(p["epoch"] == 2 && p["this_hex"] == 1 && role(&b)? == "Overseer")
     })?;
     assert_eq!(role(&a)?, "Overseer");
+
+    // Stage 4: a hex that joins later, labelled for a new partition, is listed as a candidate
+    // on partition 0's Overseer; the map doesn't place it, so it holds nothing and isn't elected.
+    let c = TestServer::start_with(TestOptions { extra_toml: "
+[partitioning]
+enabled = true
+join_as = \"p2\"
+".into(), ..lattice_hex(&ports, 2, 512) })?;
+    let idc = hex_id(&c)?;
+    wait_until(Duration::from_secs(30), "C listed as a candidate", || {
+        let p = a.request(Method::GET, "/status/partitions", None, &[])?.body;
+        Ok(p["candidates"].as_array().is_some_and(|l| l.iter().any(|h| h["id"] == idc.as_str() && h["join_as"] == "p2")))
+    })?;
+    assert_ne!(role(&c)?, "Overseer");
+    drop(c);
 
     // Each hex's inserts land in its own partition's slices.
     let mut on_b = None;

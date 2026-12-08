@@ -227,6 +227,29 @@ pub fn spawn_cut_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>
     });
 }
 
+/// On partition 0's Overseer, tell administrators about hexes that can form a partition
+/// (see `HexDBEngine::notice_partition_candidates`), every 30 seconds.
+pub fn spawn_partition_notice_task(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>) {
+    if !engine.config.partitioning.enabled {
+        return;
+    }
+    crate::tasks::supervise_background("partition notices", shutdown_rx.clone(), move || {
+        let (engine, mut shutdown_rx) = (engine.clone(), shutdown_rx.clone());
+        async move {
+            let mut seen = std::collections::HashSet::new();
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+                if let Err(e) = engine.notice_partition_candidates(&mut seen).await {
+                    tracing::debug!("🧩 Checking for hexes that can form a partition failed: {:#}", e);
+                }
+            }
+        }
+    });
+}
+
 /// Evict expired documents from memory every `interval`.
 pub fn spawn_ttl_sweep_task(engine: Arc<HexDBEngine>, interval: Duration, shutdown_rx: watch::Receiver<()>) {
     crate::tasks::supervise_background("TTL sweep", shutdown_rx.clone(), move || {

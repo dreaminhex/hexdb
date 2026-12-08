@@ -157,6 +157,9 @@ pub struct PeerHex {
     /// two hexes started together can start listening in the same millisecond.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub listening_since_ns: i64,
+    /// `partitioning.join_as`: the partition this hex is meant to form (stage 4).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub join_as: String,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -310,6 +313,7 @@ pub async fn local_identity(engine: &HexDBEngine) -> PeerHex {
         lag_ms: replication.2,
         listening_since: LISTENING_SINCE.load(std::sync::atomic::Ordering::Relaxed),
         listening_since_ns: LISTENING_SINCE_NS.load(std::sync::atomic::Ordering::Relaxed),
+        join_as: config.partitioning.join_as.trim().to_string(),
     }
 }
 
@@ -1220,6 +1224,7 @@ mod tests {
             lag_ms: None,
             listening_since: 0,
             listening_since_ns: 0,
+            join_as: String::new(),
         }
     }
 
