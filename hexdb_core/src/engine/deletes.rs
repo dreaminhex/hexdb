@@ -1575,12 +1575,26 @@ impl HexDBEngine {
         if self.tessellation_exists(DELETES_TESSELLATION) && !self.list_indexes(DELETES_TESSELLATION).is_empty() {
             return Ok(());
         }
-        self.ensure_system_tessellation(TRASH_TESSELLATION)?;
-        self.ensure_system_tessellation(DELETES_TESSELLATION)?;
+        self.ensure_system_tessellation(TRASH_TESSELLATION)
+            .map_err(|e| {
+                super::writes::at_stage(e, "creating or loading the trash tessellation")
+            })?;
+        self.ensure_system_tessellation(DELETES_TESSELLATION)
+            .map_err(|e| {
+                super::writes::at_stage(e, "creating or loading the delete-history tessellation")
+            })?;
         for field in ["batch", "from", "doc_id"] {
             self.ensure_internal_index(TRASH_TESSELLATION, IndexDef { fields: vec![field.into()], ..Default::default() }).await.map_err(|e| super::writes::at_stage(e, &format!("indexing the trash by {}", field)))?;
         }
-        self.ensure_internal_index(DELETES_TESSELLATION, IndexDef { fields: vec!["time".into()], ..Default::default() }).await?;
+        self.ensure_internal_index(
+            DELETES_TESSELLATION,
+            IndexDef {
+                fields: vec!["time".into()],
+                ..Default::default()
+            },
+        )
+            .await
+            .map_err(|e| super::writes::at_stage(e, "indexing delete history by time"))?;
         Ok(())
     }
 

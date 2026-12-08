@@ -1461,6 +1461,7 @@ impl HexDBEngine {
         let sha256 = map.get("sha256").cloned().unwrap_or(Value::Null);
         let name = map.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
         let content_type = map.get("content_type").and_then(Value::as_str).unwrap_or("application/octet-stream").to_string();
+        let auto_ai_tasks = self.auto_ai_tasks_for(tess, &content_type);
         let manifest_id = map
             .get("content")
             .and_then(|c| c.get("manifest"))
@@ -1534,7 +1535,7 @@ impl HexDBEngine {
             let items = vec![BatchItem { key: key.clone(), op: WalOp::Put(doc), expected_seq: Some(seq) }];
             if files::as_internal(self.commit(items)).await? {
                 drop(pins);
-                self.queue_ai_after_extraction(tess, id, &file_type);
+                self.queue_ai_after_extraction(tess, id, auto_ai_tasks);
                 return Ok(());
             }
         }

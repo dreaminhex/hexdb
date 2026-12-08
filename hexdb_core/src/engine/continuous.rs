@@ -158,6 +158,9 @@ pub struct Runtime {
     /// a check, since catalog saves run under the catalog's lock. On from the start, so a
     /// change right after a restart isn't missed; the first pass turns it off on a replica.
     journaling: std::sync::atomic::AtomicBool,
+    /// Held while a journal entry is written and while journaling stops (which removes the
+    /// folder), so an entry is never written into a folder being removed: TODO 7a's 500.
+    journal_lock: std::sync::Mutex<()>,
     /// Journaling was off for a while: catalog changes then are only in a new base.
     journal_gap: std::sync::atomic::AtomicBool,
     /// The pass running now: when it started and its step. A first pass with a large base
@@ -180,6 +183,7 @@ impl Default for Runtime {
             alerted: Default::default(),
             journal_counter: Default::default(),
             journaling: std::sync::atomic::AtomicBool::new(true),
+            journal_lock: Default::default(),
             journal_gap: Default::default(),
         }
     }
@@ -294,6 +298,7 @@ impl HexDBEngine {
     /// Called with the catalog's lock held, so entries are in the order the changes were made.
     pub(crate) fn save_catalog(&self, catalog: &Catalog) -> Result<()> {
         catalog.save(&self.storage_dir, &self.keys)?;
+        let _journal = self.continuous.journal_lock.lock().unwrap();
         if self.continuous.journaling.load(Ordering::Acquire) {
             let dir = self.storage_dir.join(JOURNAL_DIR);
             std::fs::create_dir_all(&dir).with_context(|| format!("can't create {}", dir.display()))?;
@@ -301,7 +306,7 @@ impl HexDBEngine {
             let partial = dir.join(format!("{}.partial", name));
             std::fs::copy(Catalog::path(&self.storage_dir), &partial).with_context(|| format!("can't write {}", partial.display()))?;
             std::fs::File::open(&partial).and_then(|f| f.sync_all()).ok();
-            std::fs::rename(&partial, dir.join(&name))?;
+            std::fs::rename(&partial, dir.join(&name)).with_context(|| format!("can't move {} into place", partial.display()))?;
             wal::sync_dir(&dir);
         }
         Ok(())
@@ -309,6 +314,7 @@ impl HexDBEngine {
 
     /// Stop journaling catalog changes, and drop entries no pass will ship.
     fn stop_journaling(&self) {
+        let _journal = self.continuous.journal_lock.lock().unwrap();
         if self.continuous.journaling.swap(false, Ordering::AcqRel) {
             let _ = std::fs::remove_dir_all(self.storage_dir.join(JOURNAL_DIR));
         }
@@ -757,6 +763,35 @@ fn read_range(path: &std::path::Path, from: u64, to: u64) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TODO 7a: a catalog save wrote its journal entry while the first shipping pass (no
+    /// destination) removed the journal folder, and the write failed with a bare "No such
+    /// file or directory" (a 500 on the first write that created a tessellation).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catalog_saves_dont_race_journaling_stopping() {
+        let (engine, dir) = crate::engine::test_engine().await;
+        let engine = std::sync::Arc::new(engine);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let toggler = {
+            let (engine, done) = (engine.clone(), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    engine.continuous.journaling.store(true, Ordering::Release);
+                    engine.stop_journaling();
+                }
+            })
+        };
+        let saved: Result<Vec<()>> = (0..500)
+            .map(|_| {
+                let catalog = engine.catalog.lock().unwrap().clone();
+                engine.save_catalog(&catalog)
+            })
+            .collect();
+        done.store(true, Ordering::Release);
+        toggler.join().unwrap();
+        saved.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn segment_names_chain_and_parse() {

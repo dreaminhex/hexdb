@@ -301,9 +301,21 @@ fn files_are_tagged_and_videos_get_an_ai_thumbnail() -> Result<()> {
     // Existing files are tagged when an administrator asks.
     let writer = server.user_with_roles("wren", json!([{ "name": "writer", "tessellations": ["media"] }]))?;
     assert_eq!(server.request_as(Some(&writer), Method::POST, "/media/_ai_tag", None, &[])?.status, StatusCode::FORBIDDEN, "it spends tokens: admins only");
+    let early_before = server.get_doc("media", &early)?.unwrap_or_default();
+    assert_eq!(
+        early_before["extract"]["status"], "done",
+        "the early file must have finished extraction: {}",
+        early_before
+    );
+    assert!(
+        early_before.get("ai").is_none(),
+        "the early file must still be untagged: {}",
+        early_before
+    );
     let res = server.request(Method::POST, "/media/_ai_tag", None, &[])?;
     assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.body);
-    // TODO 16: if this fails, say what the early file held (already tagged, or not listed).
+    // The automatic-tagging policy is snapshotted when extraction starts, so enabling it after
+    // this file was extracted leaves it for the administrator's catch-up request.
     assert!(res.body["queued"].as_u64().unwrap() >= 1, "{}; the early file: {}", res.body, server.get_doc("media", &early)?.unwrap_or_default());
     wait_for(&server, &early, "the early file's tags", |d| d["ai"]["status"] == "done")?;
 

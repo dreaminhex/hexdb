@@ -80,6 +80,13 @@ pub enum AiTask {
 /// One queued job: (tessellation, file ID, task, force).
 type AiJob = (String, Ulid, AiTask, bool);
 
+/// Automatic AI work enabled when extraction of a file began.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AutoAiTasks {
+    tag: bool,
+    thumbnail: bool,
+}
+
 /// Files waiting for AI work.
 pub struct AiQueue {
     tx: mpsc::UnboundedSender<AiJob>,
@@ -172,13 +179,27 @@ impl HexDBEngine {
             && crate::extract::video::TYPES.contains(&content_type)
     }
 
-    /// After a file's metadata is stored: queue the AI work that's turned on.
-    pub(crate) fn queue_ai_after_extraction(&self, tess: &str, id: Ulid, content_type: &str) {
-        if self.tagging_on_for(tess) {
-            let _ = self.ai_queue.tx.send((tess.to_string(), id, AiTask::Tag, false));
+    /// Snapshot automatic work before extraction starts; configuration may change while it runs.
+    pub(crate) fn auto_ai_tasks_for(&self, tess: &str, content_type: &str) -> AutoAiTasks {
+        AutoAiTasks {
+            tag: self.tagging_on_for(tess),
+            thumbnail: self.video_picking_on(content_type),
         }
-        if self.video_picking_on(content_type) {
-            let _ = self.ai_queue.tx.send((tess.to_string(), id, AiTask::Thumbnail, false));
+    }
+
+    /// After a file's metadata is stored, queue the automatic work enabled when extraction began.
+    pub(crate) fn queue_ai_after_extraction(&self, tess: &str, id: Ulid, tasks: AutoAiTasks) {
+        if tasks.tag {
+            let _ = self
+                .ai_queue
+                .tx
+                .send((tess.to_string(), id, AiTask::Tag, false));
+        }
+        if tasks.thumbnail {
+            let _ = self
+                .ai_queue
+                .tx
+                .send((tess.to_string(), id, AiTask::Thumbnail, false));
         }
     }
 
