@@ -121,6 +121,13 @@ A crash at any step leaves s owned by exactly one partition. Before the flip it'
   - Unit test: a batch is kept whole, a position inside a commit is refused, and a position past the end reports where the history ends.
   - The end-to-end test against S3 comes with step 3.
 
+- **Stage 5, step 3 (done):** restore of a split lattice to a cut.
+  - `hexdb restore` finds `<prefix>/partition-0/history/` (`restore::shipped_split`) and calls `restore::restore_to_cut`.
+  - It restores partition 0 to `--until` in a scratch folder, opens it offline, and takes the latest whole cut at or before that moment from `_cuts`. It looks back 1 minute, then 1 hour, then everything kept.
+  - Every partition is then restored to its position in the cut (`restore_to_position`), into `<to>/partition-N`. If one fails, the folders already restored are removed.
+  - The map comes back with partition 0 (`_partitions`). Commits prepared but undecided at the cut are settled by the usual recovery when the hexes start.
+  - Test: `point_in_time.rs` `a_split_lattice_restores_to_one_cut`. Transactions set one counter on an account in each partition. Each partition, restored and started by itself, shows the counter from before the moment.
+
 ## Decisions (user, 2026-12-07)
 
 1. Cuts every 1 s by default (`partitioning.cut_interval_ms = 1000`): restore precision 1 s.

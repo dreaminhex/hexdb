@@ -870,8 +870,30 @@ async fn run() -> Result<()> {
             };
             let bucket_name = bucket.clone();
             let store = hexdb_core::objstore::StoreConfig { endpoint, bucket, region, access_key_id, secret_access_key };
-            let report = hexdb_core::restore::restore(store, &prefix, until, &to, &keys).await?;
             let when = |ms: i64| jiff::Timestamp::from_millisecond(ms).map(|t| t.to_string()).unwrap_or_default();
+            if hexdb_core::restore::shipped_split(store.clone(), &prefix).await? {
+                // A split lattice: every partition at one cut, so cross-partition commits are whole.
+                let keys = Arc::new(keys);
+                let report = hexdb_core::restore::restore_to_cut(store, &prefix, until, &to, &config, keys.clone()).await?;
+                println!(
+                    "Restored the split lattice to cut {} ({}, the latest at or before the moment asked; cuts are taken every partitioning.cut_interval_ms), map epoch {}:",
+                    report.cut,
+                    when(report.time),
+                    report.epoch
+                );
+                for (partition, r) in &report.partitions {
+                    let folder = to.join(format!("partition-{}", partition));
+                    println!("  partition {}: base {} and {} WAL segment(s), {} pack file(s), into {}", partition, r.base_sequence, r.segments, r.packs, folder.display());
+                    if check {
+                        let source = format!("{}/{}/partition-{} at cut {}", bucket_name, prefix, partition, report.cut);
+                        let verified = hexdb_core::verify::verify_restored(&folder, source, &config, keys.clone()).await?;
+                        print_verify_report(&verified, false)?;
+                    }
+                }
+                println!("To start it: start each partition's first hex (its Overseer) on its folder, with the same storage key and the lattice's config; the other hexes in each group join and copy from it. Commits prepared but not decided at the cut are settled as the hexes start.");
+                return Ok(());
+            }
+            let report = hexdb_core::restore::restore(store, &prefix, until, &to, &keys).await?;
             println!(
                 "Restored{} from base {} (shipped {}) and {} WAL segment(s){} into {}, with {} pack file(s).",
                 report.target.map(|t| format!(" to {}", when(t))).unwrap_or_default(),

@@ -398,6 +398,119 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// What a restore of a split lattice to a cut rebuilt: one folder per partition.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CutRestoreReport {
+    /// The cut restored to, and when partition 0 recorded it (epoch milliseconds).
+    pub cut: String,
+    pub time: i64,
+    /// The partition map's epoch when the cut was taken.
+    pub epoch: u64,
+    /// Each partition's restore, in partition order, into `<to>/partition-N`.
+    pub partitions: Vec<(u32, RestoreReport)>,
+}
+
+/// True if a split lattice shipped under `prefix`: its partitions ship under
+/// `<prefix>/partition-N` (see `engine::continuous`), and are restored together to a cut.
+pub async fn shipped_split(store: StoreConfig, prefix: &str) -> Result<bool> {
+    let store = ObjectStore::new(store)?;
+    Ok(!store.list(&format!("{}/partition-0/history/", prefix.trim_matches('/'))).await?.is_empty())
+}
+
+/// How far back from the target the cut is looked for first; then everything kept.
+const CUT_WINDOWS_MS: [i64; 2] = [60_000, 3_600_000];
+
+/// Rebuild a split lattice, shipped under `<prefix>/partition-N`, at the latest cut at or
+/// before `until` (None: the latest partition 0 proves). Partition 0 is restored to `until`
+/// in a scratch folder and opened offline to read its `_cuts`; then every partition is
+/// restored to its position in that cut, into `<to>/partition-N`. Each position must be
+/// shipped exactly (`restore_to_position`), or nothing is left in `to`. Commits that were
+/// prepared but not decided at the cut are settled by recovery when the hexes start.
+pub async fn restore_to_cut(store: StoreConfig, prefix: &str, until: Option<i64>, to: &Path, config: &crate::config::HexConfig, keys: std::sync::Arc<KeyRing>) -> Result<CutRestoreReport> {
+    if to.exists() && std::fs::read_dir(to)?.next().is_some() {
+        bail!("{} isn't empty: restore into a new folder", to.display());
+    }
+    let prefix = prefix.trim_matches('/');
+    let name = to.file_name().and_then(|n| n.to_str()).context("the target folder has no name")?;
+    let scratch = to.with_file_name(format!(".{}.finding-cut-{}", name, ulid::Ulid::generate().to_string().to_ascii_lowercase()));
+    let found = async {
+        let p0 = restore(store.clone(), &format!("{}/partition-0", prefix), until, &scratch, &keys).await.context("partition 0, to find the cut")?;
+        latest_cut(&scratch, p0.target.unwrap_or(i64::MAX), config, keys.clone()).await
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&scratch);
+    let (cut, time, epoch, positions) = found?;
+    let created = !to.exists();
+    let restored = async {
+        let mut partitions = Vec::with_capacity(positions.len());
+        for position in &positions {
+            let folder = to.join(format!("partition-{}", position.partition));
+            let report = restore_to_position(store.clone(), &format!("{}/partition-{}", prefix, position.partition), &position.history, position.seq, &folder, &keys)
+                .await
+                .with_context(|| format!("partition {} at the cut", position.partition))?;
+            partitions.push((position.partition, report));
+        }
+        Ok::<_, anyhow::Error>(partitions)
+    }
+    .await;
+    match restored {
+        Ok(partitions) => Ok(CutRestoreReport { cut, time, epoch, partitions }),
+        Err(e) => {
+            // Nothing half restored: drop the partitions already in place.
+            for position in &positions {
+                let _ = std::fs::remove_dir_all(to.join(format!("partition-{}", position.partition)));
+            }
+            if created {
+                let _ = std::fs::remove_dir(to);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The latest whole cut recorded at or before `target` in the restored partition 0 at
+/// `folder`: (cut ID, time, map epoch, positions).
+async fn latest_cut(folder: &Path, target: i64, config: &crate::config::HexConfig, keys: std::sync::Arc<KeyRing>) -> Result<(String, i64, u64, Vec<crate::engine::CutPosition>)> {
+    use crate::engine::{HexDBEngine, HexIdentity, CUTS_TESSELLATION};
+    let mut config = config.clone();
+    config.storage.path = folder.to_string_lossy().into_owned();
+    let identity = HexIdentity { id: ulid::Ulid::generate(), name: "restore".into(), hex_type: crate::network::discovery::ROLE_OVERSEER.into() };
+    let engine = HexDBEngine::open(config, identity, keys).await?;
+    let found = async {
+        let windows = CUT_WINDOWS_MS.iter().map(|w| Some(ulid::Ulid::from_parts(target.saturating_sub(*w).max(0) as u64, 0))).chain([None]);
+        for start in windows {
+            let (mut after, mut best) = (start, None::<(String, i64, u64, Vec<crate::engine::CutPosition>)>);
+            loop {
+                let page = engine.list_documents(CUTS_TESSELLATION, after, 1000).await?;
+                for doc in &page.documents {
+                    let data = doc.data_json();
+                    let time = data["time"].as_i64().unwrap_or(i64::MAX);
+                    if time <= target && best.as_ref().is_none_or(|b| time >= b.1) {
+                        let positions = serde_json::from_value(data["positions"].clone()).with_context(|| format!("cut {} doesn't read", doc.id))?;
+                        best = Some((doc.id.to_string(), time, data["epoch"].as_u64().unwrap_or_default(), positions));
+                    }
+                }
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+            if best.is_some() {
+                return Ok(best);
+            }
+        }
+        Ok::<_, anyhow::Error>(None)
+    }
+    .await;
+    engine.shutdown().await?;
+    found?.ok_or_else(|| {
+        anyhow!(
+            "partition 0 holds no cut at or before {}: cuts are taken while the lattice is split (partitioning.cut_interval_ms) and kept 30 days. To restore one partition by itself, pass --prefix <prefix>/partition-N.",
+            when(target)
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
