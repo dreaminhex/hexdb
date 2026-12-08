@@ -346,7 +346,16 @@ fn restarting_the_overseer_fails_no_write_and_copies_nothing_again() -> Result<(
     stop.store(true, Ordering::Relaxed);
     let (written, failed) = writer.join().expect("the writer thread")?;
 
-    assert!(failed.is_empty(), "no write may fail across the restart ({} of {} failed): {:?}", failed.len(), written.len() + failed.len(), failed);
+    assert!(
+        failed.is_empty(),
+        "no write may fail across the restart ({} of {} failed): {:?}\nOverseer log tail:\n{}\nReplica log tail:\n{}\nOther log tail:\n{}",
+        failed.len(),
+        written.len() + failed.len(),
+        failed,
+        overseer.log_tail(40),
+        replica.log_tail(40),
+        other.log_tail(40)
+    );
     assert!(written.len() > 20, "writes kept flowing: {}", written.len());
     assert_eq!(role(&replica)?, "Harvester", "the restarted Overseer keeps its role");
     for id in &written {

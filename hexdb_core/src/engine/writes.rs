@@ -603,7 +603,8 @@ impl HexDBEngine {
             .enumerate()
             .map(|(i, json)| object_fields(json, &format!("documents[{}]", i)))
             .collect::<Result<_>>()?;
-        self.ensure_tessellation(tess)?;
+        self.ensure_tessellation(tess)
+            .map_err(|e| at_stage(e, "creating or loading the tessellation"))?;
 
         let fields = &fields;
         self.run_write(idem, move || Box::pin(self.plan_insert(tess, fields, ttl))).await
@@ -1010,7 +1011,8 @@ impl HexDBEngine {
     {
         let _guard = match &idem {
             Some(k) => {
-                self.ensure_system_tessellation(IDEMPOTENCY_TESSELLATION)?;
+                self.ensure_system_tessellation(IDEMPOTENCY_TESSELLATION)
+                    .map_err(|e| at_stage(e, "creating or loading the idempotency tessellation"))?;
                 Some(self.acquire_inflight(&k.key)?)
             }
             None => None,
@@ -1019,7 +1021,11 @@ impl HexDBEngine {
         for _ in 0..MAX_WRITE_RETRIES {
             let mut idem_seq = 0;
             if let Some(k) = &idem {
-                match self.idempotency_lookup(k).await? {
+                match self
+                    .idempotency_lookup(k)
+                    .await
+                    .map_err(|e| at_stage(e, "looking up the idempotency record"))?
+                {
                     IdempotencyLookup::Replay(result, seq) => {
                         let result = self.replay_result(result, seq).await?;
                         let value = serde_json::from_value(result)
@@ -1030,11 +1036,14 @@ impl HexDBEngine {
                 }
             }
 
-            let (mut items, value) = plan().await?;
+            let (mut items, value) = plan().await.map_err(|e| at_stage(e, "planning the write"))?;
             if let Some(k) = &idem {
-                items.push(self.idempotency_item(k, &value, idem_seq)?);
+                items.push(
+                    self.idempotency_item(k, &value, idem_seq)
+                        .map_err(|e| at_stage(e, "building the idempotency record"))?,
+                );
             }
-            if self.commit(items).await? {
+            if self.commit(items).await.map_err(|e| at_stage(e, "committing the write"))? {
                 return Ok(Outcome { value, replayed: false });
             }
         }
