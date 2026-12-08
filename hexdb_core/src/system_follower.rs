@@ -77,10 +77,9 @@ impl SystemFollower {
         SystemFollower { engine, client, position: None, last_catalog: std::time::Instant::now() - CATALOG_EVERY }
     }
 
-    /// True while this hex needs the system stream: in a partition other than 0.
+    /// True while this hex needs the system stream: in a partition other than 0, or in none.
     fn needed(&self) -> bool {
-        let map = self.engine.partition_map();
-        !map.is_single() && map.partition_of_hex(&self.engine.id.to_string()) != Some(0)
+        self.engine.my_partition() != Some(0)
     }
 
     async fn step(&mut self) -> Duration {

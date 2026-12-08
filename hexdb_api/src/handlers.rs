@@ -2178,6 +2178,34 @@ pub async fn put_partitions(
     get_partitions(State(engine), Auth(principal)).await
 }
 
+#[derive(Deserialize)]
+pub struct FormPartition {
+    /// The administrator's password again, as for any map change.
+    pub password: String,
+    /// IDs of waiting hexes (from `candidates` in `GET /status/partitions`).
+    pub hexes: Vec<String>,
+}
+
+/// Forms a new partition of waiting hexes (stage 4; administrators, on the Overseer of
+/// partition 0). It owns no slices until slices move to it.
+pub async fn form_partition(
+    State(engine): Engine,
+    Auth(principal): Auth,
+    crate::client::ClientIp(client): crate::client::ClientIp,
+    body: Result<Json<FormPartition>, JsonRejection>,
+) -> ApiResult {
+    principal.require_admin()?;
+    let Json(input) = body?;
+    hexdb_core::auth::check_reauth(&engine, &principal.login, &client).await?;
+    if !users::verify_password(&engine, &principal.user_id, &input.password).await? {
+        hexdb_core::auth::reauth_failed(&engine, &principal.login, &client, "partitions.form").await;
+        return Err(ApiError::forbidden("The password is wrong."));
+    }
+    let (id, map) = engine.form_partition(input.hexes.clone()).await?;
+    engine.audit(&principal.login, "partitions.form", "partition map", json!({ "epoch": map.epoch, "partition": id, "hexes": input.hexes })).await;
+    get_partitions(State(engine), Auth(principal)).await
+}
+
 pub async fn get_settings(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_admin()?;
     Ok(Json(settings_json(&engine)?).into_response())

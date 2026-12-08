@@ -77,6 +77,7 @@ pub fn app_router(
         .route("/deletes/{batch}/restore", post(restore_delete))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/status/partitions", get(get_partitions).put(put_partitions))
+        .route("/status/partitions/form", post(form_partition))
         .route("/config", get(crate::config::get_config).put(crate::config::put_config))
         .route("/config/history", get(crate::config::config_history))
         .route("/config/versions/{version}", get(crate::config::config_version))

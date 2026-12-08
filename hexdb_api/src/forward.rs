@@ -136,6 +136,11 @@ fn routed_partition(engine: &HexDBEngine, method: &Method, path: &str) -> Option
                 return Some(map.partition_of(first, id));
             }
         }
+        // A hex whose partition owns no slices (just formed, stage 4) can't place a new
+        // document: partition 0 always owns some.
+        if engine.owned_slices() == 0 {
+            return Some(0);
+        }
         return None;
     }
     if NOT_PARTITION_ZERO.contains(&first) || first.is_empty() {

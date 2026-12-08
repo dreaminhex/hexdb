@@ -1556,6 +1556,7 @@ export const api = {
   discardPendingSchema: (tess: string) => request<void>("DELETE", `/tessellations/${enc(tess)}/schemas/pending`),
   updates: () => request<Updates>("GET", "/updates"),
   partitions: () => request<Partitions>("GET", "/status/partitions"),
+  formPartition: (hexes: string[], password: string) => request<Partitions>("POST", "/status/partitions/form", { hexes, password }),
   startRollout: () => request<Rollout>("POST", "/updates/rollout"),
   rollbackSchema: (tess: string, to: number, migration: unknown[] = []) =>
     request<SchemaVersion>("POST", `/tessellations/${enc(tess)}/schemas/rollback`, { to, migration }),

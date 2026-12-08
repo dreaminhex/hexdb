@@ -84,7 +84,8 @@ impl PartitionMap {
             if !seen_ids.insert(p.id) {
                 bail!("Partition {} is listed twice.", p.id);
             }
-            if p.slices == 0 {
+            // A partition formed from new hexes (stage 4) owns no slices until some move to it.
+            if p.slices == 0 && (p.id == 0 || p.hexes.is_empty()) {
                 bail!("Partition {} owns no slices.", p.id);
             }
             if covered & p.slices != 0 {
@@ -171,6 +172,8 @@ pub struct PartitionState {
     pub(crate) layout: tokio::sync::Mutex<()>,
     /// Stored versions that failed validation (never applied).
     rejected: Mutex<Vec<String>>,
+    /// Hexes started with `partitioning.join_as`, as discovery last saw them (stage 4).
+    waiting: RwLock<std::collections::HashSet<String>>,
 }
 
 /// System tessellations whose records are written in the same commit as a user
@@ -225,9 +228,35 @@ impl HexDBEngine {
     }
 
     /// This hex's partition: Some(0) on a one-partition lattice, None for a hex a
-    /// multi-partition map doesn't place (it holds nothing and is never elected).
+    /// multi-partition map doesn't place (it holds nothing and is never elected), and None
+    /// for a hex waiting to form a partition (see [`Self::waits_to_form`]).
     pub fn my_partition(&self) -> Option<u32> {
-        self.partitions.map.read().unwrap().partition_of_hex(&self.id.to_string())
+        let map = self.partitions.map.read().unwrap();
+        let me = self.id.to_string();
+        if self.waits_to_form(&map, &me) {
+            return None;
+        }
+        map.partition_of_hex(&me)
+    }
+
+    /// Records which hexes discovery saw started with `partitioning.join_as`.
+    pub fn note_waiting_hexes<'a>(&self, hexes: impl IntoIterator<Item = &'a crate::network::discovery::PeerHex>) {
+        *self.partitions.waiting.write().unwrap() = hexes.into_iter().filter(|h| !h.join_as.is_empty()).map(|h| h.id.clone()).collect();
+    }
+
+    /// True for a hex started with `partitioning.join_as` on a one-partition lattice: it waits
+    /// for an administrator to form a partition of it, so until then it's in no group, holds
+    /// no user data and is never elected, like a hex a split lattice's map doesn't place.
+    /// On a split lattice the map alone decides.
+    fn waits_to_form(&self, map: &PartitionMap, hex: &str) -> bool {
+        if !map.is_single() || !map.partitions[0].hexes.is_empty() {
+            return false;
+        }
+        if hex == self.id.to_string() {
+            self.config.partitioning.enabled && !self.config.partitioning.join_as.trim().is_empty()
+        } else {
+            self.partitions.waiting.read().unwrap().contains(hex)
+        }
     }
 
     /// True if `hex_id` is in this hex's group: every hex on a one-partition lattice;
@@ -235,10 +264,14 @@ impl HexDBEngine {
     /// replication and handovers happen within a group (design/partitioning-stage-2.md).
     pub fn in_my_group(&self, hex_id: &str) -> bool {
         let map = self.partitions.map.read().unwrap();
+        let me = self.id.to_string();
+        if self.waits_to_form(&map, &me) || self.waits_to_form(&map, hex_id) {
+            return false;
+        }
         if map.is_single() {
             return true;
         }
-        match map.partition_of_hex(&self.id.to_string()) {
+        match map.partition_of_hex(&me) {
             Some(mine) => map.partition_of_hex(hex_id) == Some(mine),
             None => false,
         }
@@ -249,6 +282,9 @@ impl HexDBEngine {
     /// the map doesn't place. "Holds all it should" means holding these, not all 64.
     pub fn owned_slices(&self) -> SliceMask {
         let map = self.partitions.map.read().unwrap();
+        if self.waits_to_form(&map, &self.id.to_string()) {
+            return 0;
+        }
         if map.is_single() {
             return ALL_SLICES;
         }
@@ -271,11 +307,7 @@ impl HexDBEngine {
     /// its own group: on a multi-partition lattice, outside partition 0. Its group's feed
     /// and snapshot leave it out, and a group full sync never drops or thins it out.
     pub fn from_system_stream(&self, tessellation: &str) -> bool {
-        let outside_zero = {
-            let map = self.partitions.map.read().unwrap();
-            !map.is_single() && map.partition_of_hex(&self.id.to_string()) != Some(0)
-        };
-        outside_zero && self.in_system_scope(tessellation)
+        self.my_partition() != Some(0) && self.in_system_scope(tessellation)
     }
 
     /// Why a write can't be committed here, if one of its user documents belongs to a
@@ -360,10 +392,12 @@ impl HexDBEngine {
     /// Reads the newest map version if `_partitions` changed since the last look.
     /// Cheap when nothing changed; called at startup and by the configuration task.
     /// The epoch never goes back: a version older than the one in use is ignored.
-    /// Commits a new partition map (epoch + 1), on the Overseer of partition 0. A map with
-    /// several partitions is accepted only while the lattice holds no user documents:
-    /// stage 2 doesn't move data (decision 2026-11-23), so a slice that changed partitions
-    /// would leave its documents behind. Every hex must understand partitions first.
+    /// Commits a new partition map (epoch + 1), on the Overseer of partition 0. A map that
+    /// keeps every slice with its partition (only hexes change, or a partition with no
+    /// slices is added or removed) is always accepted. One that gives slices to other
+    /// partitions only while the lattice holds no user documents: a slice that changed
+    /// partitions would leave its documents behind (moves are stage 4's next step).
+    /// Every hex must understand partitions first.
     pub async fn set_partition_map(&self, partitions: Vec<Partition>) -> Result<PartitionMap> {
         use std::sync::atomic::Ordering;
         self.ensure_writable()?;
@@ -389,12 +423,12 @@ impl HexDBEngine {
             self.commit_barrier().await;
             // On a split lattice this hex counts only its own partition's documents, so the
             // empty check can't vouch for the others: only the groups' members may change.
-            if !current.is_single() {
-                if !same_slices(&current, &next) {
-                    bail!(crate::engine::EngineError::Conflict(
-                        "This lattice is already split: its partitions keep their slices until partitions can move data (a later 2.x stage); only their hexes can change.".into()
-                    ));
-                }
+            if same_owners(&current, &next) {
+                // Nothing moves.
+            } else if !current.is_single() {
+                bail!(crate::engine::EngineError::Conflict(
+                    "This lattice is already split: its partitions keep their slices until slices can move between partitions; only their hexes can change, and partitions with no slices be added or removed.".into()
+                ));
             } else if next.partitions.len() > 1 {
                 for (name, _) in self.tessellation_details() {
                     if !self.is_system_tessellation(&name) && self.count_documents(&name).await? > 0 {
@@ -417,6 +451,44 @@ impl HexDBEngine {
         self.partitions.changing.store(false, Ordering::Release);
         result?;
         Ok(self.partition_map())
+    }
+
+    /// Forms a new partition of waiting hexes (stage 4), on the Overseer of partition 0:
+    /// the next map adds a partition with those hexes and no slices, which slices then move
+    /// to. On a one-partition lattice the map first lists partition 0's hexes: every hex
+    /// discovery knows that isn't waiting. Returns the new partition's ID and the map.
+    pub async fn form_partition(&self, hexes: Vec<String>) -> Result<(u32, PartitionMap)> {
+        let invalid = |m: String| anyhow::Error::new(crate::engine::EngineError::Invalid(m));
+        if hexes.is_empty() {
+            return Err(invalid("Pick the hexes to form the partition of.".into()));
+        }
+        let candidates = self.partition_candidates().await;
+        for id in &hexes {
+            let Some(hex) = candidates.iter().find(|h| &h.id == id) else {
+                return Err(invalid(format!("Hex {} isn't waiting to form a partition: it's placed already, or not active.", id)));
+            };
+            // It must hold nothing: documents left from its time as a replica would be served
+            // by its partition next to their owner's.
+            if !hex.replication_source.is_empty() {
+                return Err(invalid(format!("Hex '{}' holds data from an earlier time in the lattice; start it again with an empty data folder.", hex.name)));
+            }
+        }
+        let current = self.partition_map();
+        let mut partitions = current.partitions.clone();
+        if current.is_single() && partitions[0].hexes.is_empty() {
+            let me = self.id.to_string();
+            let mut zero: Vec<String> = self.peers.lock().await.iter().map(|m| m.hex.id.clone()).filter(|id| !candidates.iter().any(|c| &c.id == id)).collect();
+            if !candidates.iter().any(|c| c.id == me) {
+                zero.push(me);
+            }
+            zero.sort();
+            zero.dedup();
+            partitions[0].hexes = zero;
+        }
+        let id = partitions.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+        partitions.push(Partition { id, slices: 0, hexes });
+        let map = self.set_partition_map(partitions).await?;
+        Ok((id, map))
     }
 
     /// Hexes that could form a new partition (stage 4), sorted by label then name: on a split
@@ -525,14 +597,10 @@ pub fn all_understand_epochs<'a>(versions: impl IntoIterator<Item = &'a str>) ->
     versions.into_iter().all(|v| !crate::updates::is_newer(FIRST_VERSION, v))
 }
 
-/// True when both maps give every partition the same slices (only the hexes may differ).
-fn same_slices(a: &PartitionMap, b: &PartitionMap) -> bool {
-    let slices = |m: &PartitionMap| {
-        let mut v: Vec<(u32, SliceMask)> = m.partitions.iter().map(|p| (p.id, p.slices)).collect();
-        v.sort_unstable();
-        v
-    };
-    slices(a) == slices(b)
+/// True when every slice has the same owner in both maps (hexes, and partitions with no
+/// slices, may differ).
+fn same_owners(a: &PartitionMap, b: &PartitionMap) -> bool {
+    (0..SLICES).all(|s| a.partition_of_slice(s) == b.partition_of_slice(s))
 }
 
 #[cfg(test)]
@@ -556,15 +624,19 @@ mod tests {
     }
 
     #[test]
-    fn a_split_lattice_changes_membership_only() {
+    fn a_split_lattice_keeps_each_slices_owner() {
         let low: SliceMask = (1u64 << 32) - 1;
         let map = |parts: &[(u32, SliceMask, &str)]| PartitionMap { epoch: 1, partitions: parts.iter().map(|(id, s, h)| Partition { id: *id, slices: *s, hexes: vec![h.to_string()] }).collect() };
         let split = map(&[(0, low, "a"), (1, !low, "b")]);
-        assert!(same_slices(&split, &map(&[(1, !low, "c"), (0, low, "a")])), "new members, same slices, any order");
-        assert!(!same_slices(&split, &map(&[(0, !low, "a"), (1, low, "b")])), "slices swapped");
-        assert!(!same_slices(&split, &map(&[(0, ALL_SLICES, "a")])), "merged back");
+        assert!(same_owners(&split, &map(&[(1, !low, "c"), (0, low, "a")])), "new members, same slices, any order");
+        assert!(!same_owners(&split, &map(&[(0, !low, "a"), (1, low, "b")])), "slices swapped");
+        assert!(!same_owners(&split, &map(&[(0, ALL_SLICES, "a")])), "merged back");
         let half: SliceMask = (1u64 << 16) - 1;
-        assert!(!same_slices(&split, &map(&[(0, half, "a"), (1, !low, "b"), (2, low & !half, "c")])), "a new partition takes slices");
+        assert!(!same_owners(&split, &map(&[(0, half, "a"), (1, !low, "b"), (2, low & !half, "c")])), "a new partition takes slices");
+        // Stage 4: a partition formed with no slices moves nothing (but needs hexes).
+        let formed = map(&[(0, low, "a"), (1, !low, "b"), (2, 0, "c")]);
+        assert!(same_owners(&split, &formed) && formed.validate().is_ok());
+        assert!(PartitionMap { epoch: 1, partitions: vec![Partition { id: 0, slices: ALL_SLICES, hexes: vec![] }, Partition { id: 1, slices: 0, hexes: vec![] }] }.validate().is_err());
     }
 
     #[tokio::test]

@@ -469,3 +469,49 @@ join_as = \"p2\"
     assert!(b.request(Method::GET, "/users", None, &[])?.body.to_string().contains("\"ada\""));
     Ok(())
 }
+
+/// Stage 4: a one-partition lattice that holds documents grows by a partition. A hex started
+/// with `partitioning.join_as` waits (no data, never elected) until an administrator forms
+/// a partition of it; the new partition owns no slices, so nothing moves and every document
+/// stays where it was.
+#[test]
+fn a_waiting_hex_forms_a_partition_of_a_lattice_with_documents() -> Result<()> {
+    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let a = TestServer::start_with(lattice_hex(&ports, 0, 4096))?;
+    for n in 0..10 {
+        assert_eq!(a.request(Method::POST, "/orders", Some(&json!({ "n": n })), &[])?.status, 201);
+    }
+    let c = TestServer::start_with(TestOptions { extra_toml: "\n[partitioning]\nenabled = true\njoin_as = \"p1\"\n".into(), ..lattice_hex(&ports, 1, 8192) })?;
+    let (ida, idc) = (hex_id(&a)?, hex_id(&c)?);
+    wait_until(Duration::from_secs(30), "C listed as a candidate", || {
+        let p = a.request(Method::GET, "/status/partitions", None, &[])?.body;
+        Ok(p["candidates"].as_array().is_some_and(|l| l.iter().any(|h| h["id"] == idc.as_str())))
+    })?;
+    // Waiting, C copies nothing and isn't elected, though it has more memory than A.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_ne!(c.request(Method::GET, "/status", None, &[])?.body["hex_type"], "Overseer");
+    assert_eq!(a.request(Method::GET, "/status", None, &[])?.body["hex_type"], "Overseer");
+
+    let form = |hexes: Value, password: &str| a.request(Method::POST, "/status/partitions/form", Some(&json!({ "hexes": hexes, "password": password })), &[]);
+    assert_eq!(form(json!([idc]), "wrong password")?.status, 403);
+    assert_eq!(form(json!([ida]), TEST_ADMIN_PASSWORD)?.status, 400, "A is placed: not a candidate");
+    let res = form(json!([idc]), TEST_ADMIN_PASSWORD)?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    let parts = res.body["partitions"].as_array().cloned().unwrap_or_default();
+    assert_eq!(parts.len(), 2, "{}", res.body);
+    assert_eq!(parts[0]["hexes"], json!([ida]));
+    assert_eq!(parts[0]["slices"].as_array().map(Vec::len), Some(64));
+    assert_eq!((parts[1]["id"].clone(), parts[1]["hexes"].clone(), parts[1]["slices"].clone()), (json!(1), json!([idc]), json!([])));
+
+    // C leads its own (empty) partition; the documents are all still A's, counted once.
+    wait_until(Duration::from_secs(30), "C leads partition 1", || Ok(c.request(Method::GET, "/status", None, &[])?.body["hex_type"] == "Overseer"))?;
+    wait_until(Duration::from_secs(30), "every document counted once", || Ok(a.request(Method::GET, "/orders/count", None, &[])?.body["count"] == 10))?;
+    assert_eq!(local_count(&c, "orders")?, 0);
+    // Inserts still land in A's slices, from either hex.
+    for server in [&a, &c] {
+        let res = server.request(Method::POST, "/orders", Some(&json!({ "n": 100 })), &[])?;
+        assert_eq!(res.status, 201, "{}", res.body);
+    }
+    assert_eq!(local_count(&a, "orders")?, 12);
+    Ok(())
+}

@@ -151,3 +151,8 @@ A crash at any step leaves s owned by exactly one partition. Before the flip it'
    Form partition stays a manual action.
 3. Rebalancing runs on its own after a partition forms, one slice at a time, and can be paused or undone from the Partitions page.
 4. Stages 4 and 5 ship as 3.0, a major release.
+- **Stage 4, steps 1-2 (done):** `partitioning.join_as`, `partition_candidates`, `form_partition`, `POST /status/partitions/form`.
+  - On a one-partition lattice a hex with `join_as` waits (`waits_to_form`): it's in no group, owns no slices and is never elected. Discovery records labelled peers (`note_waiting_hexes`) so the other hexes leave it out of elections, quorum and replication too.
+  - A map change that keeps every slice's owner (`same_owners`) is accepted whatever the lattice holds; a non-zero partition with hexes may own no slices.
+  - Forming lists partition 0's hexes explicitly the first time and refuses hexes with a replication history (they'd hold stale documents).
+  - Inserts on a hex whose partition owns no slices are routed to partition 0 (`forward::routed_partition`).

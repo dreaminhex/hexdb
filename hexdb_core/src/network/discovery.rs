@@ -977,6 +977,7 @@ pub async fn discovery_round(engine: &HexDBEngine, interval: Duration, on_time: 
         count_misses(&mut members, &answered, &seen_by_others, on_time);
         members.retain(|m| now.since(m.last_seen) <= forget_after);
         let active: Vec<PeerHex> = members.iter().filter(|m| m.status == "active").map(|m| m.hex.clone()).collect();
+        engine.note_waiting_hexes(members.iter().map(|m| &m.hex));
         // The count the quorum check uses while the list is busy.
         engine.active_peers_seen.store(active.iter().filter(|p| engine.in_my_group(&p.id)).count(), std::sync::atomic::Ordering::Relaxed);
         active
