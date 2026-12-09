@@ -484,7 +484,7 @@ impl HexDBEngine {
             if documents.len() >= want && (!ties_matter || last_part.as_ref() != Some(&part)) {
                 break;
             }
-            if !seen.insert(id) || plan.is_some_and(|p| !p.candidates.contains(&id)) {
+            if !seen.insert(id) || plan.is_some_and(|p| !p.candidates.contains(&id)) || self.hides(tess, id) {
                 continue;
             }
             scanned += 1;

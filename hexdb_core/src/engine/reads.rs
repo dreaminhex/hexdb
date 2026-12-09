@@ -157,6 +157,19 @@ impl HexDBEngine {
     }
 
     /// Tessellations whose count is cached (a commit computes deltas for these).
+    /// Drop every cached count and statistic (which documents reads show changed).
+    pub(crate) fn forget_counts(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut counts = self.counts.lock().unwrap();
+            counts.cached.clear();
+            for g in counts.generations.values_mut() {
+                *g += 1;
+            }
+        }
+        self.stats_cache.lock().unwrap().clear();
+    }
+
     pub(crate) fn counted_tessellations(&self) -> std::collections::HashSet<String> {
         self.counts.lock().unwrap().cached.keys().cloned().collect()
     }
@@ -227,6 +240,15 @@ impl HexDBEngine {
     /// IDs of visible documents in a tessellation after `after`, in ID order,
     /// at most `limit`. Reads only about as many keys as it returns.
     pub(crate) async fn visible_ids_after(&self, tess: &str, after: Option<Ulid>, limit: usize) -> Vec<Ulid> {
+        self.visible_ids_in(tess, after, limit, None).await
+    }
+
+    /// `visible_ids_after`, leaving out what reads here don't show (see `readable_slices`).
+    pub(crate) async fn readable_ids_after(&self, tess: &str, after: Option<Ulid>, limit: usize) -> Vec<Ulid> {
+        self.visible_ids_in(tess, after, limit, self.readable_slices(tess)).await
+    }
+
+    async fn visible_ids_in(&self, tess: &str, after: Option<Ulid>, limit: usize, slices: Option<crate::slicing::SliceMask>) -> Vec<Ulid> {
         const BATCH: usize = 256;
         let mut out = Vec::new();
         let mut cursor = after;
@@ -257,7 +279,7 @@ impl HexDBEngine {
                 if complete_to.is_some_and(|c| id > c) {
                     break;
                 }
-                if visible {
+                if visible && slices.is_none_or(|m| crate::slicing::holds(m, crate::slicing::slice_of(tess, id))) {
                     out.push(id);
                     if out.len() == limit {
                         break;

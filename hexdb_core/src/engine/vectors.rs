@@ -304,7 +304,7 @@ impl HexDBEngine {
             };
             let mut below = false;
             for (id, score) in &ranked {
-                if !seen.insert(*id) {
+                if !seen.insert(*id) || self.hides(tess, *id) {
                     continue;
                 }
                 if query.min_score.is_some_and(|m| *score < m) {

@@ -1150,6 +1150,9 @@ impl HexDBEngine {
             return Ok(None);
         }
         self.reads_total.fetch_add(1, Ordering::Relaxed);
+        if self.hides(tess, id) {
+            return Ok(None);
+        }
         Ok(self.read_latest(&DocKey::new(tess, id)).await?.0)
     }
 
@@ -1161,6 +1164,9 @@ impl HexDBEngine {
             return Ok(None);
         }
         self.reads_total.fetch_add(1, Ordering::Relaxed);
+        if self.hides(tess, id) {
+            return Ok(None);
+        }
         let (doc, seq) = self.read_latest(&DocKey::new(tess, id)).await?;
         // The caller's role may not see this document, or some of its fields.
         let scope = self.caller_scope(tess, crate::auth::Action::Read);
@@ -1183,8 +1189,9 @@ impl HexDBEngine {
     async fn compute_stats(&self, tess: &str, now: i64) -> (TessellationStats, i64) {
         let mut stats = TessellationStats::default();
         let mut valid_until = i64::MAX;
-        for version in self.versions(tess).await.values() {
-            if !version.visible() {
+        let readable = self.readable_slices(tess);
+        for (id, version) in self.versions(tess).await.iter() {
+            if !version.visible() || readable.is_some_and(|m| !crate::slicing::holds(m, crate::slicing::slice_of(tess, *id))) {
                 continue;
             }
             stats.document_count += 1;

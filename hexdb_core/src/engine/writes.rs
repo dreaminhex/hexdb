@@ -347,7 +347,7 @@ impl HexDBEngine {
     /// Visible documents in a tessellation in ID order, starting after `after`.
     pub async fn list_documents(&self, tess: &str, after: Option<Ulid>, limit: usize) -> Result<ListPage> {
         // One extra ID tells whether there's a next page.
-        let ids = self.visible_ids_after(tess, after, limit.saturating_add(1)).await;
+        let ids = self.readable_ids_after(tess, after, limit.saturating_add(1)).await;
 
         let mut documents = Vec::new();
         let mut next = None;
@@ -408,7 +408,7 @@ impl HexDBEngine {
         // comes from the cached count.
         if query.filter.is_empty() && query.sort.is_empty() {
             let want = query.offset.saturating_add(query.limit).saturating_add(1);
-            let ids = self.visible_ids_after(tess, query.after, want).await;
+            let ids = self.readable_ids_after(tess, query.after, want).await;
             let scanned = ids.len();
             let mut documents = Vec::new();
             let mut more = false;
@@ -498,6 +498,14 @@ impl HexDBEngine {
     /// IDs to read for a query, in ID order: the planner's candidates, or
     /// every visible document.
     async fn candidate_ids(&self, tess: &str, plan: Option<crate::index::Plan>, after: Option<Ulid>) -> Vec<Ulid> {
+        let mut ids = self.candidate_ids_all(tess, plan, after).await;
+        if let Some(mask) = self.readable_slices(tess) {
+            ids.retain(|id| crate::slicing::holds(mask, crate::slicing::slice_of(tess, *id)));
+        }
+        ids
+    }
+
+    async fn candidate_ids_all(&self, tess: &str, plan: Option<crate::index::Plan>, after: Option<Ulid>) -> Vec<Ulid> {
         match plan {
             Some(plan) => plan.candidates.into_iter().filter(|id| after.is_none_or(|a| *id > a)).collect(),
             None => {
@@ -1722,7 +1730,8 @@ impl HexDBEngine {
         let mut within: HashMap<&DocKey, bool> = HashMap::new();
         for (i, (key, bytes, ttl)) in prepared.iter().enumerate() {
             let user = !key.tessellation.starts_with('_') && !self.is_system_tessellation(&key.tessellation);
-            let is_counted = counted.contains(&key.tessellation);
+            // A document reads here leave out isn't counted (see `readable_slices`).
+            let is_counted = counted.contains(&key.tessellation) && !(user && self.hides(&key.tessellation, key.id));
             if !is_counted && !user {
                 continue;
             }

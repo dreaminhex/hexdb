@@ -291,6 +291,23 @@ impl HexDBEngine {
         map.partition_of_hex(&self.id.to_string()).and_then(|id| map.partitions.iter().find(|p| p.id == id)).map_or(0, |p| p.slices)
     }
 
+    /// The slices whose documents of `tessellation` reads here may show: this partition's,
+    /// on a split lattice, for user documents. None when reads show everything (a
+    /// one-partition lattice, or a system tessellation). A partition can hold documents of
+    /// slices it doesn't own: B while it copies a slice that moves to it, A after the move
+    /// until it releases them (stage 4); every read leaves those out.
+    pub(crate) fn readable_slices(&self, tessellation: &str) -> Option<SliceMask> {
+        if self.partitions.map.read().unwrap().is_single() || !self.is_sliced_tessellation(tessellation) {
+            return None;
+        }
+        Some(self.owned_slices())
+    }
+
+    /// True if reads here leave this document out (see [`Self::readable_slices`]).
+    pub(crate) fn hides(&self, tessellation: &str, id: ulid::Ulid) -> bool {
+        self.readable_slices(tessellation).is_some_and(|mask| !crate::slicing::holds(mask, crate::slicing::slice_of(tessellation, id)))
+    }
+
     /// Lattice-wide system tessellations every hex gets from partition 0's Overseer
     /// (users, roles, API keys, the configuration, the partition map...): system ones,
     /// but not those that travel with their write, aren't replicated at all, or that
@@ -587,7 +604,13 @@ They hold no data of their own until a partition is formed. To form one, open th
         let mut map = self.partitions.map.write().unwrap();
         if newest.epoch > map.epoch {
             info!("🗺️ Partition map epoch {} ({} partition{}).", newest.epoch, newest.partitions.len(), if newest.partitions.len() == 1 { "" } else { "s" });
+            let moved = !same_owners(&map, &newest);
             *map = newest;
+            drop(map);
+            // Slices changed partitions: counts and statistics cover what reads show now.
+            if moved {
+                self.forget_counts();
+            }
         }
     }
 }
@@ -621,6 +644,33 @@ mod tests {
         assert!(matches!(err.downcast_ref::<crate::engine::EngineError>(), Some(crate::engine::EngineError::PartitionUnavailable(_))), "{:#}", err);
         assert!(!engine.list_indexes("orders").iter().any(|i| i.def.name == "m"));
         engine.create_index("orders", crate::IndexDef { name: "k".into(), fields: vec!["k".into()], ..Default::default() }).await.unwrap();
+    }
+
+    /// Stage 4: documents of slices another partition owns (a slice being copied here, or
+    /// moved away and not yet released) are left out of every read, count included.
+    #[tokio::test]
+    async fn reads_leave_out_documents_of_slices_another_partition_owns() {
+        let (engine, _dir) = crate::engine::test_engine().await;
+        let mut ids = Vec::new();
+        for n in 0..40 {
+            ids.push(engine.insert_json("orders", json!({ "n": n }), None).await.unwrap().id);
+        }
+        assert_eq!(engine.count_documents("orders").await.unwrap(), 40);
+        let low: SliceMask = (1u64 << 32) - 1;
+        engine.set_partition_map_for_test(PartitionMap { epoch: 2, partitions: vec![Partition { id: 0, slices: low, hexes: vec![engine.id.to_string()] }, Partition { id: 1, slices: !low, hexes: vec!["b".into()] }] });
+        engine.forget_counts();
+        let (mine, theirs): (Vec<ulid::Ulid>, Vec<ulid::Ulid>) = ids.iter().partition(|id| crate::slicing::slice_of("orders", **id) < 32);
+        assert!(!mine.is_empty() && !theirs.is_empty());
+        assert_eq!(engine.count_documents("orders").await.unwrap(), mine.len());
+        assert!(engine.get_document("orders", &theirs[0].to_string()).await.unwrap().is_none());
+        assert!(engine.get_document("orders", &mine[0].to_string()).await.unwrap().is_some());
+        let listed = engine.list_documents("orders", None, 100).await.unwrap();
+        assert_eq!(listed.documents.len(), mine.len());
+        let query = crate::engine::DocumentQuery { filter: crate::filter::Filter::parse(&json!({ "n": { "$gte": 0 } })).unwrap(), limit: 100, with_total: true, ..Default::default() };
+        let page = engine.query_documents("orders", &query).await.unwrap();
+        assert_eq!((page.documents.len(), page.total), (mine.len(), Some(mine.len())));
+        // Replicas still copy everything this hex holds.
+        assert_eq!(engine.visible_ids("orders").await.len(), 40);
     }
 
     #[test]
