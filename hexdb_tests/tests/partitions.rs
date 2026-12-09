@@ -1,4 +1,4 @@
-//! Partitioned writes, stage 2 (a preview, `partitioning.enabled`): setting the
+//! Partitioned writes (`partitioning.enabled`): setting the
 //! partition map, which a lattice accepts with several partitions only while it
 //! holds no user documents, and a hex taking user writes only for the slices its
 //! partition owns.

@@ -777,7 +777,7 @@ fn idempotent_with_key(engine: &HexDBEngine, method: &Method, path: &str) -> boo
 }
 
 // ---------------------------------------------------------------------------
-// Reads across partitions (partitioning stage 2, a preview)
+// Reads across partitions (partitioning stage 2)
 // ---------------------------------------------------------------------------
 
 /// Marks a read one partition answers alone: a part of a fan-out (or a client asking
@@ -796,7 +796,7 @@ fn not_across_partitions(what: &str) -> Box<Response> {
     Box::new(crate::handlers::ApiError::new(
         StatusCode::CONFLICT,
         "cross_partition",
-        format!("{} isn't answered across partitions yet (partitioning is a preview); send it with the {} header to read this hex's partition only.", what, PARTITION_LOCAL_HEADER),
+        format!("{} isn't answered across partitions; send it with the {} header to read this hex's partition only.", what, PARTITION_LOCAL_HEADER),
     )
     .into_response())
 }
@@ -804,13 +804,13 @@ fn not_across_partitions(what: &str) -> Box<Response> {
 fn page_bounds(limit: Option<usize>, offset: Option<usize>) -> Result<(usize, usize), Box<Response>> {
     let (limit, offset) = (limit.unwrap_or(crate::handlers::DEFAULT_PAGE_SIZE), offset.unwrap_or(0));
     if limit + offset > crate::handlers::MAX_PAGE_SIZE {
-        return Err(Box::new(crate::handlers::ApiError::invalid(format!("Across partitions, offset + limit can't pass {} yet (partitioning is a preview).", crate::handlers::MAX_PAGE_SIZE)).into_response()));
+        return Err(Box::new(crate::handlers::ApiError::invalid(format!("Across partitions, offset + limit can't pass {}.", crate::handlers::MAX_PAGE_SIZE)).into_response()));
     }
     Ok((limit, offset))
 }
 
 fn no_cursor() -> Box<Response> {
-    Box::new(crate::handlers::ApiError::invalid("Across partitions, page with offset: after isn't available yet (partitioning is a preview).").into_response())
+    Box::new(crate::handlers::ApiError::invalid("Across partitions, page with offset: after isn't available.").into_response())
 }
 
 /// What a read needs from every partition, or None for a read one hex answers (or that

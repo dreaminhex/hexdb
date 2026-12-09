@@ -1,6 +1,6 @@
 // HexDB Core: the system stream from partition 0
 //
-// On a lattice with several partitions (stage 2, a preview), every hex outside
+// On a lattice with several partitions, every hex outside
 // partition 0 still needs the lattice-wide system tessellations to authenticate
 // requests and check schemas: users, roles, API keys, the configuration, the
 // partition map. They're partition 0's. This follower copies them from partition

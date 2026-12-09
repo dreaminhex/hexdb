@@ -268,7 +268,7 @@ pub const PARTITION_LOCAL_TESSELLATIONS: &[&str] = &[
 /// find in one partition.
 pub const KEY_PLACED_TESSELLATIONS: &[&str] = &[crate::engine::unique::UNIQUE_TESSELLATION];
 
-/// System tessellations each hex writes for itself in the stage-2 preview (its own
+/// System tessellations each hex writes for itself (its own
 /// audit entries, sign-in failures and AI usage), rather than getting them from
 /// partition 0: a hex outside partition 0 keeps its own.
 pub const HEX_WRITTEN_TESSELLATIONS: &[&str] = &[crate::audit::AUDIT_TESSELLATION, crate::access_log::ACCESS_TESSELLATION, crate::auth::THROTTLE_TESSELLATION, crate::ai::AI_USAGE_TESSELLATION];
@@ -385,7 +385,7 @@ impl HexDBEngine {
     /// Lattice-wide system tessellations every hex gets from partition 0's Overseer
     /// (users, roles, API keys, the configuration, the partition map...): system ones,
     /// but not those that travel with their write, aren't replicated at all, or that
-    /// each hex writes for itself in this preview.
+    /// each hex writes for itself.
     pub fn in_system_scope(&self, tessellation: &str) -> bool {
         self.is_system_tessellation(tessellation)
             && !PARTITION_LOCAL_TESSELLATIONS.contains(&tessellation)
@@ -521,7 +521,7 @@ impl HexDBEngine {
             bail!(crate::engine::EngineError::Invalid("The partition map is changed on the Overseer of partition 0.".into()));
         }
         if !self.config.partitioning.enabled {
-            bail!(crate::engine::EngineError::Invalid("Partitioning is off (partitioning.enabled); a preview in this version.".into()));
+            bail!(crate::engine::EngineError::Invalid("Partitioning is off (partitioning.enabled on every hex turns it on).".into()));
         }
         if !self.all_understand_partitions().await {
             bail!(crate::engine::EngineError::Conflict(format!("Every hex must run HexDB {} or later before the partition map can change.", STAGE_2_VERSION)));
