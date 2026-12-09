@@ -46,6 +46,8 @@ pub const FENCES_TESSELLATION: &str = "_fences";
 pub const MOVE_ORIGIN: &str = "slice-move";
 /// Documents per page of the copy, and per commit of the release.
 const PAGE: usize = 500;
+/// How long one release or discard call deletes before answering (the rest on the next call).
+const RELEASE_BUDGET: Duration = Duration::from_secs(3);
 /// Changes a copy may be behind A for the move to fence the slice.
 const CLOSE_BEHIND: u64 = 200;
 /// The longest a slice stays fenced: a move not ready to flip by then is aborted.
@@ -358,12 +360,14 @@ impl HexDBEngine {
         replicas.iter().all(|r| self.replica_applied(r).is_some_and(|applied| applied >= seq))
     }
 
-    /// Deletes up to a page of this hex's documents of `slice`, which its partition must not
-    /// own (B's copy of an aborted move, A's after the flip). True when none are left.
+    /// Deletes this hex's documents of `slice`, which its partition must not own (B's copy of
+    /// an aborted move, A's after the flip), a page per commit, for up to a few seconds from
+    /// one scan. True when none are left.
     async fn delete_slice_page(&self, slice: u32) -> Result<bool> {
         if slicing::holds(self.owned_slices(), slice) {
             bail!(EngineError::Conflict(format!("Slice {} belongs to this partition; its documents stay.", slice)));
         }
+        let deadline = tokio::time::Instant::now() + RELEASE_BUDGET;
         let mut items = Vec::new();
         for (tess, _) in self.tessellation_details() {
             if tess == IDEMPOTENCY_TESSELLATION || !self.moves_with_slice(&tess) {
@@ -372,16 +376,17 @@ impl HexDBEngine {
             for id in self.visible_ids(&tess).await {
                 if self.in_slice(&tess, id, slice) {
                     items.push(BatchItem { key: DocKey::new(&tess, id), op: WalOp::Delete { tessellation: tess.clone(), id }, expected_seq: None });
-                    if items.len() == PAGE {
-                        self.commit_moved(items).await?;
-                        return Ok(false);
-                    }
                 }
             }
         }
-        let done = items.is_empty();
-        self.commit_moved(items).await?;
-        Ok(done)
+        let mut items = items.into_iter().peekable();
+        while items.peek().is_some() {
+            if tokio::time::Instant::now() > deadline {
+                return Ok(false);
+            }
+            self.commit_moved(items.by_ref().take(PAGE).collect()).await?;
+        }
+        Ok(true)
     }
 
     /// Answer a step of a move (see [`MoveCall`]), on an Overseer.
