@@ -546,7 +546,7 @@ async fn list_only(folder: &Path, hexes: &[(u32, String)], config: &crate::confi
     let engine = HexDBEngine::open(config, identity, keys).await?;
     let written = async {
         let current = engine.partition_map();
-        let mut next = crate::partitioning::PartitionMap { epoch: current.epoch + 1, partitions: current.partitions.clone() };
+        let mut next = crate::partitioning::PartitionMap { generations: current.generations.clone(), epoch: current.epoch + 1, partitions: current.partitions.clone() };
         for part in &mut next.partitions {
             part.hexes = hexes.iter().filter(|(p, _)| *p == part.id).map(|(_, h)| h.clone()).collect();
         }

@@ -333,7 +333,7 @@ impl HexDBEngine {
                     }
                 }
                 let (kind, id, if_version) = match existing {
-                    Some((id, seq)) => (TxOpKind::Replace, Some(id), Some(seq)),
+                    Some((id, seq)) => (TxOpKind::Replace, Some(id), Some(self.doc_version(tess, id, seq))),
                     None => (TxOpKind::Insert, None, None),
                 };
                 ops.push(TxOperation { kind, tessellation: tess.to_string(), id, data: Some(json.clone()), ttl, if_version, if_match: None, filter: None, filter_source: None });

@@ -2094,6 +2094,7 @@ mod tests {
         };
         let low: crate::slicing::SliceMask = (1u64 << 32) - 1;
         engine.set_partition_map_for_test(PartitionMap {
+            generations: Default::default(),
             epoch: 2,
             partitions: vec![Partition { id: 0, slices: low, hexes: vec![engine.id.to_string()] }, Partition { id: 1, slices: !low, hexes: vec!["b0".into()] }],
         });

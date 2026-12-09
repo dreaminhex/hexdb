@@ -81,7 +81,7 @@ pub struct TxOperation {
     /// Expiry in epoch milliseconds (insert/replace/patch). Requests give
     /// `ttl` in seconds from now, like the rest of the API.
     pub ttl: Option<i64>,
-    pub if_version: Option<u64>,
+    pub if_version: Option<crate::partitioning::DocVersion>,
     pub if_match: Option<Filter>,
     /// delete_where: the filter (a missing or empty one needs `all`).
     pub filter: Option<Filter>,
@@ -98,7 +98,7 @@ pub struct TxResult {
     pub id: String,
     /// The document's version after the commit (`None` once deleted).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<u64>,
+    pub version: Option<crate::partitioning::DocVersion>,
     /// The document as of this operation (get/insert/replace/patch).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<Value>,
@@ -190,13 +190,13 @@ impl TxOperation {
         }
         let if_version = match map.get("if_version") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or_else(|| at("if_version must be a non-negative integer."))?),
+            Some(v) => Some(crate::partitioning::DocVersion::parse(v).ok_or_else(|| at("if_version must be a version: a non-negative integer, or \"generation.sequence\" after its slice moved."))?),
         };
         let if_match = match map.get("if_match") {
             None | Some(Value::Null) => None,
             Some(v) => Some(Filter::parse(v).map_err(|e| at(&e.to_string()))?),
         };
-        if kind == TxOpKind::Insert && (if_match.is_some() || if_version.is_some_and(|v| v != 0)) {
+        if kind == TxOpKind::Insert && (if_match.is_some() || if_version.is_some_and(|v| v.seq != 0)) {
             return Err(at("insert creates a new document; only if_version: 0 applies."));
         }
         Ok(TxOperation { kind, tessellation, id, data, ttl, if_version, if_match, filter, filter_source })
@@ -256,6 +256,14 @@ struct Plan {
 }
 
 impl HexDBEngine {
+    /// A result's version as clients see it (see `DocVersion`).
+    fn result_version(&self, result: &TxResult, seq: u64) -> crate::partitioning::DocVersion {
+        match Ulid::from_string(&result.id) {
+            Ok(id) => self.doc_version(&result.tessellation, id, seq),
+            Err(_) => crate::partitioning::DocVersion { generation: 0, seq },
+        }
+    }
+
     /// Run a transaction. Fails, writing nothing, if any operation fails.
     /// With `idem`, a retry of the same request returns the original result.
     pub async fn transaction(&self, ops: &[TxOperation], idem: Option<IdempotencyKey>) -> Result<Outcome<TransactionResult>> {
@@ -334,7 +342,7 @@ impl HexDBEngine {
                     Some(k) => {
                         let mut results = plan.results.clone();
                         for (i, result) in results.iter_mut().enumerate() {
-                            result.version = plan.read_version[i];
+                            result.version = plan.read_version[i].map(|seq| self.result_version(result, seq));
                         }
                         let written = plan.write_index.iter().enumerate().filter_map(|(i, w)| w.map(|index| (i, keys[index].tessellation.clone(), keys[index].id))).collect();
                         Some(super::coordinator::TxIdempotency { key: k.clone(), result: serde_json::to_value(TransactionResult { results, writes })?, written })
@@ -356,10 +364,11 @@ impl HexDBEngine {
                 if let Some(versions) = committed {
                     let mut results = plan.results.clone();
                     for (i, result) in results.iter_mut().enumerate() {
-                        result.version = match (plan.write_index[i], plan.read_version[i]) {
+                        let seq = match (plan.write_index[i], plan.read_version[i]) {
                             (Some(index), _) => versions.get(&keys[index]).copied(),
                             (None, base) => base,
                         };
+                        result.version = seq.map(|seq| self.result_version(result, seq));
                     }
                     return Ok(Outcome { value: TransactionResult { results, writes }, replayed: false });
                 }
@@ -368,10 +377,11 @@ impl HexDBEngine {
             let finished = |first: u64| -> TransactionResult {
                 let mut results = plan.results.clone();
                 for (i, result) in results.iter_mut().enumerate() {
-                    result.version = match (plan.write_index[i], plan.read_version[i]) {
+                    let seq = match (plan.write_index[i], plan.read_version[i]) {
                         (Some(index), _) => Some(first + index as u64),
                         (None, base) => base,
                     };
+                    result.version = seq.map(|seq| self.result_version(result, seq));
                 }
                 TransactionResult { results, writes }
             };
@@ -521,8 +531,9 @@ impl HexDBEngine {
                 if slot.written {
                     return Err(invalid(at("if_version only applies to the first operation on a document.".into())));
                 }
-                let actual = if slot.current.is_some() { slot.base_seq } else { 0 };
-                if actual != expected {
+                // A version from before the slice last moved never matches (see `DocVersion`).
+                let actual = if slot.current.is_some() { self.doc_version(&op.tessellation, id, slot.base_seq) } else { crate::partitioning::DocVersion::default() };
+                if actual != expected && !(actual.seq == 0 && expected.seq == 0) {
                     return Err(conflict(at(format!(
                         "document {} in '{}' is at version {}, not {}.",
                         id, op.tessellation, actual, expected
@@ -548,7 +559,7 @@ impl HexDBEngine {
             let document = match op.kind {
                 TxOpKind::Get => Some(slot.current.as_ref().ok_or_else(missing)?.to_api_json()),
                 TxOpKind::Check => {
-                    if slot.current.is_none() && op.if_version != Some(0) {
+                    if slot.current.is_none() && op.if_version.map(|v| v.seq) != Some(0) {
                         return Err(missing());
                     }
                     None

@@ -1408,6 +1408,7 @@ pub async fn get_doc(
                 _ => doc.to_api_json(),
             };
             let mut response = Json(json).into_response();
+            let version = Ulid::from_string(&id).map_or(hexdb_core::partitioning::DocVersion { generation: 0, seq: version }, |id| engine.doc_version(&tess, id, version));
             if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", version)) {
                 response.headers_mut().insert(header::ETAG, etag);
             }

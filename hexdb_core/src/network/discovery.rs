@@ -1174,6 +1174,7 @@ mod tests {
         let low: crate::slicing::SliceMask = (1u64 << 32) - 1;
         // Group 0: this hex (small) and "a0" (big); group 1: "b0" (biggest) and "b1".
         engine.set_partition_map_for_test(PartitionMap {
+            generations: Default::default(),
             epoch: 2,
             partitions: vec![Partition { id: 0, slices: low, hexes: vec![me.clone(), "a0".into()] }, Partition { id: 1, slices: !low, hexes: vec!["b0".into(), "b1".into()] }],
         });
@@ -1185,7 +1186,7 @@ mod tests {
         assert_eq!(elect_in_group(&engine, &local, alone), ROLE_OVERSEER, "this hex leads its group though another group has an Overseer");
         assert!(engine.in_my_group("a0") && !engine.in_my_group("b0"));
         // A hex the map doesn't place is never a candidate.
-        engine.set_partition_map_for_test(PartitionMap { epoch: 3, partitions: vec![Partition { id: 0, slices: low, hexes: vec!["a0".into()] }, Partition { id: 1, slices: !low, hexes: vec!["b0".into()] }] });
+        engine.set_partition_map_for_test(PartitionMap { generations: Default::default(), epoch: 3, partitions: vec![Partition { id: 0, slices: low, hexes: vec!["a0".into()] }, Partition { id: 1, slices: !low, hexes: vec!["b0".into()] }] });
         assert_eq!(elect_in_group(&engine, &local, Vec::new()), ROLE_HARVESTER);
         // One partition: everyone is one group, as before.
         engine.set_partition_map_for_test(PartitionMap::default());

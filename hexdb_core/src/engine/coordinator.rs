@@ -887,6 +887,7 @@ mod tests {
         use crate::partitioning::{Partition, PartitionMap};
         let low: crate::slicing::SliceMask = (1u64 << 32) - 1;
         let map = PartitionMap {
+            generations: Default::default(),
             epoch: 2,
             partitions: vec![
                 Partition { id: 0, slices: low, hexes: vec![net.engines[0].id.to_string()] },
@@ -935,7 +936,7 @@ mod tests {
         assert_eq!(result.results[0].document.as_ref().unwrap()["balance"], json!(0), "read from partition 1");
         let ((ba, va), (bb, vb)) = (balance(&net.engines[0], a).await, balance(&net.engines[1], b).await);
         assert_eq!((ba, bb), (json!(70), json!(30)));
-        assert_eq!((result.results[1].version, result.results[2].version), (Some(va), Some(vb)));
+        assert_eq!((result.results[1].version.map(|v| v.seq), result.results[2].version.map(|v| v.seq)), (Some(va), Some(vb)));
         assert_eq!(result.writes, 3);
         assert_eq!(leftovers(&net).await, 0);
 

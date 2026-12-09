@@ -58,12 +58,68 @@ pub struct Partition {
 pub struct PartitionMap {
     pub epoch: u64,
     pub partitions: Vec<Partition>,
+    /// How many times each slice has moved between partitions (stage 4); slices that never
+    /// moved aren't listed. Part of every document version in the slice (see [`DocVersion`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub generations: std::collections::BTreeMap<u32, u32>,
+}
+
+/// A document's version as clients see it: its sequence number in its partition's history,
+/// and how many times its slice has moved. A move gives the slice's documents new sequence
+/// numbers from another history, so a version from before a move must never match one after
+/// it; the generation tells them apart. Written as a plain number while the slice never
+/// moved (as before 3.0), and as "generation.sequence" after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DocVersion {
+    pub generation: u32,
+    pub seq: u64,
+}
+
+impl DocVersion {
+    /// From a request: a number, or a string "seq" or "generation.seq".
+    pub fn parse(value: &serde_json::Value) -> Option<DocVersion> {
+        if let Some(seq) = value.as_u64() {
+            return Some(DocVersion { generation: 0, seq });
+        }
+        let text = value.as_str()?.trim().trim_matches('"');
+        match text.split_once('.') {
+            Some((g, s)) => Some(DocVersion { generation: g.parse().ok()?, seq: s.parse().ok()? }),
+            None => Some(DocVersion { generation: 0, seq: text.parse().ok()? }),
+        }
+    }
+}
+
+impl std::fmt::Display for DocVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.generation == 0 {
+            write!(f, "{}", self.seq)
+        } else {
+            write!(f, "{}.{}", self.generation, self.seq)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DocVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        DocVersion::parse(&value).ok_or_else(|| serde::de::Error::custom("a version is a number or \"generation.sequence\""))
+    }
+}
+
+impl Serialize for DocVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if self.generation == 0 {
+            serializer.serialize_u64(self.seq)
+        } else {
+            serializer.serialize_str(&self.to_string())
+        }
+    }
 }
 
 impl Default for PartitionMap {
     /// The implicit map of every lattice that hasn't partitioned: one partition, every slice.
     fn default() -> Self {
-        PartitionMap { epoch: 1, partitions: vec![Partition { id: 0, slices: ALL_SLICES, hexes: Vec::new() }] }
+        PartitionMap { generations: Default::default(), epoch: 1, partitions: vec![Partition { id: 0, slices: ALL_SLICES, hexes: Vec::new() }] }
     }
 }
 
@@ -132,7 +188,16 @@ impl PartitionMap {
 
     /// The map as stored in `_partitions`: one document per epoch.
     pub fn to_document(&self) -> serde_json::Value {
-        serde_json::json!({ "epoch": self.epoch, "partitions": self.partitions })
+        let mut doc = serde_json::json!({ "epoch": self.epoch, "partitions": self.partitions });
+        if !self.generations.is_empty() {
+            doc["generations"] = serde_json::json!(self.generations);
+        }
+        doc
+    }
+
+    /// How many times `slice` has moved.
+    pub fn generation(&self, slice: u32) -> u32 {
+        self.generations.get(&slice).copied().unwrap_or(0)
     }
 
     /// The newest valid map among stored versions; the implicit map if there are none.
@@ -306,6 +371,12 @@ impl HexDBEngine {
         Some(self.owned_slices())
     }
 
+    /// A document's version as clients see it (see [`DocVersion`]).
+    pub fn doc_version(&self, tessellation: &str, id: ulid::Ulid, seq: u64) -> DocVersion {
+        let generation = if self.is_sliced_tessellation(tessellation) { self.partitions.map.read().unwrap().generation(crate::slicing::slice_of(tessellation, id)) } else { 0 };
+        DocVersion { generation, seq }
+    }
+
     /// True if reads here leave this document out (see [`Self::readable_slices`]).
     pub(crate) fn hides(&self, tessellation: &str, id: ulid::Ulid) -> bool {
         self.readable_slices(tessellation).is_some_and(|mask| !crate::slicing::holds(mask, crate::slicing::slice_of(tessellation, id)))
@@ -457,7 +528,11 @@ impl HexDBEngine {
         }
         let _layout = self.partitions.layout.lock().await;
         let current = self.partition_map();
-        let next = PartitionMap { epoch: current.epoch + 1, partitions };
+        let mut generations = current.generations.clone();
+        if let Some((slice, _, _)) = moving {
+            *generations.entry(slice).or_default() += 1;
+        }
+        let next = PartitionMap { generations, epoch: current.epoch + 1, partitions };
         next.validate().map_err(|e| crate::engine::EngineError::Invalid(format!("{:#}", e)))?;
         if self.partitions.changing.swap(true, Ordering::AcqRel) {
             bail!(crate::engine::EngineError::Conflict("Another partition map change is in progress.".into()));
@@ -676,7 +751,7 @@ mod tests {
         let unique = |name: &str| crate::IndexDef { name: name.into(), fields: vec![name.into()], unique: true, ..Default::default() };
         engine.create_index("orders", unique("n")).await.unwrap();
         let low: SliceMask = (1u64 << 32) - 1;
-        engine.set_partition_map_for_test(PartitionMap { epoch: 2, partitions: vec![Partition { id: 0, slices: low, hexes: vec![] }, Partition { id: 1, slices: !low, hexes: vec!["b".into()] }] });
+        engine.set_partition_map_for_test(PartitionMap { generations: Default::default(), epoch: 2, partitions: vec![Partition { id: 0, slices: low, hexes: vec![] }, Partition { id: 1, slices: !low, hexes: vec!["b".into()] }] });
         // Partition 1 has no Overseer here: the build is refused and nothing stays behind.
         let err = engine.create_index("orders", unique("m")).await.unwrap_err();
         assert!(matches!(err.downcast_ref::<crate::engine::EngineError>(), Some(crate::engine::EngineError::PartitionUnavailable(_))), "{:#}", err);
@@ -695,7 +770,7 @@ mod tests {
         }
         assert_eq!(engine.count_documents("orders").await.unwrap(), 40);
         let low: SliceMask = (1u64 << 32) - 1;
-        engine.set_partition_map_for_test(PartitionMap { epoch: 2, partitions: vec![Partition { id: 0, slices: low, hexes: vec![engine.id.to_string()] }, Partition { id: 1, slices: !low, hexes: vec!["b".into()] }] });
+        engine.set_partition_map_for_test(PartitionMap { generations: Default::default(), epoch: 2, partitions: vec![Partition { id: 0, slices: low, hexes: vec![engine.id.to_string()] }, Partition { id: 1, slices: !low, hexes: vec!["b".into()] }] });
         engine.forget_counts();
         let (mine, theirs): (Vec<ulid::Ulid>, Vec<ulid::Ulid>) = ids.iter().partition(|id| crate::slicing::slice_of("orders", **id) < 32);
         assert!(!mine.is_empty() && !theirs.is_empty());
@@ -714,7 +789,7 @@ mod tests {
     #[test]
     fn a_split_lattice_keeps_each_slices_owner() {
         let low: SliceMask = (1u64 << 32) - 1;
-        let map = |parts: &[(u32, SliceMask, &str)]| PartitionMap { epoch: 1, partitions: parts.iter().map(|(id, s, h)| Partition { id: *id, slices: *s, hexes: vec![h.to_string()] }).collect() };
+        let map = |parts: &[(u32, SliceMask, &str)]| PartitionMap { generations: Default::default(), epoch: 1, partitions: parts.iter().map(|(id, s, h)| Partition { id: *id, slices: *s, hexes: vec![h.to_string()] }).collect() };
         let split = map(&[(0, low, "a"), (1, !low, "b")]);
         assert!(same_owners(&split, &map(&[(1, !low, "c"), (0, low, "a")])), "new members, same slices, any order");
         assert!(!same_owners(&split, &map(&[(0, !low, "a"), (1, low, "b")])), "slices swapped");
@@ -724,14 +799,14 @@ mod tests {
         // Stage 4: a partition formed with no slices moves nothing (but needs hexes).
         let formed = map(&[(0, low, "a"), (1, !low, "b"), (2, 0, "c")]);
         assert!(same_owners(&split, &formed) && formed.validate().is_ok());
-        assert!(PartitionMap { epoch: 1, partitions: vec![Partition { id: 0, slices: ALL_SLICES, hexes: vec![] }, Partition { id: 1, slices: 0, hexes: vec![] }] }.validate().is_err());
+        assert!(PartitionMap { generations: Default::default(), epoch: 1, partitions: vec![Partition { id: 0, slices: ALL_SLICES, hexes: vec![] }, Partition { id: 1, slices: 0, hexes: vec![] }] }.validate().is_err());
     }
 
     #[tokio::test]
     async fn system_tessellations_are_never_placed_by_hash() {
         let (engine, _dir) = crate::engine::test_engine().await;
         let low: SliceMask = (1u64 << 32) - 1;
-        *engine.partitions.map.write().unwrap() = PartitionMap { epoch: 2, partitions: vec![Partition { id: 0, slices: low, hexes: vec![] }, Partition { id: 1, slices: !low, hexes: vec!["b".into()] }] };
+        *engine.partitions.map.write().unwrap() = PartitionMap { generations: Default::default(), epoch: 2, partitions: vec![Partition { id: 0, slices: low, hexes: vec![] }, Partition { id: 1, slices: !low, hexes: vec!["b".into()] }] };
         let mut seen = std::collections::HashSet::new();
         for _ in 0..200 {
             let id = ulid::Ulid::generate();
@@ -770,7 +845,7 @@ mod tests {
     #[test]
     fn routing_follows_the_slice() {
         let low: SliceMask = (1u64 << 32) - 1;
-        let map = PartitionMap { epoch: 2, partitions: vec![Partition { id: 0, slices: low, hexes: vec!["a".into()] }, Partition { id: 1, slices: !low, hexes: vec!["b".into()] }] };
+        let map = PartitionMap { generations: Default::default(), epoch: 2, partitions: vec![Partition { id: 0, slices: low, hexes: vec!["a".into()] }, Partition { id: 1, slices: !low, hexes: vec!["b".into()] }] };
         map.validate().unwrap();
         for _ in 0..200 {
             let id = ulid::Ulid::generate();
@@ -784,15 +859,15 @@ mod tests {
     #[test]
     fn invalid_maps_are_refused() {
         let half: SliceMask = (1u64 << 32) - 1;
-        let gap = PartitionMap { epoch: 2, partitions: vec![Partition { id: 0, slices: half, hexes: vec![] }] };
+        let gap = PartitionMap { generations: Default::default(), epoch: 2, partitions: vec![Partition { id: 0, slices: half, hexes: vec![] }] };
         assert!(gap.validate().unwrap_err().to_string().contains("belong to no partition"));
-        let overlap = PartitionMap { epoch: 2, partitions: vec![Partition { id: 0, slices: ALL_SLICES, hexes: vec![] }, Partition { id: 1, slices: 1, hexes: vec![] }] };
+        let overlap = PartitionMap { generations: Default::default(), epoch: 2, partitions: vec![Partition { id: 0, slices: ALL_SLICES, hexes: vec![] }, Partition { id: 1, slices: 1, hexes: vec![] }] };
         assert!(overlap.validate().unwrap_err().to_string().contains("more than one partition"));
-        let no_zero = PartitionMap { epoch: 2, partitions: vec![Partition { id: 1, slices: ALL_SLICES, hexes: vec![] }] };
+        let no_zero = PartitionMap { generations: Default::default(), epoch: 2, partitions: vec![Partition { id: 1, slices: ALL_SLICES, hexes: vec![] }] };
         assert!(no_zero.validate().is_err());
-        let shared_hex = PartitionMap { epoch: 2, partitions: vec![Partition { id: 0, slices: half, hexes: vec!["a".into()] }, Partition { id: 1, slices: !half, hexes: vec!["a".into()] }] };
+        let shared_hex = PartitionMap { generations: Default::default(), epoch: 2, partitions: vec![Partition { id: 0, slices: half, hexes: vec!["a".into()] }, Partition { id: 1, slices: !half, hexes: vec!["a".into()] }] };
         assert!(shared_hex.validate().unwrap_err().to_string().contains("more than one partition"));
-        assert!(PartitionMap { epoch: 0, ..PartitionMap::default() }.validate().is_err());
+        assert!(PartitionMap { generations: Default::default(), epoch: 0, ..PartitionMap::default() }.validate().is_err());
     }
 
     #[test]

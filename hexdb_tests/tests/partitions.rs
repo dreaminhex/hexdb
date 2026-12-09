@@ -605,10 +605,26 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
         let doc = server.request(Method::GET, &format!("/orders/{}", target), None, &[])?;
         assert_eq!(doc.body["n"], json!(last_written), "{}", doc.body);
     }
-    // Writes to the slice go to partition 1 now.
-    let res = a.request(Method::PATCH, &format!("/orders/{}", moving[moving.len() - 1]), Some(&json!({ "n": 7 })), &[])?;
+    // Versions after a move carry the move generation: "1.seq". The version from before
+    // the move no longer matches; the new one does.
+    let etag = |server: &TestServer, id: &str| -> Result<String> {
+        let res = server.request(Method::GET, &format!("/orders/{}", id), None, &[])?;
+        Ok(res.headers.get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().trim_matches('"').to_string())
+    };
+    let last = moving[moving.len() - 1].as_str();
+    let now = etag(&a, last)?;
+    assert!(now.starts_with("1."), "{}", now);
+    let seq: u64 = now[2..].parse()?;
+    let patch = |version: Value| a.request(Method::POST, "/transactions", Some(&json!({ "operations": [{ "op": "patch", "tessellation": "orders", "id": last, "data": { "n": 6 }, "if_version": version }] })), &[]);
+    assert_eq!(patch(json!(seq))?.status, 409, "a pre-move version never matches");
+    let res = patch(json!(now))?;
     assert_eq!(res.status, 200, "{}", res.body);
-    assert_eq!(c.request(Method::GET, &format!("/orders/{}", moving[moving.len() - 1]), None, &[("x-hexdb-partition-local", "1")])?.body["n"], 7);
+    let after = res.body["results"][0]["version"].as_str().unwrap_or_default();
+    assert!(after.starts_with("1.") && after != now, "{}", res.body);
+    // Writes to the slice go to partition 1 now.
+    let res = a.request(Method::PATCH, &format!("/orders/{}", last), Some(&json!({ "n": 7 })), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(c.request(Method::GET, &format!("/orders/{}", last), None, &[("x-hexdb-partition-local", "1")])?.body["n"], 7);
     Ok(())
 }
 

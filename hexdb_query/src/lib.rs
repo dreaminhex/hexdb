@@ -378,8 +378,8 @@ pub struct TxResultObject {
     pub op: String,
     pub tessellation: String,
     pub id: ID,
-    /// The document's version after the commit (null once deleted).
-    pub version: Option<u64>,
+    /// The document's version after the commit (null once deleted): a number, or "g.seq" after its slice moved.
+    pub version: Option<Json<Value>>,
     /// The document as of this operation (get, insert, replace, patch).
     pub document: Option<Json<Value>>,
 }
@@ -892,7 +892,7 @@ impl MutationRoot {
                     op: serde_json::to_value(r.op).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
                     tessellation: r.tessellation,
                     id: ID(r.id),
-                    version: r.version,
+                    version: r.version.and_then(|v| serde_json::to_value(v).ok()).map(Json),
                     document: r.document.map(Json),
                 })
                 .collect(),
