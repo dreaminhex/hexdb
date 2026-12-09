@@ -373,6 +373,10 @@ impl HexDBEngine {
         checks.extend(parents);
         let key = DocKey::new(TX_PREPARED_TESSELLATION, tx);
         let item = BatchItem { key, op: WalOp::Put(record.to_document()?), expected_seq: Some(0) };
+        // A crossing step: the coordinator's decision follows every part's prepare. Without
+        // the gate a cut could have a decision to commit while a part's position lacks the
+        // prepare, and the restored part, finding nothing to apply, would leave half of it.
+        let _crossing = self.cuts.crossing().await;
         Ok(self.commit_checked(vec![item], &checks).await?.is_some())
     }
 

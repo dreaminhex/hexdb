@@ -825,7 +825,8 @@ mod tests {
     }
 
     /// A cut's hold stops the crossing steps of a transaction across partitions, not only
-    /// its decision: here a participant's part waits to be applied until the hold ends.
+    /// its decision: here a participant's part waits to be prepared, and another to be
+    /// applied, until the hold ends.
     #[tokio::test]
     async fn a_hold_stops_a_prepared_part_from_being_applied() {
         let (net, dirs) = two_partitions().await;
@@ -835,11 +836,18 @@ mod tests {
         assert!(net.engines[1].prepare_local(tx, 0, vec![set_balance(b, 30, vb)], &[]).await.unwrap());
         let cut = Ulid::generate();
         net.engines[1].answer_cut(super::super::cuts::CutCall::Hold(cut)).await.unwrap();
+        // A part can't be prepared during the hold either (a decision follows the prepares).
+        let other = net.engines[1].insert_json("accounts", json!({ "balance": 5 }), None).await.unwrap().id;
+        let (_, vo) = balance(&net.engines[1], other).await;
+        let prepare = net.engines[1].prepare_local(Ulid::generate(), 0, vec![set_balance(other, 6, vo)], &[]);
+        tokio::pin!(prepare);
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut prepare).await.is_err(), "a prepare waits for the hold");
         let finish = net.engines[1].finish_prepared(tx, true);
         tokio::pin!(finish);
         assert!(tokio::time::timeout(Duration::from_millis(300), &mut finish).await.is_err(), "the part waits for the hold");
         assert_eq!(balance(&net.engines[1], b).await.0, json!(0));
         net.engines[1].answer_cut(super::super::cuts::CutCall::Release(cut)).await.unwrap();
+        assert!(prepare.await.unwrap());
         finish.await.unwrap();
         assert_eq!(balance(&net.engines[1], b).await.0, json!(30));
         for dir in dirs {

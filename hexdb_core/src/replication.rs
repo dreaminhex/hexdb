@@ -627,7 +627,11 @@ impl Follower {
                 }
                 // Remember that this hex leads its own history now, so after a
                 // restart it reports where it really is (see restore_replication_state).
-                let led = ReplicaCursor { source_id: self.engine.history_id(), applied_seq: self.engine.changes.published_seq(), held_slices: self.engine.owned_slices() };
+                // It holds whatever its partition owns, now and after slices move in (a move
+                // copies them here), so it records every slice: recording the slices owned at
+                // promotion would make a restart, or a restore of its history, think the
+                // slices moved in since are missing.
+                let led = ReplicaCursor { source_id: self.engine.history_id(), applied_seq: self.engine.changes.published_seq(), held_slices: crate::slicing::ALL_SLICES };
                 if let Err(e) = self.engine.apply_replicated(Vec::new(), Some(&led)).await {
                     warn!("⚠️ Couldn't record that this hex leads the lattice: {:#}", e);
                 }
@@ -718,7 +722,7 @@ impl Follower {
         if let Some(mut cursor) = self.engine.load_replica_cursor().await {
             // A hex that led its history is at its last position in it.
             if cursor.source_id == self.engine.history_id() {
-                cursor = ReplicaCursor { applied_seq: self.engine.changes.published_seq(), held_slices: self.engine.owned_slices(), ..cursor };
+                cursor = ReplicaCursor { applied_seq: self.engine.changes.published_seq(), held_slices: crate::slicing::ALL_SLICES, ..cursor };
             }
             let meta: SnapshotMeta = self.get_ok(&format!("{}/lattice/catalog", base)).await?;
             // The Overseer continues the history this hex followed, from its position or just before it.

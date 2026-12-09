@@ -5,7 +5,8 @@
 //! (`CutCall::Hold`), then releases them all (`CutCall::Release`).
 //!
 //! A crossing step is one that depends on another partition's state, on either side:
-//! deciding a transaction, applying or discarding a prepared part, closing a transaction,
+//! preparing a part of a transaction, deciding it, applying or discarding a prepared part,
+//! closing a transaction,
 //! and in a slice move the copy's writes and deletions, the fence, the flip and the move's
 //! record. Each passes through the gate ([`Cuts::crossing`]). Holding everywhere before
 //! releasing anywhere makes the positions consistent: if a step at one partition depends on
@@ -121,6 +122,11 @@ impl HexDBEngine {
     pub(crate) async fn answer_cut(&self, call: CutCall) -> Result<Value> {
         match call {
             CutCall::Hold(cut) => {
+                // Only the hex taking its partition's writes can hold them: a replica (say, an
+                // Overseer that just stepped down) would answer a position the real one passes.
+                if !self.is_writable() || crate::updates::stepping_down() {
+                    return Err(anyhow!("this hex isn't its partition's Overseer"));
+                }
                 let guard = tokio::time::timeout(HOLD_WAIT, self.cuts.gate.clone().write_owned())
                     .await
                     .map_err(|_| anyhow!("decisions in this partition took longer than {} ms to finish", HOLD_WAIT.as_millis()))?;
