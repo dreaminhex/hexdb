@@ -67,7 +67,7 @@ fn split(me: &str) -> Value {
 }
 
 #[test]
-fn a_lattice_is_split_only_while_empty_and_then_writes_only_its_own_slices() -> Result<()> {
+fn an_empty_lattice_splits_at_once_and_then_writes_only_its_own_slices() -> Result<()> {
     let server = TestServer::start_with(enabled())?;
     let me = hex_id(&server)?;
     let put = |password: &str, partitions: Value| server.request(Method::PUT, "/status/partitions", Some(&json!({ "password": password, "partitions": partitions })), &[]);
@@ -75,11 +75,12 @@ fn a_lattice_is_split_only_while_empty_and_then_writes_only_its_own_slices() -> 
     // The password is checked again.
     assert_eq!(put("wrong password", split(&me))?.status, 403);
 
-    // Not while it holds documents.
+    // With documents, slices move rather than change owner at once, so a partition with
+    // no hexes to copy them to can't be given any.
     let id = server.insert("orders", &json!({ "n": 1 }))?;
     let res = put(TEST_ADMIN_PASSWORD, split(&me))?;
-    assert_eq!(res.status, 409, "{}", res.body);
-    assert!(res.body.to_string().contains("only while it's empty"), "{}", res.body);
+    assert_eq!(res.status, 400, "{}", res.body);
+    assert!(res.body.to_string().contains("has no hexes"), "{}", res.body);
     assert_eq!(server.request(Method::GET, "/status/partitions", None, &[])?.body["epoch"], 1);
 
     // Invalid maps are refused: a slice in no partition.
@@ -126,9 +127,15 @@ fn a_lattice_is_split_only_while_empty_and_then_writes_only_its_own_slices() -> 
     let user = server.request(Method::POST, "/users", Some(&json!({ "login": "ada", "password": "correct horse battery", "email_address": "ada@example.com", "roles": [] })), &[])?;
     assert!(user.status.is_success(), "{}", user.body);
 
-    // Now that it holds documents, the map doesn't change again.
+    // With documents, a new layout is a target the slices move to: partition 1 is drained
+    // (once it has an Overseer to copy from; it has none here, so nothing moves).
     let res = put(TEST_ADMIN_PASSWORD, json!([{ "id": 0, "slices": (0..64).collect::<Vec<u32>>(), "hexes": [me] }]))?;
-    assert_eq!(res.status, 409, "{}", res.body);
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(res.body["partitions"][1]["slices"].as_array().map(Vec::len), Some(32), "{}", res.body);
+    assert_eq!(res.body["rebalancing"]["draining"], json!([1]), "{}", res.body);
+    assert_eq!(res.body["rebalancing"]["target"].as_object().map(|t| t.len()), Some(64), "{}", res.body);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(server.request(Method::GET, "/status/partitions", None, &[])?.body["moves"], json!([]));
     Ok(())
 }
 
@@ -712,6 +719,25 @@ join_as = \"p1\"
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(slices(1)?, 31, "paused: nothing moves again");
     assert_eq!(a.request(Method::GET, "/status/partitions", None, &[])?.body["rebalancing"]["paused"], true);
+
+    // A layout set by an administrator: the slices move to it (one here), then rebalancing
+    // stays paused so it holds.
+    let p = a.request(Method::GET, "/status/partitions", None, &[])?.body;
+    let mut zero: Vec<u32> = serde_json::from_value(p["partitions"][0]["slices"].clone())?;
+    let mut one: Vec<u32> = serde_json::from_value(p["partitions"][1]["slices"].clone())?;
+    let given = zero.pop().unwrap_or_default();
+    one.push(given);
+    let ida = hex_id(&a)?;
+    let layout = json!([{ "id": 0, "slices": zero, "hexes": [ida] }, { "id": 1, "slices": one, "hexes": [idc] }]);
+    let res = a.request(Method::PUT, "/status/partitions", Some(&json!({ "password": TEST_ADMIN_PASSWORD, "partitions": layout })), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    wait_until(Duration::from_secs(60), "the layout in place", || {
+        let p = a.request(Method::GET, "/status/partitions", None, &[])?.body;
+        Ok(p["partitions"][1]["slices"].as_array().is_some_and(|l| l.contains(&json!(given))) && p["rebalancing"]["target"].is_null())
+    })?;
+    assert_eq!(slices(1)?, 32);
+    assert_eq!(a.request(Method::GET, "/status/partitions", None, &[])?.body["rebalancing"]["paused"], true);
+    assert_eq!(a.request(Method::GET, "/orders/count", None, &[])?.body["count"], 100);
 
     // Removing partition 1 moves its slices back and takes it off the map; C waits again.
     let res = a.request(Method::POST, "/status/partitions/remove", Some(&json!({ "password": TEST_ADMIN_PASSWORD, "partition": 1 })), &[])?;

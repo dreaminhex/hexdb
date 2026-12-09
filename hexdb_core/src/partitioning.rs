@@ -740,7 +740,7 @@ pub fn all_understand_epochs<'a>(versions: impl IntoIterator<Item = &'a str>) ->
 
 /// True when every slice has the same owner in both maps (hexes, and partitions with no
 /// slices, may differ).
-fn same_owners(a: &PartitionMap, b: &PartitionMap) -> bool {
+pub(crate) fn same_owners(a: &PartitionMap, b: &PartitionMap) -> bool {
     (0..SLICES).all(|s| a.partition_of_slice(s) == b.partition_of_slice(s))
 }
 

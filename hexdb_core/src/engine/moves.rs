@@ -93,6 +93,11 @@ pub struct Rebalancing {
     /// until an administrator resumes rebalancing, which clears it.
     #[serde(default)]
     pub halted: bool,
+    /// A layout an administrator set (`PUT /status/partitions`): slice -> partition. While
+    /// it's set, moves go toward it instead of an even spread; once reached it's cleared and
+    /// rebalancing stays paused, so the layout holds.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub target: std::collections::BTreeMap<u32, u32>,
 }
 
 /// The ID of the rebalancing settings in `_moves` (moves have time-based IDs).
@@ -100,9 +105,17 @@ fn rebalancing_id() -> Ulid {
     Ulid::nil()
 }
 
-/// The next move toward an even spread: (slice, from, to). Draining partitions empty first.
+/// The next move: (slice, from, to). Toward `target` when one is set (the lowest slice not
+/// where it should be); otherwise toward an even spread, draining partitions emptying first.
 /// Only partitions with hexes take part; partition 0 is never drained.
-pub fn plan_next(map: &crate::partitioning::PartitionMap, draining: &[u32], busy: SliceMask) -> Option<(u32, u32, u32)> {
+pub fn plan_next(map: &crate::partitioning::PartitionMap, draining: &[u32], target: &std::collections::BTreeMap<u32, u32>, busy: SliceMask) -> Option<(u32, u32, u32)> {
+    if !target.is_empty() {
+        return target
+            .iter()
+            .filter(|(slice, _)| busy & (1u64 << **slice) == 0)
+            .find(|(slice, to)| map.partition_of_slice(**slice) != **to)
+            .map(|(slice, to)| (*slice, map.partition_of_slice(*slice), *to));
+    }
     let staffed: Vec<&crate::partitioning::Partition> = map.partitions.iter().filter(|p| !p.hexes.is_empty() || map.is_single()).collect();
     let takers: Vec<&&crate::partitioning::Partition> = staffed.iter().filter(|p| !draining.contains(&p.id)).collect();
     let fewest = takers.iter().min_by_key(|p| (slicing::count(p.slices), p.id))?;
@@ -724,6 +737,59 @@ impl HexDBEngine {
         Ok(settings)
     }
 
+    /// `PUT /status/partitions`: set the partitions, their hexes and which slices each owns.
+    /// An empty one-partition lattice, or a change of hexes only, takes it at once. Otherwise
+    /// the hexes take effect now (partitions new to the map start with no slices; partitions
+    /// left out are drained and removed) and the slices move to the layout one at a time,
+    /// as any slice move: the lattice keeps running, and `GET /status/partitions` shows them.
+    pub async fn apply_partition_layout(&self, wanted: Vec<crate::partitioning::Partition>) -> Result<crate::partitioning::PartitionMap> {
+        let current = self.partition_map();
+        let layout = crate::partitioning::PartitionMap { generations: current.generations.clone(), epoch: current.epoch + 1, partitions: wanted.clone() };
+        layout.validate().map_err(|e| EngineError::Invalid(format!("{:#}", e)))?;
+        if crate::partitioning::same_owners(&current, &layout) || (current.is_single() && !self.holds_user_documents().await?) {
+            return self.set_partition_map(wanted).await;
+        }
+        if !self.leads_partition_zero() {
+            bail!(EngineError::Invalid("The partition map is changed on the Overseer of partition 0.".into()));
+        }
+        if let Some(p) = wanted.iter().find(|p| p.hexes.is_empty() && p.slices != 0) {
+            bail!(EngineError::Invalid(format!("Partition {} has no hexes: the lattice holds documents, so slices only move to a partition with hexes to copy them.", p.id)));
+        }
+        // Now: the hexes as asked, every slice where it is.
+        let mut now: Vec<crate::partitioning::Partition> = wanted
+            .iter()
+            .map(|p| crate::partitioning::Partition { id: p.id, slices: current.partitions.iter().find(|c| c.id == p.id).map_or(0, |c| c.slices), hexes: p.hexes.clone() })
+            .collect();
+        let mut settings = self.rebalancing().await?;
+        for p in current.partitions.iter().filter(|c| !wanted.iter().any(|w| w.id == c.id)) {
+            if p.slices != 0 {
+                now.push(p.clone());
+                if !settings.draining.contains(&p.id) {
+                    settings.draining.push(p.id);
+                }
+            }
+        }
+        let map = self.set_partition_map(now).await?;
+        settings.target = (0..slicing::SLICES).map(|s| (s, layout.partition_of_slice(s))).collect();
+        // Moves start now even if rebalancing was paused; once the layout is reached it pauses.
+        settings.halted = false;
+        settings.paused = false;
+        self.save_rebalancing(&settings).await?;
+        let moving = (0..slicing::SLICES).filter(|s| map.partition_of_slice(*s) != layout.partition_of_slice(*s)).count();
+        tracing::info!("🚚 New partition layout: {} slice(s) move to it, one at a time.", moving);
+        Ok(map)
+    }
+
+    /// True if any user tessellation holds a document (on a one-partition lattice, all of them).
+    async fn holds_user_documents(&self) -> Result<bool> {
+        for (name, _) in self.tessellation_details() {
+            if !self.is_system_tessellation(&name) && self.count_documents(&name).await? > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Start removing a partition: its slices move to the others, then it leaves the map and
     /// its hexes wait to form a partition again.
     pub async fn remove_partition(&self, partition: u32) -> Result<Rebalancing> {
@@ -809,11 +875,24 @@ impl HexDBEngine {
         if settings.paused && settings.draining.is_empty() {
             return Ok(());
         }
-        if let Some((slice, _, to)) = plan_next(&map, &settings.draining, busy) {
-            // Only once the destination has an Overseer to copy (this hex, for partition 0).
-            let staffed = self.my_partition() == Some(to)
-                || self.peers.lock().await.iter().any(|p| p.status == "active" && p.hex.role == crate::network::discovery::ROLE_OVERSEER && map.partition_of_hex(&p.hex.id) == Some(to));
-            if staffed {
+        let next = plan_next(&map, &settings.draining, &settings.target, busy);
+        // The layout an administrator set is reached: it holds (rebalancing stays paused).
+        if next.is_none() && !settings.target.is_empty() && busy == 0 {
+            settings.target.clear();
+            settings.paused = true;
+            self.save_rebalancing(&settings).await?;
+            tracing::info!("🚚 The partition layout set by an administrator is in place; rebalancing stays paused so it holds.");
+            return Ok(());
+        }
+        if let Some((slice, from, to)) = next {
+            // Only once both ends have an Overseer (this hex, for partition 0): the destination
+            // copies from the source.
+            let map = &map;
+            let led = |partition: u32| async move {
+                self.my_partition() == Some(partition)
+                    || self.peers.lock().await.iter().any(|p| p.status == "active" && p.hex.role == crate::network::discovery::ROLE_OVERSEER && map.partition_of_hex(&p.hex.id) == Some(partition))
+            };
+            if led(from).await && led(to).await {
                 let mv = self.start_move(slice, to).await?;
                 // Its copy starts this round.
                 self.drive_one(mv).await?;

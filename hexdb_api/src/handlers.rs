@@ -2150,8 +2150,9 @@ pub struct SetPartitions {
     pub partitions: Vec<PartitionInput>,
 }
 
-/// Sets a new partition map (administrators, on the Overseer of partition 0). A preview:
-/// a map with several partitions is accepted only while the lattice holds no user documents.
+/// Sets the partitions, their hexes and slices (administrators, on the Overseer of partition
+/// 0). An empty lattice takes the layout at once; one with documents gets the hexes now and
+/// its slices move to the layout one at a time (see `apply_partition_layout`).
 pub async fn put_partitions(
     State(engine): Engine,
     Auth(principal): Auth,
@@ -2176,7 +2177,7 @@ pub async fn put_partitions(
         }
         partitions.push(hexdb_core::partitioning::Partition { id: p.id, slices: mask, hexes: p.hexes });
     }
-    let map = engine.set_partition_map(partitions).await?;
+    let map = engine.apply_partition_layout(partitions).await?;
     engine
         .audit(&principal.login, "partitions.set", "partition map", json!({ "epoch": map.epoch, "partitions": map.partitions.iter().map(|p| json!({ "id": p.id, "slices": hexdb_core::slicing::count(p.slices), "hexes": p.hexes })).collect::<Vec<_>>() }))
         .await;
