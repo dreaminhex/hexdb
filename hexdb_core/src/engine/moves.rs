@@ -72,6 +72,47 @@ impl MoveState {
     pub fn active(self) -> bool {
         !matches!(self, MoveState::Done | MoveState::Aborted)
     }
+
+    /// Before the flip (or undoing): one move at a time is here. Flipped moves releasing
+    /// their old copy don't hold up the next.
+    pub fn in_progress(self) -> bool {
+        matches!(self, MoveState::Copying | MoveState::Fenced | MoveState::Aborting)
+    }
+}
+
+/// Rebalancing settings, in `_moves` (lattice-wide).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Rebalancing {
+    /// No new moves start (the one under way finishes).
+    #[serde(default)]
+    pub paused: bool,
+    /// Partitions being removed: their slices move out, then they leave the map.
+    #[serde(default)]
+    pub draining: Vec<u32>,
+}
+
+/// The ID of the rebalancing settings in `_moves` (moves have time-based IDs).
+fn rebalancing_id() -> Ulid {
+    Ulid::nil()
+}
+
+/// The next move toward an even spread: (slice, from, to). Draining partitions empty first.
+/// Only partitions with hexes take part; partition 0 is never drained.
+pub fn plan_next(map: &crate::partitioning::PartitionMap, draining: &[u32], busy: SliceMask) -> Option<(u32, u32, u32)> {
+    let staffed: Vec<&crate::partitioning::Partition> = map.partitions.iter().filter(|p| !p.hexes.is_empty() || map.is_single()).collect();
+    let takers: Vec<&&crate::partitioning::Partition> = staffed.iter().filter(|p| !draining.contains(&p.id)).collect();
+    let fewest = takers.iter().min_by_key(|p| (slicing::count(p.slices), p.id))?;
+    let pick = |p: &crate::partitioning::Partition| slicing::list(p.slices & !busy).into_iter().max();
+    for p in staffed.iter().filter(|p| draining.contains(&p.id) && p.id != 0) {
+        if let Some(slice) = pick(p) {
+            return Some((slice, p.id, fewest.id));
+        }
+    }
+    let most = takers.iter().max_by_key(|p| (slicing::count(p.slices), p.id))?;
+    if slicing::count(most.slices) > slicing::count(fewest.slices) + 1 {
+        return pick(most).map(|slice| (slice, most.id, fewest.id));
+    }
+    None
 }
 
 /// One slice move, as stored in `_moves`.
@@ -604,8 +645,12 @@ impl HexDBEngine {
         if from == 0 && slicing::count(map.partitions.iter().find(|p| p.id == 0).map_or(0, |p| p.slices)) == 1 {
             return Err(invalid("Partition 0 keeps at least one slice.".into()));
         }
-        if let Some(active) = self.slice_moves().await?.into_iter().find(|m| m.state.active()) {
+        let moves = self.slice_moves().await?;
+        if let Some(active) = moves.iter().find(|m| m.state.in_progress()) {
             bail!(EngineError::Conflict(format!("Slice {} is moving now; one slice moves at a time.", active.slice)));
+        }
+        if moves.iter().any(|m| m.state.active() && m.slice == slice) {
+            bail!(EngineError::Conflict(format!("Slice {} just moved; its old copy is still being deleted. Try again in a moment.", slice)));
         }
         let mut mv = SliceMove {
             id: Ulid::generate(),
@@ -630,7 +675,7 @@ impl HexDBEngine {
 
     /// Ask the move under way to stop (before its flip; after it, it finishes).
     pub async fn abort_move(&self) -> Result<SliceMove> {
-        let Some(mut mv) = self.slice_moves().await?.into_iter().find(|m| m.state.active()) else {
+        let Some(mut mv) = self.slice_moves().await?.into_iter().find(|m| m.state.in_progress()) else {
             bail!(EngineError::NotFound("No slice is moving.".into()));
         };
         if !matches!(mv.state, MoveState::Copying | MoveState::Fenced) {
@@ -641,12 +686,123 @@ impl HexDBEngine {
         Ok(mv)
     }
 
-    /// One round of the move under way (partition 0's Overseer, from the move task).
+    /// The rebalancing settings.
+    pub async fn rebalancing(&self) -> Result<Rebalancing> {
+        Ok(self.get_system_document(MOVES_TESSELLATION, rebalancing_id()).await?.and_then(|d| serde_json::from_value(d.data_json()).ok()).unwrap_or_default())
+    }
+
+    async fn save_rebalancing(&self, settings: &Rebalancing) -> Result<()> {
+        self.put_system_document(MOVES_TESSELLATION, rebalancing_id(), serde_json::to_value(settings)?, None).await
+    }
+
+    /// Pause or resume automatic rebalancing (partition 0's Overseer).
+    pub async fn pause_rebalancing(&self, paused: bool) -> Result<Rebalancing> {
+        if !self.leads_partition_zero() {
+            bail!(EngineError::Invalid("Rebalancing is set on the Overseer of partition 0.".into()));
+        }
+        let mut settings = self.rebalancing().await?;
+        settings.paused = paused;
+        self.save_rebalancing(&settings).await?;
+        tracing::info!("🚚 Rebalancing {}.", if paused { "paused" } else { "resumed" });
+        Ok(settings)
+    }
+
+    /// Start removing a partition: its slices move to the others, then it leaves the map and
+    /// its hexes wait to form a partition again.
+    pub async fn remove_partition(&self, partition: u32) -> Result<Rebalancing> {
+        if !self.leads_partition_zero() {
+            bail!(EngineError::Invalid("Partitions are removed on the Overseer of partition 0.".into()));
+        }
+        if partition == 0 {
+            bail!(EngineError::Invalid("Partition 0 holds the lattice-wide records; it stays.".into()));
+        }
+        let map = self.partition_map();
+        if !map.partitions.iter().any(|p| p.id == partition) {
+            bail!(EngineError::NotFound(format!("Partition {} isn't on the map.", partition)));
+        }
+        let mut settings = self.rebalancing().await?;
+        if !settings.draining.contains(&partition) {
+            settings.draining.push(partition);
+        }
+        if map.partitions.iter().filter(|p| !settings.draining.contains(&p.id) && (p.id == 0 || !p.hexes.is_empty())).count() == 0 {
+            bail!(EngineError::Invalid("No partition would be left to take the slices.".into()));
+        }
+        self.save_rebalancing(&settings).await?;
+        tracing::info!("🚚 Removing partition {}: its slices move to the others.", partition);
+        Ok(settings)
+    }
+
+    /// Undo a finished move: pause rebalancing (it would move the slice again) and move the
+    /// slice back.
+    pub async fn undo_move(&self, id: Ulid) -> Result<SliceMove> {
+        let Some(mv) = self.slice_moves().await?.into_iter().find(|m| m.id == id) else {
+            bail!(EngineError::NotFound(format!("No move {}.", id)));
+        };
+        if mv.state != MoveState::Done {
+            bail!(EngineError::Conflict("Only a finished move is undone this way; stop one under way instead.".into()));
+        }
+        self.pause_rebalancing(true).await?;
+        self.start_move(mv.slice, mv.from).await
+    }
+
+    /// One round (partition 0's Overseer, from the move task): every move under way and
+    /// releasing, then, with none under way and rebalancing not paused, the next move.
     pub(crate) async fn drive_move(&self) -> Result<()> {
-        if !self.config.partitioning.enabled || !self.leads_partition_zero() || !self.tessellation_exists(MOVES_TESSELLATION) {
+        if !self.config.partitioning.enabled || !self.leads_partition_zero() {
             return Ok(());
         }
-        let Some(mut mv) = self.slice_moves().await?.into_iter().find(|m| m.state.active()) else { return Ok(()) };
+        let moves = if self.tessellation_exists(MOVES_TESSELLATION) { self.slice_moves().await? } else { Vec::new() };
+        let mut driven = false;
+        for mv in moves.into_iter().filter(|m| m.state.active()) {
+            driven = true;
+            if let Err(e) = self.drive_one(mv).await {
+                tracing::debug!("🚚 A round of a slice move failed: {:#}", e);
+            }
+        }
+        // As the moves stand now: one that just flipped lets the next start this round.
+        let moves = if driven { self.slice_moves().await? } else { Vec::new() };
+        let busy: SliceMask = moves.iter().filter(|m| m.state.active()).fold(0, |mask, m| mask | (1u64 << m.slice));
+        if moves.iter().any(|m| m.state.in_progress()) {
+            return Ok(());
+        }
+        let mut settings = self.rebalancing().await?;
+        let map = self.partition_map();
+        // A drained partition with nothing left (and nothing releasing) leaves the map.
+        if let Some(gone) = settings.draining.iter().copied().find(|d| map.partitions.iter().find(|p| p.id == *d).is_none_or(|p| p.slices == 0)) {
+            if map.partitions.iter().any(|p| p.id == gone) {
+                if busy != 0 {
+                    return Ok(());
+                }
+                let mut left: Vec<crate::partitioning::Partition> = map.partitions.iter().filter(|p| p.id != gone).cloned().collect();
+                // Back to one partition: the implicit map (every hex; labelled ones wait).
+                if left.len() == 1 {
+                    left[0].hexes.clear();
+                }
+                self.set_partition_map(left).await?;
+                tracing::info!("🚚 Partition {} is removed; its hexes wait to form a partition again.", gone);
+            }
+            settings.draining.retain(|d| *d != gone);
+            self.save_rebalancing(&settings).await?;
+            return Ok(());
+        }
+        // Draining goes on while paused: an administrator asked for it.
+        if settings.paused && settings.draining.is_empty() {
+            return Ok(());
+        }
+        if let Some((slice, _, to)) = plan_next(&map, &settings.draining, busy) {
+            // Only once the destination has an Overseer to copy (this hex, for partition 0).
+            let staffed = self.my_partition() == Some(to)
+                || self.peers.lock().await.iter().any(|p| p.status == "active" && p.hex.role == crate::network::discovery::ROLE_OVERSEER && map.partition_of_hex(&p.hex.id) == Some(to));
+            if staffed {
+                let mv = self.start_move(slice, to).await?;
+                // Its copy starts this round.
+                self.drive_one(mv).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn drive_one(&self, mut mv: SliceMove) -> Result<()> {
         let net = LatticeParticipants(self);
         let flipped = self.partition_map().partition_of_slice(mv.slice) == mv.to;
         match mv.state {

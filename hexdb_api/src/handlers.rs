@@ -2120,6 +2120,7 @@ pub async fn get_partitions(State(engine): Engine, Auth(principal): Auth) -> Api
         "names": names,
         "candidates": candidates,
         "moves": moves,
+        "rebalancing": engine.rebalancing().await.ok(),
         "cut_interval_ms": engine.config.partitioning.cut_interval_ms,
         "enabled": engine.config.partitioning.enabled,
         "epoch": map.epoch,
@@ -2240,6 +2241,79 @@ pub async fn move_slice(
 #[derive(Deserialize)]
 pub struct AbortMove {
     pub password: String,
+}
+
+/// The administrator's password again, for a change to where the lattice's data lives.
+async fn partition_reauth(engine: &HexDBEngine, principal: &hexdb_core::Principal, client: &str, password: &str, action: &str) -> Result<(), ApiError> {
+    principal.require_admin()?;
+    hexdb_core::auth::check_reauth(engine, &principal.login, client).await?;
+    if !users::verify_password(engine, &principal.user_id, password).await? {
+        hexdb_core::auth::reauth_failed(engine, &principal.login, client, action).await;
+        return Err(ApiError::forbidden("The password is wrong."));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct UndoMove {
+    pub password: String,
+    /// The finished move to undo (its `id` in `moves`).
+    pub id: String,
+}
+
+/// Moves a finished move's slice back, pausing rebalancing so it isn't moved again.
+pub async fn undo_slice_move(
+    State(engine): Engine,
+    Auth(principal): Auth,
+    crate::client::ClientIp(client): crate::client::ClientIp,
+    body: Result<Json<UndoMove>, JsonRejection>,
+) -> ApiResult {
+    let Json(input) = body?;
+    partition_reauth(&engine, &principal, &client, &input.password, "partitions.move.undo").await?;
+    let id = ulid::Ulid::from_string(&input.id).map_err(|_| ApiError::invalid("id must be a move's ID."))?;
+    let mv = engine.undo_move(id).await?;
+    engine.audit(&principal.login, "partitions.move.undo", "partition map", json!({ "undone": input.id, "move": mv.id.to_string(), "slice": mv.slice, "to": mv.to })).await;
+    Ok((StatusCode::ACCEPTED, Json(json!(mv))).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct SetRebalancing {
+    pub password: String,
+    pub paused: bool,
+}
+
+/// Pauses or resumes automatic rebalancing (the move under way finishes either way).
+pub async fn set_rebalancing(
+    State(engine): Engine,
+    Auth(principal): Auth,
+    crate::client::ClientIp(client): crate::client::ClientIp,
+    body: Result<Json<SetRebalancing>, JsonRejection>,
+) -> ApiResult {
+    let Json(input) = body?;
+    partition_reauth(&engine, &principal, &client, &input.password, "partitions.rebalance").await?;
+    let settings = engine.pause_rebalancing(input.paused).await?;
+    engine.audit(&principal.login, "partitions.rebalance", "partition map", json!({ "paused": input.paused })).await;
+    Ok(Json(json!(settings)).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct RemovePartition {
+    pub password: String,
+    pub partition: u32,
+}
+
+/// Starts removing a partition: its slices move out, then it leaves the map.
+pub async fn remove_partition(
+    State(engine): Engine,
+    Auth(principal): Auth,
+    crate::client::ClientIp(client): crate::client::ClientIp,
+    body: Result<Json<RemovePartition>, JsonRejection>,
+) -> ApiResult {
+    let Json(input) = body?;
+    partition_reauth(&engine, &principal, &client, &input.password, "partitions.remove").await?;
+    let settings = engine.remove_partition(input.partition).await?;
+    engine.audit(&principal.login, "partitions.remove", "partition map", json!({ "partition": input.partition })).await;
+    Ok((StatusCode::ACCEPTED, Json(json!(settings))).into_response())
 }
 
 /// Stops the slice move under way, if it hasn't flipped yet: the slice stays where it was.

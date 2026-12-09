@@ -45,6 +45,15 @@ fn local_count(server: &TestServer, tess: &str) -> Result<u64> {
     Ok(res.body["count"].as_u64().unwrap_or(u64::MAX))
 }
 
+/// Pause or resume automatic rebalancing (stage 4), on partition 0's Overseer.
+fn rebalancing(server: &TestServer, paused: bool) -> Result<()> {
+    let res = server.request(Method::POST, "/status/partitions/rebalance", Some(&json!({ "password": TEST_ADMIN_PASSWORD, "paused": paused })), &[])?;
+    if res.status != 200 {
+        bail!("rebalancing: {} {}", res.status, res.body);
+    }
+    Ok(())
+}
+
 fn hex_id(server: &TestServer) -> Result<String> {
     Ok(server.request(Method::GET, "/status", None, &[])?.body["id"].as_str().unwrap_or_default().to_string())
 }
@@ -492,6 +501,7 @@ fn a_waiting_hex_forms_a_partition_of_a_lattice_with_documents() -> Result<()> {
     assert_ne!(c.request(Method::GET, "/status", None, &[])?.body["hex_type"], "Overseer");
     assert_eq!(a.request(Method::GET, "/status", None, &[])?.body["hex_type"], "Overseer");
 
+    rebalancing(&a, true)?;
     let form = |hexes: Value, password: &str| a.request(Method::POST, "/status/partitions/form", Some(&json!({ "hexes": hexes, "password": password })), &[]);
     assert_eq!(form(json!([idc]), "wrong password")?.status, 403);
     assert_eq!(form(json!([ida]), TEST_ADMIN_PASSWORD)?.status, 400, "A is placed: not a candidate");
@@ -537,6 +547,7 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
     wait_until(Duration::from_secs(30), "C listed as a candidate", || {
         Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["candidates"].as_array().is_some_and(|l| l.iter().any(|h| h["id"] == idc.as_str())))
     })?;
+    rebalancing(&a, true)?;
     let res = a.request(Method::POST, "/status/partitions/form", Some(&json!({ "hexes": [idc], "password": TEST_ADMIN_PASSWORD })), &[])?;
     assert_eq!(res.status, 200, "{}", res.body);
     wait_until(Duration::from_secs(30), "C leads partition 1", || Ok(c.request(Method::GET, "/status", None, &[])?.body["hex_type"] == "Overseer"))?;
@@ -619,6 +630,7 @@ fn a_slice_move_can_be_undone_and_survives_its_destination_restarting() -> Resul
     wait_until(Duration::from_secs(30), "C listed as a candidate", || {
         Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["candidates"].as_array().is_some_and(|l| l.iter().any(|h| h["id"] == idc.as_str())))
     })?;
+    rebalancing(&a, true)?;
     assert_eq!(a.request(Method::POST, "/status/partitions/form", Some(&json!({ "hexes": [idc], "password": TEST_ADMIN_PASSWORD })), &[])?.status, 200);
     wait_until(Duration::from_secs(30), "C leads partition 1", || Ok(c.request(Method::GET, "/status", None, &[])?.body["hex_type"] == "Overseer"))?;
     let start = || a.request(Method::POST, "/status/partitions/move", Some(&json!({ "slice": slice, "to": 1, "password": TEST_ADMIN_PASSWORD })), &[]);
@@ -644,5 +656,57 @@ fn a_slice_move_can_be_undone_and_survives_its_destination_restarting() -> Resul
     assert_eq!(local_count(&c, "orders")?, moving);
     assert_eq!(a.request(Method::GET, "/orders/count", None, &[])?.body["count"], 60);
     assert_eq!(a.request(Method::GET, &format!("/orders/{}", ids[0]), None, &[])?.body["n"], 500);
+    Ok(())
+}
+
+/// Stage 4: once a partition forms, rebalancing spreads the slices evenly by itself, can be
+/// paused, undoes a move by moving its slice back, and removes a partition by moving its
+/// slices out. The documents stay readable and counted once throughout.
+#[test]
+fn rebalancing_spreads_the_slices_and_removes_a_partition() -> Result<()> {
+    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let a = TestServer::start_with(lattice_hex(&ports, 0, 4096))?;
+    for n in 0..100 {
+        assert_eq!(a.request(Method::POST, "/orders", Some(&json!({ "n": n })), &[])?.status, 201);
+    }
+    let c = TestServer::start_with(TestOptions { extra_toml: "
+[partitioning]
+enabled = true
+join_as = \"p1\"
+".into(), ..lattice_hex(&ports, 1, 1024) })?;
+    let idc = hex_id(&c)?;
+    wait_until(Duration::from_secs(30), "C listed as a candidate", || {
+        Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["candidates"].as_array().is_some_and(|l| l.iter().any(|h| h["id"] == idc.as_str())))
+    })?;
+    assert_eq!(a.request(Method::POST, "/status/partitions/form", Some(&json!({ "hexes": [idc], "password": TEST_ADMIN_PASSWORD })), &[])?.status, 200);
+    let slices = |p: usize| -> Result<usize> { Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["partitions"][p]["slices"].as_array().map_or(0, Vec::len)) };
+    wait_until(Duration::from_secs(240), "an even spread", || Ok(slices(1)? == 32))?;
+    let p = a.request(Method::GET, "/status/partitions", None, &[])?.body;
+    assert_eq!(p["partitions"][0]["slices"].as_array().map(Vec::len), Some(32), "{}", p);
+    assert_eq!(a.request(Method::GET, "/orders/count", None, &[])?.body["count"], 100);
+    assert_eq!(local_count(&a, "orders")? + local_count(&c, "orders")?, 100);
+
+    // Undo the last move: rebalancing pauses, and the slice goes back.
+    let done = p["moves"].as_array().and_then(|l| l.iter().find(|m| m["state"] == "done")).cloned().unwrap_or_default();
+    let res = a.request(Method::POST, "/status/partitions/move/undo", Some(&json!({ "password": TEST_ADMIN_PASSWORD, "id": done["id"] })), &[])?;
+    assert_eq!(res.status, 202, "{}", res.body);
+    wait_until(Duration::from_secs(60), "the slice back", || Ok(slices(1)? == 31))?;
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(slices(1)?, 31, "paused: nothing moves again");
+    assert_eq!(a.request(Method::GET, "/status/partitions", None, &[])?.body["rebalancing"]["paused"], true);
+
+    // Removing partition 1 moves its slices back and takes it off the map; C waits again.
+    let res = a.request(Method::POST, "/status/partitions/remove", Some(&json!({ "password": TEST_ADMIN_PASSWORD, "partition": 1 })), &[])?;
+    assert_eq!(res.status, 202, "{}", res.body);
+    if let Err(e) = wait_until(Duration::from_secs(240), "partition 1 removed", || Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["partitions"].as_array().map(Vec::len) == Some(1))) {
+        let p = a.request(Method::GET, "/status/partitions", None, &[])?.body;
+        eprintln!("PARTITIONS {} REBALANCING {} MOVES {}", p["partitions"], p["rebalancing"], json!(p["moves"].as_array().map(|l| l.iter().take(3).cloned().collect::<Vec<_>>())));
+        return Err(e);
+    }
+    wait_until(Duration::from_secs(30), "every document in partition 0", || Ok(local_count(&a, "orders")? == 100))?;
+    assert_eq!(a.request(Method::GET, "/orders/count", None, &[])?.body["count"], 100);
+    wait_until(Duration::from_secs(30), "C a candidate again", || {
+        Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["candidates"].as_array().is_some_and(|l| l.iter().any(|h| h["id"] == idc.as_str())))
+    })?;
     Ok(())
 }

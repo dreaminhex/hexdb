@@ -25,6 +25,8 @@ export function PartitionsPage() {
   const [forming, setForming] = useState<string | null>(null)
   const [password, setPassword] = useState("")
   const [busy, setBusy] = useState(false)
+  // An action on slices waiting for the administrator's password (see `Confirm`).
+  const [confirm, setConfirm] = useState<{ what: string; run: (password: string) => Promise<unknown>; done: string } | null>(null)
   const p = state.data
   if (!p) return null
   const name = (id: string) => p.names[id] ?? id
@@ -47,10 +49,52 @@ export function PartitionsPage() {
       setBusy(false)
     }
   }
+  const confirmed = async () => {
+    if (!confirm) return
+    setBusy(true)
+    try {
+      await confirm.run(password)
+      toast.success(confirm.done)
+      setConfirm(null)
+      setPassword("")
+      state.refresh()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const ask = (what: string, done: string, run: (password: string) => Promise<unknown>) => {
+    setForming(null)
+    setPassword("")
+    setConfirm({ what, done, run })
+  }
+  const draining = p.rebalancing?.draining ?? []
+  const moveLabel = (state: string) => ({ copying: "copying", fenced: "catching up (writes held)", flipped: "moved, old copy being deleted", done: "done", aborting: "being undone", aborted: "undone" })[state] ?? state
   const cutAge = p.last_cut_ms ? Math.max(0, Math.round((Date.now() - p.last_cut_ms) / 1000)) : null
 
   return (
     <div className="flex flex-col gap-4">
+      {confirm && (
+        <form
+          className="flex flex-col gap-2 rounded-md border p-3 text-sm"
+          onSubmit={(e) => {
+            e.preventDefault()
+            void confirmed()
+          }}
+        >
+          <p>{confirm.what} This changes where the lattice&apos;s data lives, so enter your password again.</p>
+          <div className="flex items-center gap-2">
+            <Input type="password" autoComplete="current-password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} required className="max-w-xs" />
+            <Button type="submit" size="sm" disabled={busy || !password}>
+              Confirm
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setConfirm(null)}>
+              Cancel
+            </Button>
+          </div>
+        </form>
+      )}
       <Card>
         <CardHeader>
           <CardTitle>Partitions</CardTitle>
@@ -69,6 +113,7 @@ export function PartitionsPage() {
                 <TableHead>Partition</TableHead>
                 <TableHead>Slices</TableHead>
                 <TableHead>Hexes</TableHead>
+                <TableHead />
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -84,12 +129,111 @@ export function PartitionsPage() {
                   </TableCell>
                   <TableCell>{part.slices.length}</TableCell>
                   <TableCell>{part.hexes.length === 0 ? "every hex" : part.hexes.map(name).join(", ")}</TableCell>
+                  <TableCell className="text-right">
+                    {draining.includes(part.id) ? (
+                      <Badge variant="outline">being removed</Badge>
+                    ) : (
+                      part.id !== 0 &&
+                      p.enabled && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            ask(
+                              `Remove partition ${part.id}: its ${part.slices.length} slices move to the other partitions, one at a time, then its hexes wait to form a partition again.`,
+                              `Partition ${part.id} is being removed.`,
+                              (pw) => api.removePartition(part.id, pw),
+                            )
+                          }
+                        >
+                          Remove
+                        </Button>
+                      )
+                    )}
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>
           </Table>
         </CardContent>
       </Card>
+
+      {p.enabled && p.partitions.length > 1 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Slice moves</CardTitle>
+            <CardDescription>
+              {p.rebalancing?.paused
+                ? "Rebalancing is paused: no new move starts by itself (removing a partition still moves its slices)."
+                : "Rebalancing is on: the Overseer of partition 0 moves one slice at a time until every partition has about as many."}{" "}
+              While a slice catches up at the end of its move, its writes are refused for a few seconds; send them again.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  p.rebalancing?.paused
+                    ? ask("Resume rebalancing.", "Rebalancing resumed.", (pw) => api.setRebalancing(false, pw))
+                    : ask("Pause rebalancing: the move under way finishes, and no other starts.", "Rebalancing paused.", (pw) => api.setRebalancing(true, pw))
+                }
+              >
+                {p.rebalancing?.paused ? "Resume rebalancing" : "Pause rebalancing"}
+              </Button>
+            </div>
+            {p.moves.length === 0 ? (
+              <p className="text-muted-foreground text-sm">No slice has moved yet.</p>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Slice</TableHead>
+                    <TableHead>From</TableHead>
+                    <TableHead>To</TableHead>
+                    <TableHead>State</TableHead>
+                    <TableHead>Started</TableHead>
+                    <TableHead />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {p.moves.map((m) => (
+                    <TableRow key={m.id}>
+                      <TableCell>{m.slice}</TableCell>
+                      <TableCell>{m.from}</TableCell>
+                      <TableCell>{m.to}</TableCell>
+                      <TableCell>
+                        {moveLabel(m.state)}
+                        {m.error && <span className="text-muted-foreground block text-xs">{m.error}</span>}
+                      </TableCell>
+                      <TableCell>{new Date(m.started_ms).toLocaleString()}</TableCell>
+                      <TableCell className="text-right">
+                        {(m.state === "copying" || m.state === "fenced") && !m.abort_requested && (
+                          <Button size="sm" variant="ghost" onClick={() => ask(`Stop moving slice ${m.slice}: it stays in partition ${m.from}.`, "The move is being undone.", (pw) => api.abortSliceMove(pw))}>
+                            Stop
+                          </Button>
+                        )}
+                        {m.state === "done" && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() =>
+                              ask(`Undo: move slice ${m.slice} back to partition ${m.from}. Rebalancing pauses, so it isn't moved again.`, "The slice is moving back.", (pw) => api.undoSliceMove(m.id, pw))
+                            }
+                          >
+                            Undo
+                          </Button>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardHeader>
@@ -98,7 +242,8 @@ export function PartitionsPage() {
             {p.partitions.length === 1
               ? "Hexes started with partitioning.join_as. Until a partition is formed of them they hold no data and aren't elected."
               : "Hexes that joined the lattice but aren't in any partition: they hold no data and aren't elected until a partition is formed of them."}{" "}
-            Hexes started with the same label are listed together. A partition needs three hexes to fail over by itself.
+            Hexes started with the same label are listed together. A partition needs three hexes to fail over by itself. Once formed, slices move to it by
+            themselves unless rebalancing is paused.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
@@ -116,6 +261,7 @@ export function PartitionsPage() {
                     variant="outline"
                     className="ml-auto"
                     onClick={() => {
+                      setConfirm(null)
                       setForming(label)
                       setPassword("")
                     }}

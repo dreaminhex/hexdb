@@ -1221,6 +1221,19 @@ export interface PartitionCandidate {
   disk_mb: number
 }
 
+/** A slice moving (or moved) between partitions (stage 4). */
+export interface SliceMove {
+  id: string
+  slice: number
+  from: number
+  to: number
+  state: "copying" | "fenced" | "flipped" | "done" | "aborting" | "aborted"
+  started_ms: number
+  updated_ms: number
+  error?: string
+  abort_requested: boolean
+}
+
 /** The partition map and the hexes waiting to form a partition (GET /status/partitions). */
 export interface Partitions {
   enabled: boolean
@@ -1231,6 +1244,9 @@ export interface Partitions {
   candidates: PartitionCandidate[]
   last_cut_ms: number | null
   cut_interval_ms: number
+  /** The last 20 slice moves, newest first. */
+  moves: SliceMove[]
+  rebalancing: { paused: boolean; draining: number[] } | null
 }
 
 export interface ContinuousBackups {
@@ -1557,6 +1573,11 @@ export const api = {
   updates: () => request<Updates>("GET", "/updates"),
   partitions: () => request<Partitions>("GET", "/status/partitions"),
   formPartition: (hexes: string[], password: string) => request<Partitions>("POST", "/status/partitions/form", { hexes, password }),
+  moveSlice: (slice: number, to: number, password: string) => request<SliceMove>("POST", "/status/partitions/move", { slice, to, password }),
+  abortSliceMove: (password: string) => request<SliceMove>("POST", "/status/partitions/move/abort", { password }),
+  undoSliceMove: (id: string, password: string) => request<SliceMove>("POST", "/status/partitions/move/undo", { id, password }),
+  setRebalancing: (paused: boolean, password: string) => request<unknown>("POST", "/status/partitions/rebalance", { paused, password }),
+  removePartition: (partition: number, password: string) => request<unknown>("POST", "/status/partitions/remove", { partition, password }),
   startRollout: () => request<Rollout>("POST", "/updates/rollout"),
   rollbackSchema: (tess: string, to: number, migration: unknown[] = []) =>
     request<SchemaVersion>("POST", `/tessellations/${enc(tess)}/schemas/rollback`, { to, migration }),
