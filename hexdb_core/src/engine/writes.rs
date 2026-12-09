@@ -220,6 +220,9 @@ pub(crate) enum CommitMode {
     Replicated,
     /// A prepared transaction's batch, processed when it was prepared.
     Prepared,
+    /// Documents a slice move writes as they are (see `moves`): on the Overseer, without
+    /// the pipeline or the placement, fence and unique checks; acknowledged like any write.
+    Moved,
 }
 
 /// One operation in an atomic commit.
@@ -1251,7 +1254,7 @@ impl HexDBEngine {
         self.commit_inner(items, &[], None, CommitMode::Replicated).await.map(|_| ())
     }
 
-    async fn commit_inner(
+    pub(super) async fn commit_inner(
         &self,
         items: Vec<BatchItem>,
         checks: &[(DocKey, u64)],
@@ -1259,6 +1262,8 @@ impl HexDBEngine {
         mode: CommitMode,
     ) -> Result<Option<u64>> {
         let replicated = mode == CommitMode::Replicated;
+        // Applied as given: replicated, or copied by a slice move.
+        let unchecked = replicated || mode == CommitMode::Moved;
         // Only a local write goes through the pipeline here; a replicated or prepared batch
         // already went through it.
         let process = mode == CommitMode::Local;
@@ -1277,7 +1282,7 @@ impl HexDBEngine {
         if self.wal.has_failed() {
             bail!("Writes are disabled after a WAL failure. Check the disk and restart HexDB.");
         }
-        if !replicated {
+        if !unchecked {
             self.ensure_prepared_loaded().await.map_err(|e| at_stage(e, "reading the prepared transactions"))?;
         }
         {
@@ -1355,7 +1360,7 @@ impl HexDBEngine {
             }
         }
         let mut prepared: Vec<Prepared> = items.iter().map(prepare).collect::<Result<_>>()?;
-        if !replicated {
+        if !unchecked {
             self.check_limits(&prepared)?;
         }
 
@@ -1368,7 +1373,7 @@ impl HexDBEngine {
                 tokio::pin!(released);
                 released.as_mut().enable();
                 let state = self.state.lock().await;
-                if replicated {
+                if unchecked {
                     break state;
                 }
                 match self.prepared_conflict(&items) {
@@ -1390,13 +1395,20 @@ impl HexDBEngine {
             }
             // On a partitioned lattice, user documents only in the slices this hex's partition
             // owns: the backstop under routing, so nothing lands where it doesn't belong.
-            if !replicated {
+            if !unchecked {
                 if let Some(misplaced) = self.misplaced_write(&items) {
                     return Err(EngineError::PartitionUnavailable(misplaced).into());
                 }
             }
+            // A slice fenced for a move takes no new write; a prepared transaction that
+            // held documents of it before the fence still commits (the fence waits for it).
+            if mode == CommitMode::Local {
+                if let Some(fenced) = self.fenced_write(&items) {
+                    return Err(EngineError::PartitionUnavailable(fenced).into());
+                }
+            }
             // A new partition map is going in (see `set_partition_map`): no user document now.
-            if !replicated
+            if !unchecked
                 && self.partitions.changing.load(std::sync::atomic::Ordering::Acquire)
                 && items.iter().any(|i| !self.is_system_tessellation(&i.key.tessellation))
             {
@@ -1420,7 +1432,7 @@ impl HexDBEngine {
             }
             // A partition preparing its part of a linked delete: a child it wasn't shown
             // means the delete must be planned again (it votes no).
-            if !replicated && self.prepared_children_appeared(&items) {
+            if !unchecked && self.prepared_children_appeared(&items) {
                 return Ok(None);
             }
 
@@ -1435,7 +1447,7 @@ impl HexDBEngine {
                 prepared.push(prepare(&item)?);
                 items.push(item);
             }
-            if !replicated {
+            if !unchecked {
                 // A unique key held by a document whose TTL has passed is free: that document goes
                 // in this commit (taking its index entry with it), so the key's next owner can claim it.
                 let now = jiff::Timestamp::now().as_millisecond();
@@ -1495,6 +1507,7 @@ impl HexDBEngine {
                 }
             }
             self.note_prepared(&changes.0);
+            self.note_fences(&changes.0);
             let mut written: Vec<String> = prepared.iter().map(|(key, _, _)| key.tessellation.clone()).collect();
             written.sort();
             written.dedup();

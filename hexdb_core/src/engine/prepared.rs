@@ -287,11 +287,18 @@ impl HexDBEngine {
         }
     }
 
-    /// Before this hex's first write as an Overseer: the set from the stored records.
+    /// True while a prepared transaction holds a document `f` picks.
+    pub(crate) fn prepared_holds_in(&self, f: impl Fn(&str, Ulid) -> bool) -> bool {
+        self.prepared.held.lock().unwrap().keys().any(|k| f(&k.tessellation, k.id))
+    }
+
+    /// Before this hex's first write as an Overseer: the set from the stored records, and
+    /// the slices fenced for moves (see `moves`).
     pub(crate) async fn ensure_prepared_loaded(&self) -> Result<()> {
         if self.prepared.loaded.load(Ordering::Acquire) {
             return Ok(());
         }
+        let fences = self.load_fences().await?;
         let mut found: HashMap<DocKey, Ulid> = HashMap::new();
         for doc in self.all_documents(TX_PREPARED_TESSELLATION).await? {
             let record = PreparedRecord::from_document(&doc)?;
@@ -302,6 +309,7 @@ impl HexDBEngine {
         if !self.prepared.loaded.load(Ordering::Acquire) {
             let count = found.len();
             *self.prepared.held.lock().unwrap() = found;
+            self.set_fences(fences);
             self.prepared.loaded.store(true, Ordering::Release);
             if count > 0 {
                 tracing::info!("🔒 {} document(s) are held by prepared transactions.", count);

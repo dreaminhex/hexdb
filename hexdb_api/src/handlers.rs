@@ -2114,9 +2114,12 @@ pub async fn get_partitions(State(engine): Engine, Auth(principal): Auth) -> Api
         .into_iter()
         .map(|h| json!({ "id": h.id, "name": h.name, "join_as": h.join_as, "role": h.role, "version": h.version, "region": h.region, "ram_mb": h.ram_mb, "disk_mb": h.disk_mb }))
         .collect();
+    // Slice moves, newest first (the last 20).
+    let moves: Vec<Value> = engine.slice_moves().await.unwrap_or_default().into_iter().take(20).map(|m| json!(m)).collect();
     Ok(Json(json!({
         "names": names,
         "candidates": candidates,
+        "moves": moves,
         "cut_interval_ms": engine.config.partitioning.cut_interval_ms,
         "enabled": engine.config.partitioning.enabled,
         "epoch": map.epoch,
@@ -2204,6 +2207,58 @@ pub async fn form_partition(
     let (id, map) = engine.form_partition(input.hexes.clone()).await?;
     engine.audit(&principal.login, "partitions.form", "partition map", json!({ "epoch": map.epoch, "partition": id, "hexes": input.hexes })).await;
     get_partitions(State(engine), Auth(principal)).await
+}
+
+#[derive(Deserialize)]
+pub struct MoveSlice {
+    pub password: String,
+    pub slice: u32,
+    /// The partition the slice moves to.
+    pub to: u32,
+}
+
+/// Starts moving a slice to another partition (stage 4; administrators, on the Overseer of
+/// partition 0). One slice moves at a time; `GET /status/partitions` shows how it goes.
+pub async fn move_slice(
+    State(engine): Engine,
+    Auth(principal): Auth,
+    crate::client::ClientIp(client): crate::client::ClientIp,
+    body: Result<Json<MoveSlice>, JsonRejection>,
+) -> ApiResult {
+    principal.require_admin()?;
+    let Json(input) = body?;
+    hexdb_core::auth::check_reauth(&engine, &principal.login, &client).await?;
+    if !users::verify_password(&engine, &principal.user_id, &input.password).await? {
+        hexdb_core::auth::reauth_failed(&engine, &principal.login, &client, "partitions.move").await;
+        return Err(ApiError::forbidden("The password is wrong."));
+    }
+    let mv = engine.start_move(input.slice, input.to).await?;
+    engine.audit(&principal.login, "partitions.move", "partition map", json!({ "slice": mv.slice, "from": mv.from, "to": mv.to, "move": mv.id.to_string() })).await;
+    Ok((StatusCode::ACCEPTED, Json(json!(mv))).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct AbortMove {
+    pub password: String,
+}
+
+/// Stops the slice move under way, if it hasn't flipped yet: the slice stays where it was.
+pub async fn abort_slice_move(
+    State(engine): Engine,
+    Auth(principal): Auth,
+    crate::client::ClientIp(client): crate::client::ClientIp,
+    body: Result<Json<AbortMove>, JsonRejection>,
+) -> ApiResult {
+    principal.require_admin()?;
+    let Json(input) = body?;
+    hexdb_core::auth::check_reauth(&engine, &principal.login, &client).await?;
+    if !users::verify_password(&engine, &principal.user_id, &input.password).await? {
+        hexdb_core::auth::reauth_failed(&engine, &principal.login, &client, "partitions.move.abort").await;
+        return Err(ApiError::forbidden("The password is wrong."));
+    }
+    let mv = engine.abort_move().await?;
+    engine.audit(&principal.login, "partitions.move.abort", "partition map", json!({ "slice": mv.slice, "move": mv.id.to_string() })).await;
+    Ok(Json(json!(mv)).into_response())
 }
 
 pub async fn get_settings(State(engine): Engine, Auth(principal): Auth) -> ApiResult {

@@ -375,6 +375,7 @@ async fn server() -> anyhow::Result<()> {
     hexdb_core::tasks::spawn_transaction_recovery_task(engine.clone(), shutdown_rx.clone());
     hexdb_core::tasks::spawn_cut_task(engine.clone(), shutdown_rx.clone());
     hexdb_core::tasks::spawn_partition_notice_task(engine.clone(), shutdown_rx.clone());
+    hexdb_core::engine::moves::spawn_move_task(engine.clone(), shutdown_rx.clone());
 
     // Spawn a task to monitor vertices
     info!("🏃‍➡️  Starting the vertex monitoring task (4 of 4)...");

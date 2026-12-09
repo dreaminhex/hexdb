@@ -105,7 +105,7 @@ pub fn is_token(value: &str) -> bool {
 
 /// The vault document ID for a token in a tessellation. Equal values give
 /// equal tokens across the lattice, so each tessellation has its own entry.
-fn vault_id(tess: &str, token: &str) -> Ulid {
+pub(crate) fn vault_id(tess: &str, token: &str) -> Ulid {
     let hash = blake3::hash(format!("{}\n{}", tess, token).as_bytes());
     Ulid::from(u128::from_be_bytes(hash.as_bytes()[..16].try_into().expect("16 bytes")))
 }

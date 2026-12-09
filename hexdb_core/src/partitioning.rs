@@ -174,6 +174,8 @@ pub struct PartitionState {
     rejected: Mutex<Vec<String>>,
     /// Hexes started with `partitioning.join_as`, as discovery last saw them (stage 4).
     waiting: RwLock<std::collections::HashSet<String>>,
+    /// Slice moves: fences, and the copy this hex runs (stage 4).
+    pub(crate) moves: crate::engine::moves::MoveRuntime,
 }
 
 /// System tessellations whose records are written in the same commit as a user
@@ -193,6 +195,7 @@ pub const PARTITION_LOCAL_TESSELLATIONS: &[&str] = &[
     crate::triggers::TRIGGER_CURSORS_TESSELLATION,
     crate::streams::STREAM_OFFSETS_TESSELLATION,
     crate::files::UPLOADS_TESSELLATION,
+    crate::engine::moves::FENCES_TESSELLATION,
 ];
 
 /// System tessellations placed by their IDs' slices, like user documents: the
@@ -416,6 +419,31 @@ impl HexDBEngine {
     /// partitions would leave its documents behind (moves are stage 4's next step).
     /// Every hex must understand partitions first.
     pub async fn set_partition_map(&self, partitions: Vec<Partition>) -> Result<PartitionMap> {
+        self.commit_partition_map(partitions, None).await
+    }
+
+    /// The flip of a slice move (see `engine::moves`): the next map gives `slice` to
+    /// partition `to`; nothing else changes. Done already when the map has it there.
+    pub(crate) async fn flip_slice(&self, slice: u32, from: u32, to: u32) -> Result<PartitionMap> {
+        let current = self.partition_map();
+        match current.partition_of_slice(slice) {
+            owner if owner == to => return Ok(current),
+            owner if owner != from => bail!("Slice {} is partition {}'s, not {}'s.", slice, owner, from),
+            _ => {}
+        }
+        let mut partitions = current.partitions.clone();
+        for p in &mut partitions {
+            if p.id == from {
+                p.slices &= !(1u64 << slice);
+            } else if p.id == to {
+                p.slices |= 1u64 << slice;
+            }
+        }
+        self.commit_partition_map(partitions, Some((slice, from, to))).await
+    }
+
+    /// Commits the next map; `moving` is the one slice a move gives to another partition.
+    async fn commit_partition_map(&self, partitions: Vec<Partition>, moving: Option<(u32, u32, u32)>) -> Result<PartitionMap> {
         use std::sync::atomic::Ordering;
         self.ensure_writable()?;
         if self.my_partition() != Some(0) {
@@ -440,8 +468,18 @@ impl HexDBEngine {
             self.commit_barrier().await;
             // On a split lattice this hex counts only its own partition's documents, so the
             // empty check can't vouch for the others: only the groups' members may change.
-            if same_owners(&current, &next) {
-                // Nothing moves.
+            let moved_as_planned = moving.is_some_and(|(slice, from, to)| {
+                (0..SLICES).all(|s| {
+                    let (before, after) = (current.partition_of_slice(s), next.partition_of_slice(s));
+                    if s == slice {
+                        before == from && after == to
+                    } else {
+                        before == after
+                    }
+                })
+            });
+            if same_owners(&current, &next) || moved_as_planned {
+                // Nothing moves but the slice a move copied and fenced.
             } else if !current.is_single() {
                 bail!(crate::engine::EngineError::Conflict(
                     "This lattice is already split: its partitions keep their slices until slices can move between partitions; only their hexes can change, and partitions with no slices be added or removed.".into()

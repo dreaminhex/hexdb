@@ -370,6 +370,9 @@ struct TxCall {
     /// A step of building a unique index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     index: Option<super::unique::IndexCall>,
+    /// A step of moving a slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moves: Option<super::moves::MoveCall>,
     #[serde(default)]
     cut: Option<super::cuts::CutCall>,
 }
@@ -512,6 +515,10 @@ impl HexDBEngine {
                 let step = call.cut.ok_or_else(|| EngineError::Invalid("A cut call names its step.".into()))?;
                 Ok(TxAnswer { value: Some(self.answer_cut(step).await?), ..Default::default() })
             }
+            "move" => {
+                let step = call.moves.ok_or_else(|| EngineError::Invalid("A move call names its step.".into()))?;
+                Ok(TxAnswer { value: Some(Box::pin(self.answer_move(step)).await?), ..Default::default() })
+            }
             other => Err(EngineError::NotFound(format!("No transaction call '{}'.", other)).into()),
         }
     }
@@ -604,8 +611,17 @@ impl LatticeParticipants<'_> {
         Ok(self.call("/lattice/tx/cut", &call, Some(Duration::from_secs(3))).await?.value.unwrap_or(Value::Null))
     }
 
+    /// A step of a slice move in `partition` (see `moves`). A page of a copy can take a while.
+    pub(crate) async fn moves(&self, partition: u32, step: super::moves::MoveCall) -> Result<Value> {
+        if self.is_mine(partition) {
+            return Box::pin(self.0.answer_move(step)).await;
+        }
+        let call = TxCall { moves: Some(step), ..Self::base(partition, Ulid::nil()) };
+        Ok(self.call("/lattice/tx/move", &call, Some(Duration::from_secs(60))).await?.value.unwrap_or(Value::Null))
+    }
+
     fn base(partition: u32, tx: Ulid) -> TxCall {
-        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None, parents_held: false, restoring: false, internal: false, history: None, index: None, cut: None }
+        TxCall { partition, tx, coordinator: 0, items: Vec::new(), reads: Vec::new(), commit: false, keys: Vec::new(), matching: None, cascade: None, context: None, parents_held: false, restoring: false, internal: false, history: None, index: None, cut: None, moves: None }
     }
 }
 

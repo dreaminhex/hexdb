@@ -148,6 +148,10 @@ async fn starting_position(engine: &HexDBEngine, plugin: &str) -> Option<(u64, b
 }
 
 fn wanted(manifest: &Manifest, engine: &HexDBEngine, change: &Change) -> bool {
+    // A slice move copies and releases documents: nothing changed for plugins.
+    if change.origin.as_deref() == Some(crate::engine::moves::MOVE_ORIGIN) {
+        return false;
+    }
     if change.tessellation == crate::audit::AUDIT_TESSELLATION {
         return manifest.audit && change.kind == ChangeKind::Put;
     }

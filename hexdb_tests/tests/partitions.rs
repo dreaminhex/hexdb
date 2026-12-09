@@ -515,3 +515,134 @@ fn a_waiting_hex_forms_a_partition_of_a_lattice_with_documents() -> Result<()> {
     assert_eq!(local_count(&a, "orders")?, 12);
     Ok(())
 }
+
+/// Stage 4: a slice with documents moves to a new partition while a client keeps writing to
+/// one of them. Every acknowledged write survives, the slice's documents are read from its
+/// new partition, and the old one keeps the rest.
+#[test]
+fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
+    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let a = TestServer::start_with(lattice_hex(&ports, 0, 4096))?;
+    let mut ids = Vec::new();
+    for n in 0..60 {
+        let res = a.request(Method::POST, "/orders", Some(&json!({ "n": n })), &[])?;
+        assert_eq!(res.status, 201, "{}", res.body);
+        ids.push(res.body["id"].as_str().unwrap_or_default().to_string());
+    }
+    let slice_of = |id: &str| hexdb_core::slicing::slice_of("orders", ulid::Ulid::from_string(id).unwrap());
+    let slice = slice_of(&ids[0]);
+    let moving: Vec<&String> = ids.iter().filter(|id| slice_of(id) == slice).collect();
+    let c = TestServer::start_with(TestOptions { extra_toml: "\n[partitioning]\nenabled = true\njoin_as = \"p1\"\n".into(), ..lattice_hex(&ports, 1, 1024) })?;
+    let idc = hex_id(&c)?;
+    wait_until(Duration::from_secs(30), "C listed as a candidate", || {
+        Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["candidates"].as_array().is_some_and(|l| l.iter().any(|h| h["id"] == idc.as_str())))
+    })?;
+    let res = a.request(Method::POST, "/status/partitions/form", Some(&json!({ "hexes": [idc], "password": TEST_ADMIN_PASSWORD })), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    wait_until(Duration::from_secs(30), "C leads partition 1", || Ok(c.request(Method::GET, "/status", None, &[])?.body["hex_type"] == "Overseer"))?;
+
+    let start = |slice: u32, to: u32| a.request(Method::POST, "/status/partitions/move", Some(&json!({ "slice": slice, "to": to, "password": TEST_ADMIN_PASSWORD })), &[]);
+    assert_eq!(start(slice, 0)?.status, 400, "already partition 0's");
+    assert_eq!(start(64, 1)?.status, 400, "no such slice");
+    let target = moving[0].clone();
+    let state = |server: &TestServer| -> Result<String> { Ok(server.request(Method::GET, "/status/partitions", None, &[])?.body["moves"][0]["state"].as_str().unwrap_or_default().to_string()) };
+    let last_written = std::thread::scope(|scope| -> Result<i64> {
+        // A client patching one document of the slice the whole time (through A).
+        let writer = scope.spawn(|| {
+            let mut last = -1i64;
+            let deadline = Instant::now() + Duration::from_secs(90);
+            for n in 1000.. {
+                if Instant::now() > deadline || state(&a).is_ok_and(|s| s == "done") {
+                    break;
+                }
+                if let Ok(res) = a.request(Method::PATCH, &format!("/orders/{}", target), Some(&json!({ "n": n })), &[]) {
+                    if res.status == 200 {
+                        last = n;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            last
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let res = start(slice, 1)?;
+        assert_eq!(res.status, 202, "{}", res.body);
+        assert_eq!(start(slice ^ 1, 1)?.status, 409, "one move at a time");
+        if let Err(e) = wait_until(Duration::from_secs(90), "the move done", || Ok(state(&a)? == "done")) {
+            eprintln!("MOVES {}", a.request(Method::GET, "/status/partitions", None, &[])?.body);
+            for (name, server) in [("A", &a), ("C", &c)] {
+                let log = std::fs::read_to_string(server.log_path()).unwrap_or_default();
+                for line in log.lines().filter(|l| l.contains("lice") || l.contains("move") || l.contains("⚠️") || l.contains("fence")).collect::<Vec<_>>().iter().rev().take(25).rev() {
+                    eprintln!("{} {}", name, line);
+                }
+            }
+            return Err(e);
+        }
+        Ok(writer.join().unwrap())
+    })?;
+    assert!(last_written >= 1000, "the writer got writes through");
+
+    let p = a.request(Method::GET, "/status/partitions", None, &[])?.body;
+    assert_eq!(p["partitions"][1]["slices"], json!([slice]), "{}", p);
+    assert_eq!(p["partitions"][0]["slices"].as_array().map(Vec::len), Some(63));
+    // Every document is still there once, now split between the partitions.
+    wait_until(Duration::from_secs(10), "counts settle", || Ok(a.request(Method::GET, "/orders/count", None, &[])?.body["count"] == 60))?;
+    assert_eq!(local_count(&c, "orders")?, moving.len() as u64);
+    assert_eq!(local_count(&a, "orders")?, (60 - moving.len()) as u64);
+    // The last acknowledged write is the document's value, read through either hex.
+    for server in [&a, &c] {
+        let doc = server.request(Method::GET, &format!("/orders/{}", target), None, &[])?;
+        assert_eq!(doc.body["n"], json!(last_written), "{}", doc.body);
+    }
+    // Writes to the slice go to partition 1 now.
+    let res = a.request(Method::PATCH, &format!("/orders/{}", moving[moving.len() - 1]), Some(&json!({ "n": 7 })), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(c.request(Method::GET, &format!("/orders/{}", moving[moving.len() - 1]), None, &[("x-hexdb-partition-local", "1")])?.body["n"], 7);
+    Ok(())
+}
+
+/// Stage 4: a move stopped before its flip leaves the slice where it was, with B's copy
+/// gone; a move whose destination Overseer stops mid-way copies again once it's back.
+#[test]
+fn a_slice_move_can_be_undone_and_survives_its_destination_restarting() -> Result<()> {
+    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let a = TestServer::start_with(lattice_hex(&ports, 0, 4096))?;
+    let mut ids = Vec::new();
+    for n in 0..60 {
+        ids.push(a.request(Method::POST, "/orders", Some(&json!({ "n": n })), &[])?.body["id"].as_str().unwrap_or_default().to_string());
+    }
+    let slice_of = |id: &str| hexdb_core::slicing::slice_of("orders", ulid::Ulid::from_string(id).unwrap());
+    let slice = slice_of(&ids[0]);
+    let moving = ids.iter().filter(|id| slice_of(id) == slice).count() as u64;
+    let mut c = TestServer::start_with(TestOptions { extra_toml: "\n[partitioning]\nenabled = true\njoin_as = \"p1\"\n".into(), ..lattice_hex(&ports, 1, 1024) })?;
+    let idc = hex_id(&c)?;
+    wait_until(Duration::from_secs(30), "C listed as a candidate", || {
+        Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["candidates"].as_array().is_some_and(|l| l.iter().any(|h| h["id"] == idc.as_str())))
+    })?;
+    assert_eq!(a.request(Method::POST, "/status/partitions/form", Some(&json!({ "hexes": [idc], "password": TEST_ADMIN_PASSWORD })), &[])?.status, 200);
+    wait_until(Duration::from_secs(30), "C leads partition 1", || Ok(c.request(Method::GET, "/status", None, &[])?.body["hex_type"] == "Overseer"))?;
+    let start = || a.request(Method::POST, "/status/partitions/move", Some(&json!({ "slice": slice, "to": 1, "password": TEST_ADMIN_PASSWORD })), &[]);
+    let state = || -> Result<String> { Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["moves"][0]["state"].as_str().unwrap_or_default().to_string()) };
+
+    // Undone before the flip.
+    assert_eq!(start()?.status, 202);
+    let res = a.request(Method::POST, "/status/partitions/move/abort", Some(&json!({ "password": TEST_ADMIN_PASSWORD })), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    wait_until(Duration::from_secs(60), "the move undone", || Ok(state()? == "aborted"))?;
+    let p = a.request(Method::GET, "/status/partitions", None, &[])?.body;
+    assert_eq!(p["partitions"][1]["slices"], json!([]), "{}", p);
+    assert_eq!(local_count(&c, "orders")?, 0);
+    let res = a.request(Method::PATCH, &format!("/orders/{}", ids[0]), Some(&json!({ "n": 500 })), &[])?;
+    assert_eq!(res.status, 200, "the slice takes writes again: {}", res.body);
+
+    // The destination stops mid-way and comes back: the copy starts again and the move ends.
+    assert_eq!(start()?.status, 202);
+    c.kill();
+    std::thread::sleep(Duration::from_secs(3));
+    c.restart()?;
+    wait_until(Duration::from_secs(120), "the move done", || Ok(state()? == "done"))?;
+    assert_eq!(local_count(&c, "orders")?, moving);
+    assert_eq!(a.request(Method::GET, "/orders/count", None, &[])?.body["count"], 60);
+    assert_eq!(a.request(Method::GET, &format!("/orders/{}", ids[0]), None, &[])?.body["n"], 500);
+    Ok(())
+}

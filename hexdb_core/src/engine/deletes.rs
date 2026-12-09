@@ -2084,7 +2084,14 @@ mod tests {
         engine.create_tessellation("customers", "user").unwrap();
         link(&engine, "messages", json!({ "customer_id": { "type": "string", "nullable": true, "parent": { "tessellation": "customers", "on_delete": "cascade", "enforce": true } } })).await;
         engine.create_tessellation("notes", "user").unwrap();
-        let ada = engine.insert_json("customers", json!({ "name": "Ada" }), None).await.unwrap().id;
+        // In partition 0's slices: reads there leave out the other partition's documents.
+        let ada = loop {
+            let id = engine.insert_json("customers", json!({ "name": "Ada" }), None).await.unwrap().id;
+            if crate::slicing::slice_of("customers", id) < 32 {
+                break id;
+            }
+            engine.delete_document("customers", &id.to_string(), None).await.unwrap();
+        };
         let low: crate::slicing::SliceMask = (1u64 << 32) - 1;
         engine.set_partition_map_for_test(PartitionMap {
             epoch: 2,

@@ -73,6 +73,10 @@ fn visible(engine: &HexDBEngine, principal: &Principal, change: &Change, tessell
     if !principal.can(Permission::Read, &change.tessellation) {
         return false;
     }
+    // A slice move copies and releases documents: nothing changed for clients.
+    if change.origin.as_deref() == Some(hexdb_core::engine::moves::MOVE_ORIGIN) {
+        return false;
+    }
     // A dropped tessellation is no longer in the catalog; judge it by name.
     if change.kind == ChangeKind::DropTessellation {
         return !change.tessellation.starts_with('_');

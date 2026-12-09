@@ -58,6 +58,7 @@ pub use history::ChangeReader;
 mod transactions;
 pub(crate) mod coordinator;
 pub(crate) mod cuts;
+pub mod moves;
 pub use cuts::{CutPosition, CUTS_TESSELLATION};
 pub(crate) mod unique;
 pub(crate) mod prepared;
