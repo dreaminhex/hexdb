@@ -21,7 +21,7 @@
 //! on B (B's or A's Overseer changed) starts again from the beginning.
 
 use super::coordinator::LatticeParticipants;
-use super::writes::{BatchItem, CommitMode};
+use super::writes::{BatchItem, CommitMode, IdempotencyKey, IDEMPOTENCY_TESSELLATION};
 use crate::changes::ChangeKind;
 use crate::document::Document;
 use crate::engine::{EngineError, HexDBEngine};
@@ -234,13 +234,26 @@ fn now_ms() -> i64 {
 }
 
 impl HexDBEngine {
-    /// Tessellations whose documents a move carries: user ones and unique reservations.
+    /// Tessellations whose documents a move carries: user ones, unique reservations and
+    /// idempotency records (by the slice each record names, see [`Self::doc_in_slice`]).
     fn moves_with_slice(&self, tessellation: &str) -> bool {
-        self.is_sliced_tessellation(tessellation) || crate::partitioning::KEY_PLACED_TESSELLATIONS.contains(&tessellation)
+        self.is_sliced_tessellation(tessellation) || crate::partitioning::KEY_PLACED_TESSELLATIONS.contains(&tessellation) || tessellation == IDEMPOTENCY_TESSELLATION
     }
 
+    /// The slice a written document moves with, if any: an idempotency record's is the one
+    /// it names (the document's, for a write to one document), so a retry finds it where
+    /// it's sent.
+    fn moving_slice(&self, tessellation: &str, id: Ulid, doc: Option<&Document>) -> Option<u32> {
+        if tessellation == IDEMPOTENCY_TESSELLATION {
+            return doc.map(IdempotencyKey::record_slice);
+        }
+        self.moves_with_slice(tessellation).then(|| slicing::slice_of(tessellation, id))
+    }
+
+    /// A document of `slice` by its ID (idempotency records aren't placed by ID: they stay
+    /// behind when a slice is released or discarded, until their TTL).
     fn in_slice(&self, tessellation: &str, id: Ulid, slice: u32) -> bool {
-        self.moves_with_slice(tessellation) && slicing::slice_of(tessellation, id) == slice
+        tessellation != IDEMPOTENCY_TESSELLATION && self.moves_with_slice(tessellation) && slicing::slice_of(tessellation, id) == slice
     }
 
     /// Slices this partition has fenced.
@@ -255,7 +268,7 @@ impl HexDBEngine {
         if fenced == 0 {
             return None;
         }
-        let hit = |tess: &str, id: Ulid| self.moves_with_slice(tess) && slicing::holds(fenced, slicing::slice_of(tess, id));
+        let hit = |tess: &str, id: Ulid| self.moving_slice(tess, id, None).is_some_and(|s| slicing::holds(fenced, s));
         let refused = |slice: u32| Some(format!("Slice {} is moving to another partition; nothing was written. Try again in a few seconds.", slice));
         for item in items {
             if item.key.tessellation == super::prepared::TX_PREPARED_TESSELLATION {
@@ -268,8 +281,12 @@ impl HexDBEngine {
                 }
                 continue;
             }
-            if hit(&item.key.tessellation, item.key.id) {
-                return refused(slicing::slice_of(&item.key.tessellation, item.key.id));
+            let doc = match &item.op {
+                WalOp::Put(doc) => Some(doc),
+                _ => None,
+            };
+            if let Some(slice) = self.moving_slice(&item.key.tessellation, item.key.id, doc).filter(|s| slicing::holds(fenced, *s)) {
+                return refused(slice);
             }
         }
         None
@@ -349,11 +366,11 @@ impl HexDBEngine {
         }
         let mut items = Vec::new();
         for (tess, _) in self.tessellation_details() {
-            if !self.moves_with_slice(&tess) {
+            if tess == IDEMPOTENCY_TESSELLATION || !self.moves_with_slice(&tess) {
                 continue;
             }
             for id in self.visible_ids(&tess).await {
-                if slicing::slice_of(&tess, id) == slice {
+                if self.in_slice(&tess, id, slice) {
                     items.push(BatchItem { key: DocKey::new(&tess, id), op: WalOp::Delete { tessellation: tess.clone(), id }, expected_seq: None });
                     if items.len() == PAGE {
                         self.commit_moved(items).await?;
@@ -380,7 +397,7 @@ impl HexDBEngine {
                     return Ok(json!({ "documents": [], "next": null }));
                 }
                 let (documents, next) = self.snapshot_page(&tessellation, after, PAGE, 1u64 << slice).await?;
-                let documents: Vec<(Document, u64)> = documents.into_iter().filter(|(d, _)| self.in_slice(&tessellation, d.id, slice)).collect();
+                let documents: Vec<(Document, u64)> = documents.into_iter().filter(|(d, _)| self.moving_slice(&tessellation, d.id, Some(d)) == Some(slice)).collect();
                 Ok(json!({ "documents": documents, "next": next }))
             }
             MoveCall::Changes { slice, after } => {
@@ -391,7 +408,7 @@ impl HexDBEngine {
                 }
                 .map_err(|e| EngineError::Conflict(format!("history_expired: changes after {} are no longer kept", e.available_after)))?;
                 let last = taken.last().map_or(after, |c| c.seq);
-                let changes: Vec<crate::changes::Change> = taken.iter().filter(|c| c.id.is_some_and(|id| self.in_slice(&c.tessellation, id, slice))).map(|c| (**c).clone()).collect();
+                let changes: Vec<crate::changes::Change> = taken.iter().filter(|c| c.id.is_some_and(|id| self.moving_slice(&c.tessellation, id, c.document.as_ref()) == Some(slice))).map(|c| (**c).clone()).collect();
                 Ok(json!({ "history": self.history_id(), "changes": changes, "last": last, "published": self.changes.published_seq() }))
             }
             MoveCall::Fence { slice, id } => self.fence(slice, id).await,

@@ -59,6 +59,10 @@ pub struct IdempotencyKey {
     /// requests whose response is a list of IDs), so a keyed 10,000-document
     /// insert doesn't write every document twice.
     pub compact: bool,
+    /// The slice whose partition keeps the record: the document's, for a write to one
+    /// document by its ID (which runs where the document is). None: the key's own (see
+    /// [`IdempotencyKey::home_partition`]). A slice move carries the record with it.
+    pub slice: Option<u32>,
 }
 
 impl IdempotencyKey {
@@ -75,7 +79,7 @@ impl IdempotencyKey {
         if !key.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
             return Err(EngineError::Invalid("Idempotency keys must be printable ASCII.".into()).into());
         }
-        Ok(IdempotencyKey { key: key.to_string(), fingerprint: blake3::hash(request).to_hex().to_string(), compact: false })
+        Ok(IdempotencyKey { key: key.to_string(), fingerprint: blake3::hash(request).to_hex().to_string(), compact: false, slice: None })
     }
 
     /// Keep only IDs in the stored result (see `compact`).
@@ -92,6 +96,21 @@ impl IdempotencyKey {
 
     pub(crate) fn doc_id(&self) -> Ulid {
         doc_id_of(&self.key)
+    }
+
+    /// For a write to one document by its ID: the record goes where the document goes.
+    fn for_document(mut self, tess: &str, id: &str) -> Self {
+        self.slice = Ulid::from_string(id).ok().map(|id| crate::slicing::slice_of(tess, id));
+        self
+    }
+
+    /// The slice of a stored record (see [`IdempotencyKey::slice`]); records written before
+    /// 3.0 have the key's own.
+    pub(crate) fn record_slice(record: &Document) -> u32 {
+        match record.data.get("slice") {
+            Some(FieldValue::Integer(slice)) => *slice as u32,
+            _ => crate::slicing::slice_of(IDEMPOTENCY_TESSELLATION, record.id),
+        }
     }
 
     /// On a split lattice, the partition whose Overseer runs a transaction with this key
@@ -728,6 +747,7 @@ impl HexDBEngine {
         ttl: Option<i64>,
         idem: Option<IdempotencyKey>,
     ) -> Result<Outcome<Document>> {
+        let idem = idem.map(|k| k.for_document(tess, id));
         let outcome = self.replace_documents(tess, vec![(id.to_string(), json)], ttl, idem).await?;
         Ok(outcome.map(|mut docs| docs.remove(0)))
     }
@@ -741,6 +761,7 @@ impl HexDBEngine {
         ttl: Option<i64>,
         idem: Option<IdempotencyKey>,
     ) -> Result<Outcome<Document>> {
+        let idem = idem.map(|k| k.for_document(tess, id));
         let outcome = self.patch_documents(tess, vec![(id.to_string(), json)], ttl, idem).await?;
         Ok(outcome.map(|mut docs| docs.remove(0)))
     }
@@ -776,6 +797,7 @@ impl HexDBEngine {
     /// Delete a document. The value is false if it didn't exist.
     pub async fn delete_document(&self, tess: &str, id: &str, idem: Option<IdempotencyKey>) -> Result<Outcome<bool>> {
         validate_tess(tess)?;
+        let idem = idem.map(|k| k.for_document(tess, id));
         let Ok(id) = Ulid::from_string(id) else {
             return Ok(Outcome { value: false, replayed: false });
         };
@@ -1184,6 +1206,8 @@ impl HexDBEngine {
         }
         data.insert("result".into(), FieldValue::from_json(&result));
         data.insert("created".into(), FieldValue::Integer(now));
+        let slice = k.slice.unwrap_or_else(|| crate::slicing::slice_of(IDEMPOTENCY_TESSELLATION, k.doc_id()));
+        data.insert("slice".into(), FieldValue::Integer(slice as i64));
 
         let doc = Document {
             id: k.doc_id(),

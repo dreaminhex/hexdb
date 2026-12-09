@@ -563,6 +563,9 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
     assert_eq!(start(slice, 0)?.status, 400, "already partition 0's");
     assert_eq!(start(64, 1)?.status, 400, "no such slice");
     let target = moving[0].clone();
+    // A keyed write before the move; its record moves with the document's slice.
+    let keyed = || a.request(Method::PATCH, &format!("/orders/{}", target), Some(&json!({ "n": 1 })), &[("idempotency-key", "before-the-move")]);
+    assert_eq!(keyed()?.status, 200);
     let state = |server: &TestServer| -> Result<String> { Ok(server.request(Method::GET, "/status/partitions", None, &[])?.body["moves"][0]["state"].as_str().unwrap_or_default().to_string()) };
     let last_written = std::thread::scope(|scope| -> Result<i64> {
         // A client patching one document of the slice the whole time (through A).
@@ -612,6 +615,11 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
         let doc = server.request(Method::GET, &format!("/orders/{}", target), None, &[])?;
         assert_eq!(doc.body["n"], json!(last_written), "{}", doc.body);
     }
+    // Its retry now runs in partition 1, which has the record: replayed, nothing written.
+    let again = keyed()?;
+    assert_eq!(again.headers.get("idempotent-replayed").and_then(|v| v.to_str().ok()), Some("true"), "{}", again.body);
+    assert_eq!(again.body["n"], 1, "{}", again.body);
+    assert_eq!(a.request(Method::GET, &format!("/orders/{}", target), None, &[])?.body["n"], json!(last_written));
     // Versions after a move carry the move generation: "1.seq". The version from before
     // the move no longer matches; the new one does.
     let etag = |server: &TestServer, id: &str| -> Result<String> {
