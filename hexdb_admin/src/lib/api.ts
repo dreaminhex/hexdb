@@ -1246,7 +1246,7 @@ export interface Partitions {
   cut_interval_ms: number
   /** The last 20 slice moves, newest first. */
   moves: SliceMove[]
-  rebalancing: { paused: boolean; draining: number[] } | null
+  rebalancing: { paused: boolean; draining: number[]; halted?: boolean } | null
 }
 
 export interface ContinuousBackups {

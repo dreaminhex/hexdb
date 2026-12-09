@@ -1,11 +1,18 @@
 //! Partitioning stage 5: cuts, consistent points across partitions (design/partitioning-stages-4-5.md).
 //!
 //! Partition 0's Overseer takes a cut every `partitioning.cut_interval_ms`: it asks every
-//! partition's Overseer to hold its commit decisions for transactions across partitions and
-//! say how far its history is (`CutCall::Hold`), then releases them all (`CutCall::Release`).
-//! Holding everywhere before releasing anywhere is what makes the positions consistent: a
-//! decision is either before every partition's position or after all of them, so no
-//! partition's position includes a part applied under a decision another position lacks.
+//! partition's Overseer to hold its crossing steps and say how far its history is
+//! (`CutCall::Hold`), then releases them all (`CutCall::Release`).
+//!
+//! A crossing step is one that depends on another partition's state, on either side:
+//! deciding a transaction, applying or discarding a prepared part, closing a transaction,
+//! and in a slice move the copy's writes and deletions, the fence, the flip and the move's
+//! record. Each passes through the gate ([`Cuts::crossing`]). Holding everywhere before
+//! releasing anywhere makes the positions consistent: if a step at one partition depends on
+//! a step at another, either that step was before the other partition's hold (so its
+//! position has it), or it waited until every partition was released (so the dependent step
+//! did too, and no position has it). Positions are taken at different moments, but no
+//! crossing step happens between them.
 //! The cut is recorded in `_cuts` (partition 0's system stream, shipped like the map) only if
 //! every partition held until the release; a hold expires by itself after `HOLD_FOR`.
 
@@ -27,10 +34,6 @@ pub const CUTS_TESSELLATION: &str = "_cuts";
 /// A hold ends by itself after this long, so a lost release can't stop decisions for long.
 const HOLD_FOR: Duration = Duration::from_secs(2);
 
-/// Longer than a hold: a recorded cut's positions are all taken less than `HOLD_FOR` apart
-/// (every hold is still in place at its release), so whatever happened this long before a
-/// step in one partition is in every cut that has that step.
-pub(crate) const SETTLE_MS: i64 = HOLD_FOR.as_millis() as i64 + 500;
 /// How long a hold waits for decisions already being recorded.
 const HOLD_WAIT: Duration = Duration::from_secs(1);
 /// Cuts are kept this long (their TTL) when shipping for point-in-time restore is off.
@@ -77,9 +80,10 @@ pub(crate) struct Cuts {
 }
 
 impl Cuts {
-    /// Held while a commit decision is recorded; a cut's hold waits for it, and new
-    /// decisions wait for the hold.
-    pub(crate) async fn deciding(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+    /// Held while a crossing step (see the module) is committed; a cut's hold waits for it,
+    /// and new ones wait for the hold. Never held across a call to another partition, nor
+    /// taken twice by one task (a waiting hold would make the second wait forever).
+    pub(crate) async fn crossing(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
         self.gate.read().await
     }
 
@@ -430,15 +434,15 @@ mod tests {
         let cut = Ulid::generate();
         let position: CutPosition = serde_json::from_value(engine.answer_cut(CutCall::Hold(cut)).await.unwrap()).unwrap();
         assert_eq!(position.seq, engine.changes.published_seq());
-        assert!(tokio::time::timeout(Duration::from_millis(200), engine.cuts.deciding()).await.is_err(), "a decision waits for the hold");
+        assert!(tokio::time::timeout(Duration::from_millis(200), engine.cuts.crossing()).await.is_err(), "a decision waits for the hold");
         assert_eq!(engine.answer_cut(CutCall::Release(Ulid::generate())).await.unwrap()["whole"], false, "another cut's release");
         assert_eq!(engine.answer_cut(CutCall::Release(cut)).await.unwrap()["whole"], true);
-        assert!(tokio::time::timeout(Duration::from_secs(1), engine.cuts.deciding()).await.is_ok(), "released");
+        assert!(tokio::time::timeout(Duration::from_secs(1), engine.cuts.crossing()).await.is_ok(), "released");
 
         // A hold whose release never comes ends by itself, and the late release says so.
         let late = Ulid::generate();
         engine.answer_cut(CutCall::Hold(late)).await.unwrap();
-        assert!(tokio::time::timeout(HOLD_FOR + Duration::from_secs(1), engine.cuts.deciding()).await.is_ok(), "expired");
+        assert!(tokio::time::timeout(HOLD_FOR + Duration::from_secs(1), engine.cuts.crossing()).await.is_ok(), "expired");
         assert_eq!(engine.answer_cut(CutCall::Release(late)).await.unwrap()["whole"], false);
         engine.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);

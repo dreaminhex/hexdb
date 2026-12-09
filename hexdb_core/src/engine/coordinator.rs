@@ -69,25 +69,7 @@ pub struct TxRecord {
     /// The request's Idempotency-Key: its record is written when the transaction closes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency: Option<TxIdempotency>,
-    /// When every participant had finished (Unix milliseconds); 0 while open. The record
-    /// stays as the decision until recovery forgets it (see [`CLOSED_KEEP_MS`]).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub closed: i64,
 }
-
-fn is_zero(n: &i64) -> bool {
-    *n == 0
-}
-
-/// How long a closed transaction's record stays before recovery forgets it. A cut takes
-/// each partition's position at a slightly different moment (less than a hold's 2 s apart,
-/// or the cut isn't recorded), so a partition restored to a cut can still hold a prepared
-/// part whose coordinator, at its own position, had already closed the transaction. Asked,
-/// the coordinator must still know the decision: "unknown" would abort a part the other
-/// partitions committed. So the record outlives that window, and before it's deleted every
-/// participant is told the decision again (a no-op unless it was restored to such a cut).
-/// Not a document TTL: a restore can come days later, and the record must still be there.
-pub(crate) const CLOSED_KEEP_MS: i64 = 10_000;
 
 /// What a keyed transaction's idempotency record is built from once it has committed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,7 +112,7 @@ impl HexDBEngine {
             self.ensure_system_tessellation(IDEMPOTENCY_TESSELLATION)?;
         }
         let tx = Ulid::generate();
-        let mut record = TxRecord { tx, participants: parts.keys().copied().collect(), state: TxState::Preparing, created: now_ms(), idempotency, closed: 0 };
+        let mut record = TxRecord { tx, participants: parts.keys().copied().collect(), state: TxState::Preparing, created: now_ms(), idempotency };
         let key = DocKey::new(TX_TESSELLATION, tx);
 
         // Begin: durable before any participant is asked.
@@ -183,8 +165,8 @@ impl HexDBEngine {
     /// Record the decision for a transaction that's preparing; returns the decision that
     /// stands (another may have been recorded first).
     async fn decide(&self, record: &TxRecord, state: TxState) -> Result<TxState> {
-        // Not while a cut holds decisions (see `engine::cuts`).
-        let _deciding = self.cuts.deciding().await;
+        // Not while a cut holds crossing steps (see `engine::cuts`).
+        let _crossing = self.cuts.crossing().await;
         let key = DocKey::new(TX_TESSELLATION, record.tx);
         let (doc, seq) = self.read_latest(&key).await?;
         let Some(doc) = doc else { return Ok(TxState::Aborted) };
@@ -237,11 +219,12 @@ impl HexDBEngine {
     async fn close(&self, record: &TxRecord, versions: &HashMap<DocKey, u64>) -> Result<()> {
         let key = DocKey::new(TX_TESSELLATION, record.tx);
         let (doc, seq) = self.read_latest(&key).await?;
-        if doc.as_ref().is_none_or(|d| record_of::<TxRecord>(d).is_ok_and(|r| r.closed > 0)) {
+        if doc.is_none() {
             return Ok(());
         }
-        let closed = record_document(TX_TESSELLATION, record.tx, &TxRecord { closed: now_ms(), idempotency: None, ..record.clone() })?;
-        let mut items = vec![BatchItem { key, op: WalOp::Put(closed), expected_seq: Some(seq) }];
+        // A crossing step: it depends on every participant having finished (see `engine::cuts`).
+        let _crossing = self.cuts.crossing().await;
+        let mut items = vec![BatchItem { key, op: WalOp::Delete { tessellation: TX_TESSELLATION.into(), id: record.tx }, expected_seq: Some(seq) }];
         if let (TxState::Committed, Some(idem)) = (record.state, &record.idempotency) {
             let mut result = idem.result.clone();
             for (index, tessellation, id) in &idem.written {
@@ -266,7 +249,7 @@ impl HexDBEngine {
     pub(crate) async fn pending_idempotent(&self, key: &str) -> Result<bool> {
         for doc in self.all_documents(TX_TESSELLATION).await? {
             let record: TxRecord = record_of(&doc)?;
-            if record.closed == 0 && record.idempotency.as_ref().is_some_and(|i| i.key.key == key) {
+            if record.idempotency.as_ref().is_some_and(|i| i.key.key == key) {
                 return Ok(true);
             }
         }
@@ -280,22 +263,6 @@ impl HexDBEngine {
         let mut finished = 0;
         for doc in self.all_documents(TX_TESSELLATION).await? {
             let mut record: TxRecord = record_of(&doc)?;
-            if record.closed > 0 {
-                if now_ms() - record.closed < CLOSED_KEEP_MS {
-                    continue;
-                }
-                // Tell every participant again, then forget it.
-                match self.finish_everywhere(&record, net).await {
-                    Ok(_) => {
-                        let key = DocKey::new(TX_TESSELLATION, record.tx);
-                        let (_, seq) = self.read_latest(&key).await?;
-                        // Fails harmlessly if another pass forgot it first.
-                        let _ = self.commit(vec![BatchItem { key, op: WalOp::Delete { tessellation: TX_TESSELLATION.into(), id: record.tx }, expected_seq: Some(seq) }]).await;
-                    }
-                    Err(e) => tracing::warn!("⚠️ Transaction {} can't be forgotten yet: {:#}", record.tx, e),
-                }
-                continue;
-            }
             if record.state == TxState::Preparing {
                 if now_ms() - record.created < timeout {
                     continue;
@@ -824,7 +791,7 @@ mod tests {
     async fn leftovers(net: &Net) -> usize {
         let mut n = 0;
         for engine in &net.engines {
-            n += engine.all_documents(TX_TESSELLATION).await.unwrap().iter().filter(|d| record_of::<TxRecord>(d).unwrap().closed == 0).count();
+            n += engine.all_documents(TX_TESSELLATION).await.unwrap().iter().len();
             n += engine.all_documents(TX_PREPARED_TESSELLATION).await.unwrap().len();
             n += engine.prepared.held_count();
         }
@@ -857,39 +824,24 @@ mod tests {
         }
     }
 
-    /// A partition restored to a cut can hold a prepared part of a transaction its
-    /// coordinator had already closed: the closed record still answers the decision, and
-    /// before recovery forgets it, it tells every participant again.
+    /// A cut's hold stops the crossing steps of a transaction across partitions, not only
+    /// its decision: here a participant's part waits to be applied until the hold ends.
     #[tokio::test]
-    async fn a_closed_transaction_still_answers_until_recovery_forgets_it() {
+    async fn a_hold_stops_a_prepared_part_from_being_applied() {
         let (net, dirs) = two_partitions().await;
-        let a = net.engines[0].insert_json("accounts", json!({ "balance": 100 }), None).await.unwrap().id;
         let b = net.engines[1].insert_json("accounts", json!({ "balance": 0 }), None).await.unwrap().id;
-        transfer(&net, a, b).await.unwrap().unwrap();
-        let records = net.engines[0].all_documents(TX_TESSELLATION).await.unwrap();
-        let record: TxRecord = record_of(&records[0]).unwrap();
-        assert!(record.closed > 0 && record.state == TxState::Committed);
-        assert_eq!(net.engines[0].tx_decision(record.tx).await.unwrap(), Some(true), "closed, but still the decision");
-        // A partition restored to a cut before it finished, while its coordinator's position
-        // is after the close: its part is prepared, the coordinator's record closed.
         let tx = Ulid::generate();
         let (_, vb) = balance(&net.engines[1], b).await;
-        assert!(net.engines[1].prepare_local(tx, 0, vec![set_balance(b, 31, vb)], &[]).await.unwrap());
-        let write = |closed: i64| {
-            let doc = record_document(TX_TESSELLATION, tx, &TxRecord { tx, participants: vec![1], state: TxState::Committed, created: 1, idempotency: None, closed }).unwrap();
-            net.engines[0].commit(vec![BatchItem { key: DocKey::new(TX_TESSELLATION, tx), op: WalOp::Put(doc), expected_seq: None }])
-        };
-        write(now_ms()).await.unwrap();
-        assert_eq!(net.engines[0].tx_decision(tx).await.unwrap(), Some(true), "closed, but still the decision");
-        // Too recent to forget: left alone.
-        net.engines[0].recover_transactions(&net).await.unwrap();
+        assert!(net.engines[1].prepare_local(tx, 0, vec![set_balance(b, 30, vb)], &[]).await.unwrap());
+        let cut = Ulid::generate();
+        net.engines[1].answer_cut(super::super::cuts::CutCall::Hold(cut)).await.unwrap();
+        let finish = net.engines[1].finish_prepared(tx, true);
+        tokio::pin!(finish);
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut finish).await.is_err(), "the part waits for the hold");
+        assert_eq!(balance(&net.engines[1], b).await.0, json!(0));
+        net.engines[1].answer_cut(super::super::cuts::CutCall::Release(cut)).await.unwrap();
+        finish.await.unwrap();
         assert_eq!(balance(&net.engines[1], b).await.0, json!(30));
-        // Old enough (as after a restore): partition 1 is told again and commits, then it's forgotten.
-        write(1).await.unwrap();
-        net.engines[0].recover_transactions(&net).await.unwrap();
-        assert_eq!(balance(&net.engines[1], b).await.0, json!(31));
-        assert!(net.engines[0].all_documents(TX_TESSELLATION).await.unwrap().iter().all(|d| record_of::<TxRecord>(d).unwrap().tx != tx));
-        assert_eq!(leftovers(&net).await, 0);
         for dir in dirs {
             let _ = std::fs::remove_dir_all(dir);
         }

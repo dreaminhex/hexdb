@@ -527,6 +527,11 @@ impl HexDBEngine {
             bail!(crate::engine::EngineError::Conflict(format!("Every hex must run HexDB {} or later before the partition map can change.", STAGE_2_VERSION)));
         }
         let _layout = self.partitions.layout.lock().await;
+        // A flip is a crossing step: it follows the destination's copy (see `engine::cuts`).
+        let _crossing = match moving {
+            Some(_) => Some(self.cuts.crossing().await),
+            None => None,
+        };
         let current = self.partition_map();
         let mut generations = current.generations.clone();
         if let Some((slice, _, _)) = moving {

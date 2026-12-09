@@ -399,7 +399,12 @@ impl HexDBEngine {
             // The record's own version still makes this apply once.
             items.extend(record.batch().into_iter().map(|item| BatchItem { expected_seq: None, ..item }));
         }
-        match APPLYING.scope(tx, self.commit_prepared(items)).await? {
+        // A crossing step: it follows the coordinator's decision (see `engine::cuts`).
+        let applied = {
+            let _crossing = self.cuts.crossing().await;
+            APPLYING.scope(tx, self.commit_prepared(items)).await?
+        };
+        match applied {
             // The record's deletion takes `first`; its items follow in order.
             Some(first) if commit => Ok(record.items.iter().enumerate().map(|(i, item)| (DocKey::new(&item.tessellation, item.id), first + 1 + i as u64)).collect()),
             Some(_) => Ok(Vec::new()),

@@ -163,7 +163,9 @@ export function PartitionsPage() {
           <CardHeader>
             <CardTitle>Slice moves</CardTitle>
             <CardDescription>
-              {p.rebalancing?.paused
+              {p.rebalancing?.halted
+                ? "This lattice was restored to a cut: no slice move goes on, not even one under way, until you resume rebalancing."
+                : p.rebalancing?.paused
                 ? "Rebalancing is paused: no new move starts by itself (removing a partition still moves its slices)."
                 : "Rebalancing is on: the Overseer of partition 0 moves one slice at a time until every partition has about as many."}{" "}
               While a slice catches up at the end of its move, its writes are refused for a few seconds; send them again.

@@ -533,7 +533,10 @@ pub async fn restore_map(folder: &Path, config: &crate::config::HexConfig, keys:
 }
 
 /// Commit a map in partition 0's data `folder` (opened offline as the hex it starts as) that
-/// lists, for each partition, only the hexes in `hexes` (epoch + 1).
+/// lists, for each partition, only the hexes in `hexes` (epoch + 1). The restored lattice
+/// also starts with rebalancing halted (a move under way at the cut doesn't go on until an
+/// administrator resumes it) and shipping for point-in-time restore off (it would ship into
+/// the original's folder): both are turned back on deliberately.
 async fn list_only(folder: &Path, hexes: &[(u32, String)], config: &crate::config::HexConfig, keys: std::sync::Arc<KeyRing>) -> Result<()> {
     use crate::engine::{HexDBEngine, HexIdentity};
     let (id, name) = restored_hex(folder, &keys)?;
@@ -551,7 +554,18 @@ async fn list_only(folder: &Path, hexes: &[(u32, String)], config: &crate::confi
             part.hexes = hexes.iter().filter(|(p, _)| *p == part.id).map(|(_, h)| h.clone()).collect();
         }
         next.validate()?;
-        engine.put_system_document(crate::partitioning::PARTITIONS_TESSELLATION, ulid::Ulid::generate(), next.to_document(), None).await
+        engine.put_system_document(crate::partitioning::PARTITIONS_TESSELLATION, ulid::Ulid::generate(), next.to_document(), None).await?;
+        let mut settings = engine.rebalancing().await?;
+        settings.paused = true;
+        settings.halted = true;
+        engine.save_rebalancing(&settings).await?;
+        if engine.config_value("backup.continuous.enabled").as_bool() == Some(true) {
+            let mut changes = serde_json::Map::new();
+            changes.insert("backup.continuous.enabled".into(), serde_json::Value::Bool(false));
+            let change = crate::lattice_config::ConfigChange { changes, comment: Some("Restored to a cut: shipping is off until it's turned on again.".into()), base_version: None };
+            engine.update_lattice_config("restore", change).await?;
+        }
+        anyhow::Ok(())
     }
     .await;
     engine.shutdown().await?;

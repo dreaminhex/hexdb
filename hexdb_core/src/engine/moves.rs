@@ -89,6 +89,10 @@ pub struct Rebalancing {
     /// Partitions being removed: their slices move out, then they leave the map.
     #[serde(default)]
     pub draining: Vec<u32>,
+    /// Set on a lattice restored to a cut: no move goes on at all (not even one under way)
+    /// until an administrator resumes rebalancing, which clears it.
+    #[serde(default)]
+    pub halted: bool,
 }
 
 /// The ID of the rebalancing settings in `_moves` (moves have time-based IDs).
@@ -137,9 +141,6 @@ pub struct SliceMove {
     pub fenced_ms: i64,
     #[serde(default)]
     pub flipped_ms: i64,
-    /// When the destination was first seen caught up with the fence (0 until then).
-    #[serde(default)]
-    pub caught_up_ms: i64,
     /// Why the move was aborted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -308,6 +309,8 @@ impl HexDBEngine {
                 }
             }
         }
+        // A crossing step: copies follow the source, deletions follow the map (see `engine::cuts`).
+        let _crossing = self.cuts.crossing().await;
         crate::access::as_trigger(MOVE_ORIGIN.to_string(), self.commit_inner(items, &[], None, CommitMode::Moved)).await.map(|_| ())
     }
 
@@ -381,6 +384,7 @@ impl HexDBEngine {
             MoveCall::Fence { slice, id } => self.fence(slice, id).await,
             MoveCall::Unfence { slice } => {
                 if self.get_system_document(FENCES_TESSELLATION, fence_id(slice)).await?.is_some() {
+                    let _crossing = self.cuts.crossing().await;
                     self.delete_system_document(FENCES_TESSELLATION, fence_id(slice)).await?;
                     tracing::info!("🚚 Slice {} takes writes again here (its move was undone).", slice);
                 }
@@ -390,6 +394,7 @@ impl HexDBEngine {
             MoveCall::Release { slice } => {
                 let done = self.delete_slice_page(slice).await?;
                 if done && self.get_system_document(FENCES_TESSELLATION, fence_id(slice)).await?.is_some() {
+                    let _crossing = self.cuts.crossing().await;
                     self.delete_system_document(FENCES_TESSELLATION, fence_id(slice)).await?;
                     tracing::info!("🚚 Slice {} moved away; this partition's copy is deleted.", slice);
                 }
@@ -431,10 +436,14 @@ impl HexDBEngine {
         if !slicing::holds(self.owned_slices(), slice) {
             bail!(EngineError::Invalid(format!("Slice {} isn't this partition's.", slice)));
         }
-        self.put_system_document(FENCES_TESSELLATION, fence_id(slice), json!({ "slice": slice, "move": id.to_string(), "at": now_ms() }), None).await?;
+        {
+            let _crossing = self.cuts.crossing().await;
+            self.put_system_document(FENCES_TESSELLATION, fence_id(slice), json!({ "slice": slice, "move": id.to_string(), "at": now_ms() }), None).await?;
+        }
         let fence_seq = self.changes.published_seq();
         let deadline = tokio::time::Instant::now() + FENCE_WAIT;
         let undo = |why: String| async move {
+            let _crossing = self.cuts.crossing().await;
             let _ = self.delete_system_document(FENCES_TESSELLATION, fence_id(slice)).await;
             Err::<Value, anyhow::Error>(EngineError::Conflict(why).into())
         };
@@ -622,6 +631,8 @@ impl HexDBEngine {
 
     async fn save_move(&self, mv: &mut SliceMove) -> Result<()> {
         mv.updated_ms = now_ms();
+        // A crossing step: the record follows what the partitions did (see `engine::cuts`).
+        let _crossing = self.cuts.crossing().await;
         self.put_system_document(MOVES_TESSELLATION, mv.id, serde_json::to_value(&*mv)?, None).await
     }
 
@@ -668,7 +679,6 @@ impl HexDBEngine {
             updated_ms: 0,
             fenced_ms: 0,
             flipped_ms: 0,
-            caught_up_ms: 0,
             error: None,
             abort_requested: false,
         };
@@ -695,7 +705,7 @@ impl HexDBEngine {
         Ok(self.get_system_document(MOVES_TESSELLATION, rebalancing_id()).await?.and_then(|d| serde_json::from_value(d.data_json()).ok()).unwrap_or_default())
     }
 
-    async fn save_rebalancing(&self, settings: &Rebalancing) -> Result<()> {
+    pub(crate) async fn save_rebalancing(&self, settings: &Rebalancing) -> Result<()> {
         self.put_system_document(MOVES_TESSELLATION, rebalancing_id(), serde_json::to_value(settings)?, None).await
     }
 
@@ -706,6 +716,9 @@ impl HexDBEngine {
         }
         let mut settings = self.rebalancing().await?;
         settings.paused = paused;
+        if !paused {
+            settings.halted = false;
+        }
         self.save_rebalancing(&settings).await?;
         tracing::info!("🚚 Rebalancing {}.", if paused { "paused" } else { "resumed" });
         Ok(settings)
@@ -753,6 +766,9 @@ impl HexDBEngine {
     /// releasing, then, with none under way and rebalancing not paused, the next move.
     pub(crate) async fn drive_move(&self) -> Result<()> {
         if !self.config.partitioning.enabled || !self.leads_partition_zero() {
+            return Ok(());
+        }
+        if self.tessellation_exists(MOVES_TESSELLATION) && self.rebalancing().await?.halted {
             return Ok(());
         }
         let moves = if self.tessellation_exists(MOVES_TESSELLATION) { self.slice_moves().await? } else { Vec::new() };
@@ -850,26 +866,10 @@ impl HexDBEngine {
                 }
                 let progress: CopyStatus = serde_json::from_value(net.moves(mv.to, MoveCall::Progress { id: mv.id }).await?)?;
                 if !progress.running {
-                    // A copy that starts again must be complete for a while again before the flip.
-                    if mv.caught_up_ms != 0 {
-                        mv.caught_up_ms = 0;
-                        self.save_move(&mut mv).await?;
-                    }
                     net.moves(mv.to, MoveCall::Copy { mv: mv.clone() }).await?;
                     return Ok(());
                 }
                 if progress.history == mv.source_history && progress.applied >= mv.fence_seq && progress.replicated {
-                    // Flip only once the copy has been complete for longer than a cut's hold:
-                    // a cut takes each partition's position up to a hold apart, so a cut that
-                    // has the flip then has the destination's whole copy too.
-                    if mv.caught_up_ms == 0 {
-                        mv.caught_up_ms = now_ms();
-                        self.save_move(&mut mv).await?;
-                        return Ok(());
-                    }
-                    if now_ms() - mv.caught_up_ms < super::cuts::SETTLE_MS {
-                        return Ok(());
-                    }
                     self.flip_slice(mv.slice, mv.from, mv.to).await?;
                     mv.state = MoveState::Flipped;
                     mv.flipped_ms = now_ms();
