@@ -89,7 +89,7 @@ fn service_main(_args: Vec<OsString>) {
     }
     report(ServiceState::StartPending, 0, Duration::from_secs(120));
     report(ServiceState::Running, 0, Duration::ZERO);
-    let result = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|runtime| runtime.block_on(crate::server()));
+    let result = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(crate::WORKER_STACK).build().map_err(anyhow::Error::from).and_then(|runtime| runtime.block_on(crate::server()));
     let exit = match result {
         Ok(()) => 0,
         Err(e) => {

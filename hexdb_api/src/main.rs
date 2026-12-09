@@ -27,6 +27,11 @@ static SERVICE_STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Names a hex can be given. Embedded so the server doesn't depend on its working directory.
 const HEX_NAMES: &str = include_str!("../data/names.txt");
 
+/// Stack for the runtime's worker threads. Tokio's 2 MiB default is too tight for a
+/// transaction that runs a script trigger (the JavaScript engine is stack-hungry), which
+/// overflowed it on Windows.
+const WORKER_STACK: usize = 8 * 1024 * 1024;
+
 fn main() -> anyhow::Result<()> {
     // A parser sandbox worker: decided before anything else starts (no
     // runtime, no threads, no logging), so its restrictions cover all it does.
@@ -49,7 +54,7 @@ fn main() -> anyhow::Result<()> {
     if std::env::args().any(|a| a == service::SERVICE_ARG) {
         return service::run();
     }
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(server())
+    tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(crate::WORKER_STACK).build()?.block_on(server())
 }
 
 async fn server() -> anyhow::Result<()> {

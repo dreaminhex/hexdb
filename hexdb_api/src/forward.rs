@@ -538,7 +538,7 @@ fn resendable_after_fence(request: &Request) -> bool {
 /// flips (or is undone), instead of failing.
 pub async fn forward_writes(State(engine): State<Arc<HexDBEngine>>, request: Request, next: Next) -> Response {
     if engine.partition_map().is_single() || !resendable_after_fence(&request) {
-        return route_write(engine, request, next).await;
+        return Box::pin(route_write(engine, request, next)).await;
     }
     let (parts, body) = request.into_parts();
     let bytes: Bytes = match axum::body::to_bytes(body, crate::routes::bulk_body_limit(&engine)).await {
@@ -547,7 +547,7 @@ pub async fn forward_writes(State(engine): State<Arc<HexDBEngine>>, request: Req
     };
     let until = Instant::now() + HOLD_FOR_FENCE;
     loop {
-        let response = route_write(engine.clone(), Request::from_parts(parts.clone(), Body::from(bytes.clone())), next.clone()).await;
+        let response = Box::pin(route_write(engine.clone(), Request::from_parts(parts.clone(), Body::from(bytes.clone())), next.clone())).await;
         if response.status() != StatusCode::SERVICE_UNAVAILABLE || Instant::now() > until {
             return response;
         }
