@@ -511,8 +511,57 @@ async fn forward_to_oracle(engine: &Arc<HexDBEngine>, oracle: &hexdb_core::netwo
     Ok(out)
 }
 
-/// Forward writes to the Overseer when this hex is a replica.
+/// How long a write refused by a slice's fence is held and sent again (a fence lasts a few
+/// seconds; a move that doesn't flip within 60 s is undone).
+const HOLD_FOR_FENCE: Duration = Duration::from_secs(20);
+
+/// A write sending again is safe for when refused untouched: one with an Idempotency-Key, or
+/// one document's write (`POST /{t}`, `PUT`/`PATCH`/`DELETE /{t}/{id}`), which is one commit.
+fn resendable_after_fence(request: &Request) -> bool {
+    let path = request.uri().path();
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let user = |t: &str| !hexdb_core::catalog::is_route_name(t) && !t.starts_with('_');
+    let one_document = match (request.method(), segments.as_slice()) {
+        (&Method::POST, [t]) => user(t),
+        (&Method::PUT | &Method::PATCH | &Method::DELETE, [t, id]) => user(t) && ulid::Ulid::from_string(id).is_ok(),
+        _ => false,
+    };
+    matches!(*request.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE)
+        && (one_document || request.headers().contains_key(crate::handlers::IDEMPOTENCY_KEY_HEADER))
+        && !path.contains("/_files/")
+        && !path.contains("/_uploads/")
+        && !crate::server::is_long_running(path)
+}
+
+/// Forward writes to the Overseer when this hex is a replica. On a split lattice, a write
+/// refused because its slice is fenced for a move is held and routed again until the move
+/// flips (or is undone), instead of failing.
 pub async fn forward_writes(State(engine): State<Arc<HexDBEngine>>, request: Request, next: Next) -> Response {
+    if engine.partition_map().is_single() || !resendable_after_fence(&request) {
+        return route_write(engine, request, next).await;
+    }
+    let (parts, body) = request.into_parts();
+    let bytes: Bytes = match axum::body::to_bytes(body, crate::routes::bulk_body_limit(&engine)).await {
+        Ok(bytes) => bytes,
+        Err(_) => return crate::handlers::ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The request body is too large.").into_response(),
+    };
+    let until = Instant::now() + HOLD_FOR_FENCE;
+    loop {
+        let response = route_write(engine.clone(), Request::from_parts(parts.clone(), Body::from(bytes.clone())), next.clone()).await;
+        if response.status() != StatusCode::SERVICE_UNAVAILABLE || Instant::now() > until {
+            return response;
+        }
+        let (response_parts, response_body) = response.into_parts();
+        let answer = axum::body::to_bytes(response_body, 64 * 1024).await.unwrap_or_default();
+        let fenced = serde_json::from_slice::<serde_json::Value>(&answer).ok().is_some_and(|v| v["error"]["code"] == crate::handlers::SLICE_MOVING_CODE);
+        if !fenced {
+            return Response::from_parts(response_parts, Body::from(answer));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn route_write(engine: Arc<HexDBEngine>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let sent = request.extensions().get::<PartitionEpoch>().copied();
     if let Some(refused) = epoch_mismatch(&engine, sent).await {

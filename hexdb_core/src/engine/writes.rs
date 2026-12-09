@@ -1428,7 +1428,7 @@ impl HexDBEngine {
             // held documents of it before the fence still commits (the fence waits for it).
             if mode == CommitMode::Local {
                 if let Some(fenced) = self.fenced_write(&items) {
-                    return Err(EngineError::PartitionUnavailable(fenced).into());
+                    return Err(EngineError::SliceMoving(fenced).into());
                 }
             }
             // A new partition map is going in (see `set_partition_map`): no user document now.

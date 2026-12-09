@@ -567,10 +567,12 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
     let keyed = || a.request(Method::PATCH, &format!("/orders/{}", target), Some(&json!({ "n": 1 })), &[("idempotency-key", "before-the-move")]);
     assert_eq!(keyed()?.status, 200);
     let state = |server: &TestServer| -> Result<String> { Ok(server.request(Method::GET, "/status/partitions", None, &[])?.body["moves"][0]["state"].as_str().unwrap_or_default().to_string()) };
-    let last_written = std::thread::scope(|scope| -> Result<i64> {
-        // A client patching one document of the slice the whole time (through A).
+    let (last_written, refused) = std::thread::scope(|scope| -> Result<(i64, Vec<String>)> {
+        // A client patching one document of the slice the whole time (through A). The fence
+        // holds its writes; none is refused.
         let writer = scope.spawn(|| {
             let mut last = -1i64;
+            let mut refused = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(90);
             for n in 1000.. {
                 if Instant::now() > deadline || state(&a).is_ok_and(|s| s == "done") {
@@ -579,11 +581,13 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
                 if let Ok(res) = a.request(Method::PATCH, &format!("/orders/{}", target), Some(&json!({ "n": n })), &[]) {
                     if res.status == 200 {
                         last = n;
+                    } else {
+                        refused.push(format!("{} {}", res.status, res.body));
                     }
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            last
+            (last, refused)
         });
         std::thread::sleep(Duration::from_millis(300));
         let res = start(slice, 1)?;
@@ -602,6 +606,7 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
         Ok(writer.join().unwrap())
     })?;
     assert!(last_written >= 1000, "the writer got writes through");
+    assert!(refused.is_empty(), "writes held through the fence: {:?}", refused);
 
     let p = a.request(Method::GET, "/status/partitions", None, &[])?.body;
     assert_eq!(p["partitions"][1]["slices"], json!([slice]), "{}", p);

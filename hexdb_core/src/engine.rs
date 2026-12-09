@@ -138,6 +138,9 @@ pub enum EngineError {
     /// A write for a slice another partition owns, which this hex can't pass on (503);
     /// nothing was written.
     PartitionUnavailable(String),
+    /// A write to a slice fenced for a move (503), refused before anything was written;
+    /// the router holds it and sends it again (see `hexdb_api::forward`).
+    SliceMoving(String),
 }
 
 impl fmt::Display for EngineError {
@@ -169,6 +172,7 @@ impl fmt::Display for EngineError {
             | EngineError::TooMany(m)
             | EngineError::ParentMissing(m)
             | EngineError::PartitionUnavailable(m)
+            | EngineError::SliceMoving(m)
             | EngineError::Unprocessable(m) => f.write_str(m),
         }
     }

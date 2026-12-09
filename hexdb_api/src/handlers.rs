@@ -40,6 +40,8 @@ use ulid::Ulid;
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 /// The error code of a write an Overseer refused, untouched, as it started handing its role over.
 pub const STEPPING_DOWN_CODE: &str = "stepping_down";
+/// The error code of a write refused, untouched, because its slice is fenced for a move.
+pub const SLICE_MOVING_CODE: &str = "slice_moving";
 /// Response header set when a result is replayed from an idempotency record.
 pub const IDEMPOTENT_REPLAYED_HEADER: &str = "idempotent-replayed";
 
@@ -131,6 +133,7 @@ impl From<anyhow::Error> for ApiError {
             Some(EngineError::NoQuorum(m)) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "no_quorum", m.clone()),
             Some(EngineError::Unavailable(m)) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "content_unavailable", m.clone()),
             Some(EngineError::PartitionUnavailable(m)) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "partition_unavailable", m.clone()).with_retry_after(2),
+            Some(EngineError::SliceMoving(m)) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, SLICE_MOVING_CODE, m.clone()).with_retry_after(1),
             Some(EngineError::SteppingDown(m)) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, STEPPING_DOWN_CODE, m.clone()).with_retry_after(2),
             Some(EngineError::QuotaExceeded(m)) => ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded", m.clone()),
             Some(EngineError::ScannerUnavailable(m)) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "scanner_unavailable", m.clone()).with_retry_after(10),
