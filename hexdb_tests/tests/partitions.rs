@@ -625,6 +625,8 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
     let res = a.request(Method::PATCH, &format!("/orders/{}", last), Some(&json!({ "n": 7 })), &[])?;
     assert_eq!(res.status, 200, "{}", res.body);
     assert_eq!(c.request(Method::GET, &format!("/orders/{}", last), None, &[("x-hexdb-partition-local", "1")])?.body["n"], 7);
+    // Asked for its own partition only, A doesn't pass the read on: the document isn't there.
+    assert_eq!(a.request(Method::GET, &format!("/orders/{}", last), None, &[("x-hexdb-partition-local", "1")])?.status, 404);
     Ok(())
 }
 

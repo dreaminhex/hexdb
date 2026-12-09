@@ -547,8 +547,10 @@ pub async fn forward_writes(State(engine): State<Arc<HexDBEngine>>, request: Req
     // A sliced replica only has some of the data: everything that reads it goes to the Overseer.
     // So does a lattice backup sent to a replica that doesn't hold the whole lattice.
     let partial = (!engine.is_writable() && engine.is_partial_replica() && !answers_without_data(&path)) || lattice_backup_elsewhere(&engine, &request);
-    // A write that another partition must run goes to that partition's Overseer.
-    let elsewhere = keyed_transaction_partition(&engine, &request).or_else(|| routed_partition(&engine, request.method(), &path)).or_else(|| split_lattice_backup(&engine, &request)).filter(|p| Some(*p) != engine.my_partition());
+    // A write that another partition must run goes to that partition's Overseer, and so does
+    // one document's read, unless it asks for this hex's partition only.
+    let local_read = matches!(*request.method(), Method::GET | Method::HEAD) && request.headers().contains_key(PARTITION_LOCAL_HEADER);
+    let elsewhere = keyed_transaction_partition(&engine, &request).or_else(|| routed_partition(&engine, request.method(), &path).filter(|_| !local_read)).or_else(|| split_lattice_backup(&engine, &request)).filter(|p| Some(*p) != engine.my_partition());
     // An Overseer handing its role over passes writes on to the next one.
     let writing_here = engine.is_writable() && !hexdb_core::updates::stepping_down();
     let mut request = request;
