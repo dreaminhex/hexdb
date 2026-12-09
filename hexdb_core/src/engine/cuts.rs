@@ -26,6 +26,11 @@ use ulid::Ulid;
 pub const CUTS_TESSELLATION: &str = "_cuts";
 /// A hold ends by itself after this long, so a lost release can't stop decisions for long.
 const HOLD_FOR: Duration = Duration::from_secs(2);
+
+/// Longer than a hold: a recorded cut's positions are all taken less than `HOLD_FOR` apart
+/// (every hold is still in place at its release), so whatever happened this long before a
+/// step in one partition is in every cut that has that step.
+pub(crate) const SETTLE_MS: i64 = HOLD_FOR.as_millis() as i64 + 500;
 /// How long a hold waits for decisions already being recorded.
 const HOLD_WAIT: Duration = Duration::from_secs(1);
 /// Cuts are kept this long (their TTL) when shipping for point-in-time restore is off.

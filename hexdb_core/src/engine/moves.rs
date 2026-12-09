@@ -137,6 +137,9 @@ pub struct SliceMove {
     pub fenced_ms: i64,
     #[serde(default)]
     pub flipped_ms: i64,
+    /// When the destination was first seen caught up with the fence (0 until then).
+    #[serde(default)]
+    pub caught_up_ms: i64,
     /// Why the move was aborted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -665,6 +668,7 @@ impl HexDBEngine {
             updated_ms: 0,
             fenced_ms: 0,
             flipped_ms: 0,
+            caught_up_ms: 0,
             error: None,
             abort_requested: false,
         };
@@ -846,10 +850,26 @@ impl HexDBEngine {
                 }
                 let progress: CopyStatus = serde_json::from_value(net.moves(mv.to, MoveCall::Progress { id: mv.id }).await?)?;
                 if !progress.running {
+                    // A copy that starts again must be complete for a while again before the flip.
+                    if mv.caught_up_ms != 0 {
+                        mv.caught_up_ms = 0;
+                        self.save_move(&mut mv).await?;
+                    }
                     net.moves(mv.to, MoveCall::Copy { mv: mv.clone() }).await?;
                     return Ok(());
                 }
                 if progress.history == mv.source_history && progress.applied >= mv.fence_seq && progress.replicated {
+                    // Flip only once the copy has been complete for longer than a cut's hold:
+                    // a cut takes each partition's position up to a hold apart, so a cut that
+                    // has the flip then has the destination's whole copy too.
+                    if mv.caught_up_ms == 0 {
+                        mv.caught_up_ms = now_ms();
+                        self.save_move(&mut mv).await?;
+                        return Ok(());
+                    }
+                    if now_ms() - mv.caught_up_ms < super::cuts::SETTLE_MS {
+                        return Ok(());
+                    }
                     self.flip_slice(mv.slice, mv.from, mv.to).await?;
                     mv.state = MoveState::Flipped;
                     mv.flipped_ms = now_ms();
