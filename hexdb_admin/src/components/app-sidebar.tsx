@@ -12,6 +12,7 @@ import {
   IconListCheck,
   IconVirus,
   IconBan,
+  IconChecklist,
   IconShieldSearch,
   IconWorld,
   IconTrashX,
@@ -46,6 +47,7 @@ import {
   SidebarSeparator,
 } from "@/components/ui/sidebar"
 import { usePoll } from "@/hooks/use-poll"
+import { api, REVIEWS_CHANGED_EVENT } from "@/lib/api"
 import type { Requirement } from "@/lib/auth"
 import { has, useAuth } from "@/lib/auth"
 import { href, linkHandler } from "@/lib/router"
@@ -76,6 +78,7 @@ const SECTIONS: { label?: string; items: NavItem[] }[] = [
       { title: "Schemas", route: "/schemas", icon: IconFileDescription },
       { title: "Documents", route: "/documents", icon: IconFileCode2 },
       { title: "Files", route: "/files", icon: IconFolders },
+      { title: "Reviews", route: "/reviews", icon: IconChecklist },
       { title: "Deletes", route: "/deletes", icon: IconTrashX },
       { title: "Shared links", route: "/shares", icon: IconLink, requires: "share" },
       { title: "Streams", route: "/streams", icon: IconArrowsSplit },
@@ -136,7 +139,7 @@ function SignedInUser({ active }: { active: boolean }) {
   )
 }
 
-function NavLink({ item, active }: { item: NavItem; active: boolean }) {
+function NavLink({ item, active, count }: { item: NavItem; active: boolean; count?: number }) {
   if (!item.route) {
     return (
       <SidebarMenuButton tooltip={`${item.title} (coming soon)`} aria-disabled className="text-muted-foreground cursor-default hover:bg-transparent">
@@ -153,6 +156,11 @@ function NavLink({ item, active }: { item: NavItem; active: boolean }) {
       <a href={href(item.route)} onClick={linkHandler(item.route)}>
         <item.icon />
         <span>{item.title}</span>
+        {!!count && (
+          <Badge className="ml-auto h-5 min-w-5 justify-center rounded-full px-1.5 text-[10px] tabular-nums" aria-label={`${count} waiting`}>
+            {count}
+          </Badge>
+        )}
       </a>
     </SidebarMenuButton>
   )
@@ -188,6 +196,14 @@ export function AppSidebar({ activeRoute = "/", ...props }: React.ComponentProps
   const visible = (item: NavItem) => !item.requires || has(me, item.requires)
   const sections = SECTIONS.map((section) => ({ ...section, items: section.items.filter(visible) })).filter((s) => s.items.length > 0)
   const footerItems = FOOTER_ITEMS.filter(visible)
+  // Uploads waiting for this user's review: the count on "Reviews".
+  const waiting = usePoll(() => api.approvals({ waiting: true }).then((s) => s.length), 60_000, [me?.login])
+  const refreshWaiting = waiting.refresh
+  React.useEffect(() => {
+    const refresh = () => void refreshWaiting()
+    window.addEventListener(REVIEWS_CHANGED_EVENT, refresh)
+    return () => window.removeEventListener(REVIEWS_CHANGED_EVENT, refresh)
+  }, [refreshWaiting])
   return (
     <Sidebar collapsible="offcanvas" {...props}>
       <SidebarHeader>
@@ -211,7 +227,7 @@ export function AppSidebar({ activeRoute = "/", ...props }: React.ComponentProps
               <SidebarMenu>
                 {section.items.map((item) => (
                   <SidebarMenuItem key={item.title}>
-                    <NavLink item={item} active={item.route === activeRoute} />
+                    <NavLink item={item} active={item.route === activeRoute} count={item.route === "/reviews" ? waiting.data : undefined} />
                   </SidebarMenuItem>
                 ))}
               </SidebarMenu>

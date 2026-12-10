@@ -41,7 +41,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { usePoll } from "@/hooks/use-poll"
-import { api, ApiError, errorMessage, type FileDoc, filePathUrl, fileUrl, type QuotaView, uploadFile } from "@/lib/api"
+import { api, ApiError, errorMessage, type FileDoc, filePathUrl, fileUrl, isSubmission, type QuotaView, REVIEWS_CHANGED_EVENT, uploadFile } from "@/lib/api"
 import { can, has, useAuth } from "@/lib/auth"
 import { formatBytes, formatTimestamp } from "@/lib/format"
 import { setQueryParam, useQueryParam } from "@/lib/router"
@@ -308,6 +308,8 @@ interface UploadItem {
   sent: number
   state: "waiting" | "uploading" | "done" | "failed"
   error?: string
+  /** Held for approval: it goes live once reviewed (the Reviews page). */
+  pending?: boolean
 }
 
 function UploadPanel({ items, onClear }: { items: UploadItem[]; onClear: () => void }) {
@@ -331,7 +333,7 @@ function UploadPanel({ items, onClear }: { items: UploadItem[]; onClear: () => v
               <div className="flex justify-between gap-2">
                 <span className="truncate">{item.file.name}</span>
                 <span className={item.state === "failed" ? "text-destructive" : "text-muted-foreground"}>
-                  {item.state === "failed" ? "failed" : item.state === "done" ? formatBytes(item.file.size) : `${pct}%`}
+                  {item.state === "failed" ? "failed" : item.state === "done" ? (item.pending ? "waiting for review" : formatBytes(item.file.size)) : `${pct}%`}
                 </span>
               </div>
               <div className="bg-muted mt-1 h-1 overflow-hidden rounded">
@@ -1060,12 +1062,13 @@ export function FilesPage() {
         const update = (patch: Partial<UploadItem>) => setUploads((list) => list.map((i) => (i.key === item.key ? { ...i, ...patch } : i)))
         update({ state: "uploading" })
         try {
-          await uploadFile(tess, item.folder, item.file, (sent) => update({ sent }))
-          update({ state: "done", sent: item.file.size })
+          const result = await uploadFile(tess, item.folder, item.file, (sent) => update({ sent }))
+          update({ state: "done", sent: item.file.size, pending: isSubmission(result) })
         } catch (e) {
           update({ state: "failed", error: errorMessage(e) })
         }
       }
+      if (added.length) window.dispatchEvent(new Event(REVIEWS_CHANGED_EVENT))
       await listing.refresh()
     })()
   }

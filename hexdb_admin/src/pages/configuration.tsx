@@ -17,6 +17,7 @@ import { formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { AuditArchiveCard } from "@/components/audit-archive-card"
 import { DigestCard } from "@/components/digest-card"
+import { ApprovalsCard } from "@/components/approvals-card"
 
 const PROVIDER_LABELS: Record<string, string> = {
   none: "None (AI features off)",
@@ -491,6 +492,7 @@ const GROUPS: { id: string; title: string; description: string; prefixes: string
 const CARDS: { id: string; title: string; prefixes: string[]; words: string }[] = [
   { id: "archive", title: "Audit archive", prefixes: ["security.audit_archive."], words: "audit archive object lock s3 bucket aws backblaze wasabi security.audit_archive" },
   { id: "digest", title: "Daily digest", prefixes: ["security.digest."], words: "daily digest email summary recipients security.digest" },
+  { id: "approvals", title: "File approvals", prefixes: [], words: "file approvals reviews reviewers uploads approve decline files" },
 ]
 
 /** The lattice configuration: settings shared by every hex, searchable and grouped. */
@@ -673,6 +675,11 @@ export function ConfigurationPage() {
       {cardShown("digest") && (
         <div id="config-digest" className="scroll-mt-20">
           <DigestCard readOnly={readOnly} />
+        </div>
+      )}
+      {cardShown("approvals") && !readOnly && (
+        <div id="config-approvals" className="scroll-mt-20">
+          <ApprovalsCard readOnly={readOnly} />
         </div>
       )}
       {!term && <AiCard refreshKey={historyKey} readOnly={readOnly} />}

@@ -1059,11 +1059,79 @@ function putWithProgress(url: string, method: string, body: Blob, onProgress: (s
  * Upload one file to `folder` (e.g. "/photos/2024/"). Small files go in one
  * request; large ones in resumable parts. `onProgress` gets bytes sent.
  */
-export async function uploadFile(tess: string, folder: string, file: File, onProgress: (sent: number) => void): Promise<FileDoc> {
+// ---------------------------------------------------------------------------
+// File approvals (/approvals)
+// ---------------------------------------------------------------------------
+
+export type SubmissionStatus = "pending" | "approved" | "declined" | "withdrawn" | "rolled_back"
+
+export interface ApprovalThread {
+  id: string
+  by: string
+  at: string
+  body: string
+  resolved: boolean
+  resolved_by?: string | null
+  resolved_at?: string | null
+  replies: { by: string; at: string; body: string }[]
+}
+
+/** An upload waiting for approval, or one that was decided. */
+export interface Submission {
+  id: string
+  status: SubmissionStatus
+  tessellation: string
+  path: string
+  name: string
+  /** The live file it would change (or the ID reserved for a new one). */
+  file_id: string
+  /** The version it would replace (null: a new file). */
+  base_version: number | null
+  live_version?: number
+  size: number
+  content_type: string
+  sha256: string
+  scan?: ScanReport | null
+  uploaded_at: string
+  uploaded_by: string
+  reviewers: { login: string; email: string }[]
+  required: number
+  decisions: { by: string; decision: "approve" | "decline"; at: string; note?: string | null }[]
+  threads: ApprovalThread[]
+  approvals: number
+  open_threads: number
+  /** Why a pending submission isn't live yet. */
+  waiting_on?: string | null
+  decided_at?: string
+  withdrawn_by?: string
+  rolled_back_by?: string
+  rolled_back_at?: string
+}
+
+export interface ApprovalRules {
+  default: { reviewers: string[]; required: number }
+  tessellations: Record<string, { enabled: boolean; reviewers?: string[]; required?: number }>
+}
+
+/** True for an upload's answer that is a submission (202: held for approval). */
+export function isSubmission(value: unknown): value is Submission {
+  const v = value as Partial<Submission> | null
+  return !!v && typeof v === "object" && Array.isArray(v.reviewers) && typeof v.required === "number" && typeof v.status === "string"
+}
+
+/** A submission's content (its participants only). */
+export function submissionContentUrl(id: string, download = false): string {
+  return `/approvals/${enc(id)}/content${download ? "?download=true" : ""}`
+}
+
+/** Announced after a review action, so the navigation's count refreshes. */
+export const REVIEWS_CHANGED_EVENT = "hexdb:reviews-changed"
+
+export async function uploadFile(tess: string, folder: string, file: File, onProgress: (sent: number) => void): Promise<FileDoc | Submission> {
   const modified = new Date(file.lastModified || Date.now()).toISOString()
   if (file.size < RESUMABLE_FROM) {
     const url = `/${enc(tess)}/_files/${filePathUrl(folder, file.name)}?modified=${enc(modified)}`
-    return (await putWithProgress(url, "PUT", file, onProgress, file.type ? { "Content-Type": file.type } : {})) as FileDoc
+    return (await putWithProgress(url, "PUT", file, onProgress, file.type ? { "Content-Type": file.type } : {})) as FileDoc | Submission
   }
   const session = await request<UploadSession>("POST", `/${enc(tess)}/_uploads`, {
     path: `${folder}${file.name}`,
@@ -1089,7 +1157,7 @@ export async function uploadFile(tess: string, folder: string, file: File, onPro
     }
     offset = end
   }
-  return request<FileDoc>("POST", `/${enc(tess)}/_uploads/${enc(session.id)}/complete`)
+  return request<FileDoc | Submission>("POST", `/${enc(tess)}/_uploads/${enc(session.id)}/complete`)
 }
 
 export interface RoleGrant {
@@ -1415,6 +1483,24 @@ export const api = {
   releaseQuarantined: (id: string) => request<{ document: Record<string, unknown>; created: boolean }>("POST", `/quarantine/${encodeURIComponent(id)}/release`),
   deleteQuarantined: (id: string) => request<void>("DELETE", `/quarantine/${encodeURIComponent(id)}`),
   rescan: () => request<{ rescan: string }>("POST", "/quarantine/rescan"),
+  approvals: (filter: { status?: SubmissionStatus; tessellation?: string; waiting?: boolean } = {}) => {
+    const q = new URLSearchParams()
+    if (filter.status) q.set("status", filter.status)
+    if (filter.tessellation) q.set("tessellation", filter.tessellation)
+    if (filter.waiting) q.set("waiting", "true")
+    const query = q.toString()
+    return request<{ submissions: Submission[] }>("GET", `/approvals${query ? `?${query}` : ""}`).then((r) => r.submissions)
+  },
+  approval: (id: string) => request<Submission>("GET", `/approvals/${enc(id)}`),
+  approvalRules: () => request<{ rules: ApprovalRules; email: boolean }>("GET", "/approvals/rules"),
+  saveApprovalRules: (rules: ApprovalRules) => request<{ rules: ApprovalRules; email: boolean }>("PUT", "/approvals/rules", rules),
+  decideSubmission: (id: string, approve: boolean, note?: string) =>
+    request<Submission>("POST", `/approvals/${enc(id)}/${approve ? "approve" : "decline"}`, note ? { note } : {}),
+  withdrawSubmission: (id: string) => request<Submission>("POST", `/approvals/${enc(id)}/withdraw`),
+  setSubmissionReviewers: (id: string, reviewers: string[]) => request<Submission>("PUT", `/approvals/${enc(id)}/reviewers`, { reviewers }),
+  commentOnSubmission: (id: string, body: string, thread?: string) => request<Submission>("POST", `/approvals/${enc(id)}/comments`, thread ? { body, thread } : { body }),
+  resolveThread: (id: string, thread: string, resolved: boolean) => request<Submission>("POST", `/approvals/${enc(id)}/threads/${enc(thread)}/${resolved ? "resolve" : "reopen"}`),
+  rollbackSubmission: (id: string) => request<Submission>("POST", `/approvals/${enc(id)}/rollback`),
   chat: (question: string, history: { role: "user" | "assistant"; content: string }[]) => request<ChatAnswer>("POST", "/ai/chat", { question, history }),
   chatStream: streamChat,
   /** `newPassword`: when the password works once, the one replacing it. */

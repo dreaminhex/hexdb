@@ -37,6 +37,7 @@ const QueuesPage = lazy(() => import("@/pages/queues").then((m) => ({ default: m
 const SchemasPage = lazy(() => import("@/pages/schemas").then((m) => ({ default: m.SchemasPage })))
 const StreamsPage = lazy(() => import("@/pages/streams").then((m) => ({ default: m.StreamsPage })))
 const FunctionsPage = lazy(() => import("@/pages/functions").then((m) => ({ default: m.FunctionsPage })))
+const ReviewsPage = lazy(() => import("@/pages/reviews").then((m) => ({ default: m.ReviewsPage })))
 const FilesPage = lazy(() => import("@/pages/files").then((m) => ({ default: m.FilesPage })))
 
 interface Page {
@@ -55,6 +56,7 @@ const PAGES: Record<string, Page> = {
   "/schemas": { title: "Schemas", element: SchemasPage },
   "/documents": { title: "Documents", element: DocumentsPage },
   "/files": { title: "Files", element: FilesPage },
+  "/reviews": { title: "Reviews", element: ReviewsPage },
   "/deletes": { title: "Deletes", element: DeletesPage },
   "/shares": { title: "Shared links", element: SharesPage, requires: "share" },
   "/streams": { title: "Streams", element: StreamsPage },
