@@ -259,7 +259,7 @@ def build():
         op["responses"] = responses
         paths.setdefault(path, {})[method] = op
     return {
-        "openapi": "3.1.1",
+        "openapi": "3.1.0",
         "info": {
             "title": "HexDB REST API",
             "version": "3.1.1",
