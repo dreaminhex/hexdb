@@ -14,6 +14,7 @@ import { usePoll } from "@/hooks/use-poll"
 import { api, errorMessage, REVIEWS_CHANGED_EVENT, submissionContentUrl, type Submission, type SubmissionStatus } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { formatBytes, formatTimestamp } from "@/lib/format"
+import { setQueryParam, useQueryParam } from "@/lib/router"
 import { cn } from "@/lib/utils"
 
 type View = "waiting" | "pending" | "all"
@@ -43,9 +44,23 @@ function changed() {
 
 /** Uploads held for approval: those waiting for you, and every submission you take part in. */
 export function ReviewsPage() {
-  const [view, setView] = useState<View>("waiting")
+  const { me } = useAuth()
+  // ?id= opens one submission (the header's review bell links here).
+  const idParam = useQueryParam("id")
+  // Administrators see every pending upload first; reviewers, the ones waiting for them.
+  const [view, setView] = useState<View>(idParam ? "all" : me?.is_admin ? "pending" : "waiting")
   const list = usePoll(() => api.approvals(view === "waiting" ? { waiting: true } : view === "pending" ? { status: "pending" } : {}), 30_000, [view])
-  const [openId, setOpenId] = useState<string | null>(null)
+  const [openId, setOpenIdState] = useState<string | null>(idParam)
+  useEffect(() => {
+    if (idParam) {
+      setView("all")
+      setOpenIdState(idParam)
+    }
+  }, [idParam])
+  const setOpenId = (id: string | null) => {
+    setOpenIdState(id)
+    if (!id && idParam) setQueryParam("id", null)
+  }
   const open = list.data?.find((s) => s.id === openId) ?? null
 
   return (

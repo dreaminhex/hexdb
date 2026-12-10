@@ -824,6 +824,9 @@ fn approvals_hold_uploads_until_reviewed() -> Result<()> {
     let bad = json!({ "default": { "reviewers": ["nobody@example.com"] } });
     assert_eq!(server.request(Method::PUT, "/approvals/rules", Some(&bad), &[])?.status, StatusCode::BAD_REQUEST);
     assert_eq!(server.request_as(Some(&bob), Method::GET, "/approvals/rules", None, &[])?.status, StatusCode::FORBIDDEN);
+    // The tessellation says uploads there wait for review.
+    let tess = server.request(Method::GET, "/tessellations/media", None, &[])?;
+    assert_eq!(tess.body["approvals"], json!({ "enabled": true, "required": 2, "reviewers": 2 }), "{}", tess.body);
 
     // The upload waits as a submission, outside the tessellation.
     let res = server.send_bytes(Method::PUT, "/media/_files/docs/a.txt", b"one".to_vec(), &[])?;

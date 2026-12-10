@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import {
   IconArrowBackUp,
+  IconChecklist,
   IconDownload,
   IconLink,
   IconFile,
@@ -44,7 +45,7 @@ import { usePoll } from "@/hooks/use-poll"
 import { api, ApiError, errorMessage, type FileDoc, filePathUrl, fileUrl, isSubmission, type QuotaView, REVIEWS_CHANGED_EVENT, uploadFile } from "@/lib/api"
 import { can, has, useAuth } from "@/lib/auth"
 import { formatBytes, formatTimestamp } from "@/lib/format"
-import { setQueryParam, useQueryParam } from "@/lib/router"
+import { href, linkHandler, setQueryParam, useQueryParam } from "@/lib/router"
 import { cn } from "@/lib/utils"
 
 /** Fields the listing needs (meta.text can be large). */
@@ -1009,6 +1010,24 @@ export function FilesPage() {
   }, [searchText])
 
   const quota = usePoll(api.quota, 30_000)
+  // Uploads here wait for review: say so before anyone uploads, with the queue.
+  const review = usePoll(
+    async () => {
+      if (!tess) return undefined
+      const info = await api.tessellation(tess)
+      if (!info.approvals?.enabled) return undefined
+      const pending = await api.approvals({ status: "pending", tessellation: tess })
+      return { required: info.approvals.required, pending: pending.length }
+    },
+    30_000,
+    [tess],
+  )
+  const refreshReview = review.refresh
+  useEffect(() => {
+    const refresh = () => void refreshReview()
+    window.addEventListener(REVIEWS_CHANGED_EVENT, refresh)
+    return () => window.removeEventListener(REVIEWS_CHANGED_EVENT, refresh)
+  }, [refreshReview])
   const listing = usePoll(
     async () => {
       if (!tess) return undefined
@@ -1313,6 +1332,23 @@ export function FilesPage() {
             {listing.error && <span className="text-destructive ml-3">{listing.error.message}</span>}
           </div>
 
+          {review.data && (
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm">
+              <IconChecklist className="size-5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="flex-1">
+                <span className="font-medium">File approvals are on.</span> New uploads and new versions here wait for{" "}
+                {review.data.required === 1 ? "a reviewer's approval" : `${review.data.required} reviewers' approval`} before anyone else can see them.
+                {review.data.pending > 0 && (
+                  <span className="font-medium"> {review.data.pending} waiting for review.</span>
+                )}
+              </span>
+              <Button asChild size="sm" variant="outline">
+                <a href={href("/reviews")} onClick={linkHandler("/reviews")}>
+                  Open review queue
+                </a>
+              </Button>
+            </div>
+          )}
           {quota.data && (quota.data.limit_bytes !== null || quota.data.limit_files !== null) && (
             <QuotaBar quota={quota.data} />
           )}

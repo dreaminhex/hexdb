@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import { SidebarTrigger } from "@/components/ui/sidebar"
+import { ReviewBell } from "@/components/review-bell"
 import { ThemeToggle } from "@/components/theme-toggle"
 
 export function SiteHeader({ title = "Overview", actions }: { title?: string; actions?: React.ReactNode }) {
@@ -17,6 +18,7 @@ export function SiteHeader({ title = "Overview", actions }: { title?: string; ac
               GitHub
             </a>
           </Button>
+          <ReviewBell />
           <ThemeToggle />
         </div>
       </div>

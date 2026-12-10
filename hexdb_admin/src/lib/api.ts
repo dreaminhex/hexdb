@@ -481,6 +481,8 @@ export interface Tessellation {
   links?: { field: string; tessellation: string; on_delete: OnDelete }[]
   /** GET /tessellations/{name}: the links pointing at it. */
   children?: { tessellation: string; field: string; on_delete: OnDelete }[]
+  /** GET /tessellations/{name}: present when uploads here wait for review. */
+  approvals?: { enabled: boolean; required: number; reviewers: number }
 }
 
 /** An AI review of the audit trail (GET /security/reviews). */

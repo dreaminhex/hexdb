@@ -47,7 +47,7 @@ import {
   SidebarSeparator,
 } from "@/components/ui/sidebar"
 import { usePoll } from "@/hooks/use-poll"
-import { api, REVIEWS_CHANGED_EVENT } from "@/lib/api"
+import { useReviewQueue } from "@/hooks/use-review-queue"
 import type { Requirement } from "@/lib/auth"
 import { has, useAuth } from "@/lib/auth"
 import { href, linkHandler } from "@/lib/router"
@@ -196,14 +196,8 @@ export function AppSidebar({ activeRoute = "/", ...props }: React.ComponentProps
   const visible = (item: NavItem) => !item.requires || has(me, item.requires)
   const sections = SECTIONS.map((section) => ({ ...section, items: section.items.filter(visible) })).filter((s) => s.items.length > 0)
   const footerItems = FOOTER_ITEMS.filter(visible)
-  // Uploads waiting for this user's review: the count on "Reviews".
-  const waiting = usePoll(() => api.approvals({ waiting: true }).then((s) => s.length), 60_000, [me?.login])
-  const refreshWaiting = waiting.refresh
-  React.useEffect(() => {
-    const refresh = () => void refreshWaiting()
-    window.addEventListener(REVIEWS_CHANGED_EVENT, refresh)
-    return () => window.removeEventListener(REVIEWS_CHANGED_EVENT, refresh)
-  }, [refreshWaiting])
+  // Uploads waiting for review (administrators: all pending): the count on "Reviews".
+  const queue = useReviewQueue()
   return (
     <Sidebar collapsible="offcanvas" {...props}>
       <SidebarHeader>
@@ -227,7 +221,7 @@ export function AppSidebar({ activeRoute = "/", ...props }: React.ComponentProps
               <SidebarMenu>
                 {section.items.map((item) => (
                   <SidebarMenuItem key={item.title}>
-                    <NavLink item={item} active={item.route === activeRoute} count={item.route === "/reviews" ? waiting.data : undefined} />
+                    <NavLink item={item} active={item.route === activeRoute} count={item.route === "/reviews" ? queue?.count : undefined} />
                   </SidebarMenuItem>
                 ))}
               </SidebarMenu>

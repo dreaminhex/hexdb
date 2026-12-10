@@ -1285,6 +1285,10 @@ pub async fn get_tessellation(Path(name): Path<String>, State(engine): Engine, A
         let usage = engine.tessellation_usage(&name).await?;
         body["quota_used"] = json!({ "bytes": usage.bytes, "files": usage.files });
     }
+    // Whether uploads here wait for review, so clients can say so up front.
+    if let Some(rule) = engine.approval_rule(&name).await? {
+        body["approvals"] = json!({ "enabled": true, "required": rule.required, "reviewers": rule.reviewers.len() });
+    }
     // Counted as the caller sees it (a role's row filter narrows it).
     body["document_count"] = json!(engine.count_matching(&name, &hexdb_core::filter::Filter::all()).await?);
     Ok(Json(body).into_response())
