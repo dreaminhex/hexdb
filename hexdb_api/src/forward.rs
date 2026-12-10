@@ -118,6 +118,16 @@ fn routed_partition(engine: &HexDBEngine, method: &Method, path: &str) -> Option
     }
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let first = segments.first().copied().unwrap_or_default();
+    // A submission's requests (reads too: its content streams from there) run in the
+    // partition of its slice, which is its file's; the rules are partition 0's; the list
+    // is every partition's (`fan_out_read`).
+    if first == "approvals" {
+        return match segments.get(1).copied() {
+            Some("rules") => Some(0),
+            Some(id) => ulid::Ulid::from_string(id).ok().map(|id| map.partition_of(hexdb_core::files::APPROVALS_TESSELLATION, id)),
+            None => None,
+        };
+    }
     // One document's read goes to the partition that holds it.
     if matches!(*method, Method::GET | Method::HEAD) && segments.len() == 2 && !hexdb_core::catalog::is_route_name(first) && !first.starts_with('_') {
         return ulid::Ulid::from_string(segments[1]).ok().map(|id| map.partition_of(first, id));
@@ -879,6 +889,10 @@ async fn fan_out_read(engine: &Arc<HexDBEngine>, request: Request, next: &Next) 
         let (parts, _) = request.into_parts();
         return Ok(merged_changes(engine, parts, next).await);
     }
+    if *request.method() == Method::GET && path == "/approvals" {
+        let (parts, _) = request.into_parts();
+        return Ok(merged_approvals(engine, parts, next).await);
+    }
     if *request.method() == Method::GET && (path == "/changes/stream" || path == "/changes/ws") {
         return Ok(*not_across_partitions("A live change stream (Server-Sent Events or WebSocket)"));
     }
@@ -1117,6 +1131,46 @@ async fn merged_changes(engine: &Arc<HexDBEngine>, parts: axum::http::request::P
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// `GET /approvals` on a partitioned lattice: each partition's submissions (a submission
+/// is in its file's partition), merged newest first. The read fails rather than leave a
+/// partition out.
+async fn merged_approvals(engine: &Arc<HexDBEngine>, parts: axum::http::request::Parts, next: &Next) -> Response {
+    let path = match parts.uri.query() {
+        Some(query) => format!("/approvals?{}", query),
+        None => "/approvals".to_string(),
+    };
+    let mine = engine.my_partition().filter(|_| engine.is_writable() && engine.rebuilding().is_none());
+    let mut submissions: Vec<serde_json::Value> = Vec::new();
+    for partition in engine.partition_map().partitions.iter().map(|p| p.id) {
+        let (status, body) = if Some(partition) == mine {
+            let mut local = parts.clone();
+            local.uri = path.parse().unwrap_or_default();
+            local.headers.insert(HeaderName::from_static(PARTITION_LOCAL_HEADER), HeaderValue::from_static("1"));
+            let response = next.clone().run(Request::from_parts(local, Body::empty())).await;
+            let status = response.status();
+            match axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024).await {
+                Ok(body) => (status, body),
+                Err(_) => return *bad_partition_answer(partition),
+            }
+        } else {
+            match ask_partition(engine, partition, &parts, &Method::GET, &path, &Bytes::new()).await {
+                Ok(answer) => answer,
+                Err(response) => return *response,
+            }
+        };
+        if !status.is_success() {
+            return (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+        }
+        match serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|a| a["submissions"].as_array().cloned()) {
+            Some(list) => submissions.extend(list),
+            None => return *bad_partition_answer(partition),
+        }
+    }
+    // IDs are ULIDs: newest first is the IDs' order, reversed.
+    submissions.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+    axum::Json(serde_json::json!({ "submissions": submissions })).into_response()
 }
 
 #[cfg(test)]

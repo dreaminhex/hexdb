@@ -233,6 +233,21 @@ fn view(doc: &Document) -> Value {
     Value::Object(out)
 }
 
+/// What happened to a submission, for the emails it sends ([`HexDBEngine::notify_approval`]).
+#[derive(Debug, Clone)]
+pub enum ApprovalEvent {
+    /// To its reviewers (not its uploader).
+    Submitted,
+    /// It went live: to its uploader.
+    Approved,
+    /// To its uploader.
+    Declined,
+    /// To its uploader.
+    RolledBack,
+    /// A new comment (`body`): to the other participants.
+    Comment { body: String },
+}
+
 /// The caller's part in a submission.
 struct Part {
     admin: bool,
@@ -749,6 +764,86 @@ impl HexDBEngine {
         }
         self.audit(&principal.login, "file.rolled_back", &target, json!({ "tessellation": tess, "submission": id, "id": file_id })).await;
         self.submission(id).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Notifications
+    // -----------------------------------------------------------------------
+
+    /// Email the people `event` concerns about `submission` (as the API shows it),
+    /// one message each; `by` (who acted) gets none. Best effort: without outbound
+    /// email set up nothing is sent, and a failure is logged. The Reviews page
+    /// lists submissions either way.
+    pub async fn notify_approval(&self, event: ApprovalEvent, submission: &Value, by: &str) {
+        if !crate::email::configured(self) {
+            return;
+        }
+        let users = match crate::users::list_users(self).await {
+            Ok(users) => users,
+            Err(e) => {
+                tracing::warn!("⚠️ Approval email not sent: the users couldn't be read: {:#}", e);
+                return;
+            }
+        };
+        let email_of = |login: &str| users.iter().find(|u| u.login == login).map(|u| u.email_address.clone()).filter(|e| !e.is_empty());
+        let get = |key: &str| submission.get(key).and_then(Value::as_str).unwrap_or_default();
+        let uploader = get("uploaded_by");
+        let file = format!("{}{}", get("path"), get("name"));
+        let tess = get("tessellation");
+        let reviewers: Vec<String> = submission.get("reviewers").and_then(Value::as_array).into_iter().flatten().filter_map(|r| r.get("login").and_then(Value::as_str)).map(String::from).collect();
+        let notes = || {
+            let decisions = submission.get("decisions").and_then(Value::as_array).cloned().unwrap_or_default();
+            decisions
+                .iter()
+                .filter_map(|d| Some(format!("{} ({}): {}", d.get("by")?.as_str()?, d.get("decision")?.as_str()?, d.get("note")?.as_str()?)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let (logins, subject, text): (Vec<String>, String, String) = match &event {
+            ApprovalEvent::Submitted => (
+                reviewers.iter().filter(|r| r.as_str() != uploader).cloned().collect(),
+                format!("Review needed: {}", file),
+                format!(
+                    "{} uploaded {} to '{}'. It needs {} approval(s) before it goes live.\n\nOpen Reviews in the HexDB admin UI to approve or decline it.",
+                    uploader,
+                    file,
+                    tess,
+                    submission.get("required").and_then(Value::as_u64).unwrap_or(1)
+                ),
+            ),
+            ApprovalEvent::Approved => (vec![uploader.to_string()], format!("Approved: {}", file), format!("{} in '{}' was approved and is live now.", file, tess)),
+            ApprovalEvent::Declined => {
+                let notes = notes();
+                let notes = if notes.is_empty() { String::new() } else { format!("\n\n{}", notes) };
+                (
+                    vec![uploader.to_string()],
+                    format!("Declined: {}", file),
+                    format!("{} declined {} in '{}'. It didn't go live; upload a corrected file to submit it again.{}", by, file, tess, notes),
+                )
+            }
+            ApprovalEvent::RolledBack => (
+                vec![uploader.to_string()],
+                format!("Rolled back: {}", file),
+                format!("{} rolled back your approved upload of {} in '{}'. The version before it is live again (a new file went to the trash).", by, file, tess),
+            ),
+            ApprovalEvent::Comment { body } => {
+                let mut logins: Vec<String> = reviewers.clone();
+                logins.push(uploader.to_string());
+                for thread in submission.get("threads").and_then(Value::as_array).into_iter().flatten() {
+                    logins.extend(thread.get("by").and_then(Value::as_str).map(String::from));
+                    logins.extend(thread.get("replies").and_then(Value::as_array).into_iter().flatten().filter_map(|r| r.get("by").and_then(Value::as_str)).map(String::from));
+                }
+                (logins, format!("New comment: {}", file), format!("{} commented on the submission of {} in '{}':\n\n{}", by, file, tess, body))
+            }
+        };
+        let mut to: Vec<String> = logins.iter().filter(|l| l.as_str() != by).filter_map(|l| email_of(l)).collect();
+        to.sort_unstable_by_key(|e| e.to_ascii_lowercase());
+        to.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        for address in to {
+            if let Err(e) = crate::email::send(self, std::slice::from_ref(&address), &subject, &text).await {
+                tracing::warn!("⚠️ Approval email to {} not sent: {:#}", address, e);
+            }
+        }
     }
 }
 

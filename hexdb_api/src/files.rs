@@ -121,6 +121,9 @@ pub async fn complete_upload(Path((tess, id)): Path<(String, String)>, State(eng
     principal.require(Permission::Upload, &tess)?;
     user_tessellation(&engine, &tess)?;
     let result = engine.complete_upload(&tess, &id).await?;
+    if result.pending {
+        return crate::approvals::submitted(engine, &result.document, &principal.login).await;
+    }
     let status = if result.created { StatusCode::CREATED } else { StatusCode::OK };
     let doc_id = result.document.id;
     let mut response = respond(status, result.document.to_api_json(), false);
@@ -194,6 +197,9 @@ pub async fn upload(
         created_at: params.created.as_deref().map(|t| parse_time(t, "created")).transpose()?,
     };
     let result = engine.store_file(&tess, &path, options, body.into_data_stream()).await?;
+    if result.pending {
+        return crate::approvals::submitted(engine, &result.document, &principal.login).await;
+    }
     let status = if result.created { StatusCode::CREATED } else { StatusCode::OK };
     let id = result.document.id;
     let mut response = respond(status, result.document.to_api_json(), false);
@@ -283,6 +289,11 @@ fn parse_range(header: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u
 
 pub(crate) async fn serve(engine: Arc<HexDBEngine>, tess: &str, id: &str, params: ContentParams, method: &Method, headers: &HeaderMap) -> ApiResult {
     let content = engine.file_content(tess, id, params.version).await?;
+    send_content(engine, content, params.download, method, headers)
+}
+
+/// Stream `content` (Range, ETag, If-None-Match, If-Range). `download`: always as an attachment.
+pub(crate) fn send_content(engine: Arc<HexDBEngine>, content: hexdb_core::engine::FileContent, download: bool, method: &Method, headers: &HeaderMap) -> ApiResult {
     let etag = format!("\"{}\"", content.sha256);
     let mut response_headers = HeaderMap::new();
     let set = |h: &mut HeaderMap, name: header::HeaderName, value: String| {
@@ -294,7 +305,7 @@ pub(crate) async fn serve(engine: Arc<HexDBEngine>, tess: &str, id: &str, params
     set(&mut response_headers, header::ACCEPT_RANGES, "bytes".into());
     set(&mut response_headers, header::CACHE_CONTROL, "private, no-cache".into());
     set(&mut response_headers, header::CONTENT_TYPE, content.content_type.clone());
-    let kind = if !params.download && shown_inline(&content.content_type) { "inline" } else { "attachment" };
+    let kind = if !download && shown_inline(&content.content_type) { "inline" } else { "attachment" };
     set(&mut response_headers, header::CONTENT_DISPOSITION, disposition(kind, &content.name));
     if let Some(modified) = content.modified_at.as_deref().and_then(hexdb_core::clock::parse_rfc3339) {
         set(&mut response_headers, header::LAST_MODIFIED, hexdb_core::clock::format(modified, "%a, %d %b %Y %H:%M:%S GMT"));

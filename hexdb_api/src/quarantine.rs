@@ -25,6 +25,9 @@ pub async fn list(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
 pub async fn release(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_admin()?;
     let result = engine.release_quarantined(&id, &principal.login).await?;
+    if result.pending {
+        return crate::approvals::submitted(engine, &result.document, &principal.login).await;
+    }
     Ok(Json(json!({ "document": result.document.to_api_json(), "created": result.created })).into_response())
 }
 

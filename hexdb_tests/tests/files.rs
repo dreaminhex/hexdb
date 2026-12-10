@@ -808,3 +808,59 @@ fn ocr_and_ffmpeg_thumbnails_when_installed() -> Result<()> {
     }
     Ok(())
 }
+
+/// File approvals over the API: an upload answers 202 and stays out of its
+/// tessellation; only participants see the submission and its content; it goes live
+/// after its approvals and once its threads are resolved; a rollback undoes it.
+#[test]
+fn approvals_hold_uploads_until_reviewed() -> Result<()> {
+    let server = files_server()?;
+    let reader = json!([{ "name": "reader", "tessellations": ["*"] }]);
+    let (bob, cy, dan) = (server.user_with_roles("bob", reader.clone())?, server.user_with_roles("cy", reader.clone())?, server.user_with_roles("dan", reader)?);
+    let rules = json!({ "default": { "reviewers": ["BOB@example.com", "cy@example.com"], "required": 2 }, "tessellations": { "media": { "enabled": true } } });
+    let res = server.request(Method::PUT, "/approvals/rules", Some(&rules), &[])?;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["rules"]["default"]["reviewers"], json!(["bob@example.com", "cy@example.com"]));
+    let bad = json!({ "default": { "reviewers": ["nobody@example.com"] } });
+    assert_eq!(server.request(Method::PUT, "/approvals/rules", Some(&bad), &[])?.status, StatusCode::BAD_REQUEST);
+    assert_eq!(server.request_as(Some(&bob), Method::GET, "/approvals/rules", None, &[])?.status, StatusCode::FORBIDDEN);
+
+    // The upload waits as a submission, outside the tessellation.
+    let res = server.send_bytes(Method::PUT, "/media/_files/docs/a.txt", b"one".to_vec(), &[])?;
+    assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.body);
+    assert_eq!(res.body["status"], "pending");
+    assert!(res.body.get("content").is_none(), "{}", res.body);
+    let id = res.body["id"].as_str().unwrap().to_string();
+    assert_eq!(res.headers.get("location").and_then(|v| v.to_str().ok()), Some(format!("/approvals/{}", id).as_str()));
+    assert_eq!(server.get_bytes("/media/_files/docs/a.txt", &[])?.0, StatusCode::NOT_FOUND);
+    assert_eq!(server.count("media")?, 0);
+
+    // Participants only.
+    let waiting = server.request_as(Some(&bob), Method::GET, "/approvals?waiting=true", None, &[])?;
+    assert_eq!(waiting.body["submissions"].as_array().map(Vec::len), Some(1), "{}", waiting.body);
+    assert_eq!(server.request_as(Some(&dan), Method::GET, &format!("/approvals/{}", id), None, &[])?.status, StatusCode::NOT_FOUND);
+    assert_eq!(server.get_bytes_as(Some(&dan), &format!("/approvals/{}/content", id), &[])?.0, StatusCode::NOT_FOUND);
+    let (status, _, bytes) = server.get_bytes_as(Some(&bob), &format!("/approvals/{}/content", id), &[])?;
+    assert_eq!((status, bytes.as_slice()), (StatusCode::OK, b"one".as_slice()));
+
+    // The uploader can't approve; an open thread holds it back after two approvals.
+    assert_eq!(server.request(Method::POST, &format!("/approvals/{}/approve", id), None, &[])?.status, StatusCode::FORBIDDEN);
+    let res = server.request_as(Some(&bob), Method::POST, &format!("/approvals/{}/comments", id), Some(&json!({ "body": "Right folder?" })), &[])?;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.body);
+    let thread = res.body["threads"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(server.request_as(Some(&bob), Method::POST, &format!("/approvals/{}/approve", id), None, &[])?.status, StatusCode::OK);
+    let res = server.request_as(Some(&cy), Method::POST, &format!("/approvals/{}/approve", id), Some(&json!({ "note": "fine" })), &[])?;
+    assert_eq!((res.body["status"].as_str(), res.body["approvals"].as_u64()), (Some("pending"), Some(2)), "{}", res.body);
+    assert!(res.body["waiting_on"].as_str().unwrap_or("").contains("thread"), "{}", res.body);
+    assert_eq!(server.get_bytes("/media/_files/docs/a.txt", &[])?.0, StatusCode::NOT_FOUND);
+    let res = server.request(Method::POST, &format!("/approvals/{}/threads/{}/resolve", id, thread), None, &[])?;
+    assert_eq!(res.body["status"], "approved", "{}", res.body);
+    let (status, _, bytes) = server.get_bytes("/media/_files/docs/a.txt", &[])?;
+    assert_eq!((status, bytes.as_slice()), (StatusCode::OK, b"one".as_slice()));
+
+    // A reviewer rolls the new file back: it goes to the trash.
+    let res = server.request_as(Some(&cy), Method::POST, &format!("/approvals/{}/rollback", id), None, &[])?;
+    assert_eq!(res.body["status"], "rolled_back", "{}", res.body);
+    assert_eq!(server.get_bytes("/media/_files/docs/a.txt", &[])?.0, StatusCode::NOT_FOUND);
+    Ok(())
+}

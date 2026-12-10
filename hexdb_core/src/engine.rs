@@ -47,6 +47,7 @@ pub use backup::BackupScope;
 pub mod deletes;
 mod files;
 pub use files::{ai_files::AiTask, spawn_rescan_task, ExtractQueue, FileContent, FileSync, UploadOptions, UploadResult};
+pub use files::approvals::{ApprovalEvent, ApprovalRules, RuleDefaults, TessRule};
 mod indexing;
 mod reads;
 mod history;
