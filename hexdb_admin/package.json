@@ -1,7 +1,7 @@
 {
   "name": "hexdb_admin",
   "private": true,
-  "version": "3.1.0",
+  "version": "3.1.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -51,7 +51,7 @@
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.7.1",
     "tailwindcss": "4.3.5",
-    "topojson-client": "^3.1.0",
+    "topojson-client": "^3.1.1",
     "world-atlas": "^2.0.2"
   },
   "devDependencies": {
