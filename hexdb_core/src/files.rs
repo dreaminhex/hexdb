@@ -27,6 +27,10 @@ use std::future::Future;
 pub const FILES_KIND: &str = "files";
 /// Deleted files, from every files tessellation, until they expire.
 pub const TRASH_TESSELLATION: &str = "_files_trash";
+/// Uploads waiting for approval, and decided submissions (see `engine::files::approvals`).
+/// Placed by their IDs' slices: a submission's ID is drawn in its file's slice, so the
+/// two are always in one partition and move together.
+pub const APPROVALS_TESSELLATION: &str = "_approvals";
 /// Resumable uploads in progress (expire after a day).
 pub const UPLOADS_TESSELLATION: &str = "_uploads";
 /// The unique index on (path, name) every files tessellation has.

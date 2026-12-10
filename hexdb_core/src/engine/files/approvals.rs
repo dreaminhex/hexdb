@@ -31,8 +31,7 @@ use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use ulid::Ulid;
 
-/// Submissions: uploads waiting for approval, and the record of decided ones.
-pub const APPROVALS_TESSELLATION: &str = "_approvals";
+pub use crate::files::APPROVALS_TESSELLATION;
 /// The approval rules (one document).
 pub const APPROVAL_RULES_TESSELLATION: &str = "_approval_rules";
 
@@ -119,6 +118,11 @@ pub(crate) struct Approving {
 }
 
 impl Approving {
+    /// The ID reserved for a new file at submission (in the submission's slice).
+    pub(crate) fn new_file_id(&self) -> Option<Ulid> {
+        self.map.get("base_version").filter(|v| v.is_null()).and(self.map.get("file_id")).and_then(Value::as_str).and_then(|id| Ulid::from_string(id).ok())
+    }
+
     /// The submission's record once file `file_id` is live at `version`.
     pub(crate) fn record(&self, file_id: Ulid, version: u64) -> BatchItem {
         let mut map = self.map.clone();
@@ -130,6 +134,16 @@ impl Approving {
         map.remove("content");
         let doc = document(APPROVALS_TESSELLATION, self.id, map, None);
         BatchItem { key: DocKey::new(APPROVALS_TESSELLATION, self.id), op: WalOp::Put(doc), expected_seq: Some(self.seq) }
+    }
+}
+
+/// A submission ID in `slice` (of the approvals tessellation). About 64 draws.
+fn id_in_slice(slice: u32) -> Ulid {
+    loop {
+        let id = Ulid::generate();
+        if crate::slicing::slice_of(APPROVALS_TESSELLATION, id) == slice {
+            return id;
+        }
     }
 }
 
@@ -341,6 +355,9 @@ impl HexDBEngine {
                 None
             }
         };
+        // A new file's ID is reserved now; the submission's is drawn in the same slice, so
+        // on a partitioned lattice both are in one partition and move together.
+        let file_id = existing.as_ref().map(|(d, _)| d.id).unwrap_or_else(|| self.new_document_id(new.tess));
         // The quota is charged when it goes live; checked now so a submission that
         // couldn't be stored isn't reviewed for nothing.
         self.check_quota(&principal.login, new.tess, new.size, existing.is_none()).await?;
@@ -357,14 +374,14 @@ impl HexDBEngine {
         let map = json!({
             "status": "pending",
             "tessellation": new.tess, "path": new.path, "name": new.name,
-            "file_id": existing.as_ref().map(|(d, _)| d.id.to_string()), "base_version": base_version,
+            "file_id": file_id.to_string(), "base_version": base_version,
             "size": new.size, "content_type": new.content_type, "sha256": new.sha256, "content": new.content, "scan": new.scan,
             "created_at": created, "modified_at": modified,
             "uploaded_at": now, "uploaded_by": principal.login, "uploaded_by_id": principal.user_id,
             "reviewers": reviewers, "required": rule.required, "decisions": [], "threads": [],
         });
         let Value::Object(map) = map else { unreachable!() };
-        let id = Ulid::generate();
+        let id = id_in_slice(crate::slicing::slice_of(new.tess, file_id));
         self.ensure_system_tessellation(APPROVALS_TESSELLATION)?;
         let doc = document(APPROVALS_TESSELLATION, id, map, None);
         if !self.commit(vec![BatchItem { key: DocKey::new(APPROVALS_TESSELLATION, id), op: WalOp::Put(doc.clone()), expected_seq: Some(0) }]).await? {
@@ -799,7 +816,10 @@ mod tests {
         assert!(as_caller(ada.clone(), engine.file_at_path("media", "/a/x.txt")).await.is_err());
         let s = as_caller(ada.clone(), engine.resolve_thread(&sub1, &thread, true)).await.unwrap();
         assert_eq!(s["status"], "approved");
-        let file = as_caller(ada.clone(), engine.file_at_path("media", "/a/x.txt")).await.unwrap().data_json();
+        let doc = as_caller(ada.clone(), engine.file_at_path("media", "/a/x.txt")).await.unwrap();
+        assert_eq!(s["file_id"], doc.id.to_string(), "the new file has the ID reserved at submission");
+        assert_eq!(crate::slicing::slice_of(APPROVALS_TESSELLATION, first.document.id), crate::slicing::slice_of("media", doc.id), "a submission shares its file's slice");
+        let file = doc.data_json();
         assert_eq!((file["version"].as_u64(), file["sha256"].as_str(), file["uploaded_by"].as_str()), (Some(1), Some(sha("one").as_str()), Some("ada")));
 
         // A new version waits while version 1 stays live; one decline declines it.

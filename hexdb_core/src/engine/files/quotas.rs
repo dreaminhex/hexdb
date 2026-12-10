@@ -124,7 +124,7 @@ impl HexDBEngine {
         let added = self.quota_cache.added.load(std::sync::atomic::Ordering::Acquire);
         let mut usage = QuotaUsage::default();
         let filter = Filter::parse(&json!({ "uploaded_by": login }))?;
-        let names: Vec<String> = self.tessellation_details().into_iter().map(|(name, _)| name).filter(|name| self.holds_files(name)).collect();
+        let names: Vec<String> = self.tessellation_details().into_iter().map(|(name, _)| name).filter(|name| self.holds_files(name) && name != crate::files::APPROVALS_TESSELLATION).collect();
         for tess in names {
             // An index makes counting one user's files a lookup, not a scan.
             if self.is_writable() {

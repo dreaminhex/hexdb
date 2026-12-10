@@ -21,6 +21,8 @@ Status: decided, 2026-12-10. The user's requirements (2026-12-09 and 2026-12-10)
 - The content is stored, scanned and replicated as it is today, and it is durable on success.
 - The tessellation is unchanged until the submission is approved. The pending document lives in `_approvals`, a replicated system tessellation, like the trash. So a pending file can't be found, searched, linked, embedded or downloaded through any of the tessellation's read paths (queries, SQL, GraphQL, MCP, A2A, the change feed, shares, thumbnails). It is reachable only through the approvals API, and only by its participants.
 - Replicas fetch a submission's chunks as they do the trash's, and garbage collection keeps them.
+- **Partitioned lattices:** `_approvals` is placed by key, like unique reservations. A submission's ID is drawn in its file's slice, and a new file's ID is reserved when it's submitted. So a submission is always in its file's partition, moves with its slice, and commits with the file in one partition. Rules (`_approval_rules`) are lattice-wide, in partition 0.
+- User quotas don't count pending submissions. A submission is checked against the quota when it's submitted and charged when it goes live.
 - Each submission holds:
   - the tessellation, path and name
   - `file_id` and `base_version` (the live file and version it would replace, if any)

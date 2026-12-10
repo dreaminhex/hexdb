@@ -476,7 +476,8 @@ impl HexDBEngine {
                     if let Some(scan) = &scan {
                         map.insert("scan".into(), scan.clone());
                     }
-                    (document(tess, self.new_document_id(tess), map, None), 0, true)
+                    let id = approving.as_ref().and_then(approvals::Approving::new_file_id).unwrap_or_else(|| self.new_document_id(tess));
+                    (document(tess, id, map, None), 0, true)
                 }
             };
             if !write.allows(&doc) {

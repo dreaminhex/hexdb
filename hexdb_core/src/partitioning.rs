@@ -265,8 +265,9 @@ pub const PARTITION_LOCAL_TESSELLATIONS: &[&str] = &[
 
 /// System tessellations placed by their IDs' slices, like user documents: the
 /// reservations of unique values (`engine::unique`), which every writer of a value must
-/// find in one partition.
-pub const KEY_PLACED_TESSELLATIONS: &[&str] = &[crate::engine::unique::UNIQUE_TESSELLATION];
+/// find in one partition, and file submissions, whose IDs share their file's slice so a
+/// submission commits with its file when approved (`engine::files::approvals`).
+pub const KEY_PLACED_TESSELLATIONS: &[&str] = &[crate::engine::unique::UNIQUE_TESSELLATION, crate::files::APPROVALS_TESSELLATION];
 
 /// System tessellations each hex writes for itself (its own
 /// audit entries, sign-in failures and AI usage), rather than getting them from
