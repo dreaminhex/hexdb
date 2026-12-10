@@ -38,6 +38,7 @@ use tracing::{debug, info, warn};
 use ulid::Ulid;
 
 pub(crate) mod ai_files;
+pub(crate) mod approvals;
 pub(crate) mod content;
 pub(crate) mod quotas;
 
@@ -57,6 +58,9 @@ pub struct UploadResult {
     pub created: bool,
     /// True if the content was identical to the current version (nothing stored).
     pub unchanged: bool,
+    /// True if the upload waits for approval: `document` is its submission
+    /// (in `_approvals`), and the file is unchanged until it's approved.
+    pub pending: bool,
 }
 
 /// A file's content, stored and ready to commit.
@@ -357,14 +361,27 @@ impl HexDBEngine {
         }
         let content_type = content_type.unwrap_or_else(|| files::sniff_type(&head, &name, options.content_type.as_deref()));
         let staged = Staged { manifest, size, sha256: hex::encode(sha.finalize()), content_type, compressed };
-        self.commit_file(tess, &path, &name, &options, staged, pins, None).await
+        self.commit_file(tess, &path, &name, &options, staged, pins, None, None).await
     }
 
     /// Store a file's manifest and make its chunks durable, scan the file, then
     /// create the file at `path` + `name`, or add a version to the file already there.
     /// `scanned`: the scan record of a file already scanned (a quarantined file released).
+    /// With approvals on for `tess`, the file waits as a submission instead (see
+    /// `approvals`); `approving` is set when an approved submission goes live, and its
+    /// record commits in the same batch as the file.
     #[allow(clippy::too_many_arguments)]
-    async fn commit_file(&self, tess: &str, path: &str, name: &str, options: &UploadOptions, staged: Staged, pins: Pins, scanned: Option<Value>) -> Result<UploadResult> {
+    async fn commit_file(
+        &self,
+        tess: &str,
+        path: &str,
+        name: &str,
+        options: &UploadOptions,
+        staged: Staged,
+        pins: Pins,
+        scanned: Option<Value>,
+        approving: Option<approvals::Approving>,
+    ) -> Result<UploadResult> {
         let Staged { manifest, size, sha256, content_type, compressed } = staged;
         let (pins, stored) = self.put_chunk(pins, manifest.encode(), true).await?;
         let store = self.blobs.clone();
@@ -391,6 +408,14 @@ impl HexDBEngine {
 
         let (read, write) = (self.caller_scope(tess, Action::Read), self.caller_scope(tess, Action::Upload));
         let login = caller_login();
+        if approving.is_none() {
+            if let Some(rule) = self.approval_rule(tess).await? {
+                let submission = approvals::NewSubmission { tess, path, name, options, size, sha256: &sha256, content_type: &content_type, content: &content, scan: scan.as_ref() };
+                let result = self.submit_file(rule, submission, &read, &write).await;
+                drop(pins);
+                return result;
+            }
+        }
         // Quotas (a new version counts its size; a new file counts one file too).
         let existing = self.find_file(tess, path, name).await?.is_some();
         let reservation = self.reserve_quota(&login, tess, size, !existing).await?;
@@ -408,7 +433,14 @@ impl HexDBEngine {
                     }
                     let mut map = as_map(&previous);
                     if map.get("sha256").and_then(Value::as_str) == Some(sha256.as_str()) && map.get("size").and_then(Value::as_u64) == Some(size) {
-                        return Ok(UploadResult { document: read.mask(previous), created: false, unchanged: true });
+                        if let Some(approving) = &approving {
+                            // Approved content that's already current: only the record changes.
+                            let version = map.get("version").and_then(Value::as_u64).unwrap_or(1);
+                            if !self.commit(vec![approving.record(previous.id, version)]).await? {
+                                return Err(EngineError::Conflict("The submission changed meanwhile; try again.".into()).into());
+                            }
+                        }
+                        return Ok(UploadResult { document: read.mask(previous), created: false, unchanged: true, pending: false });
                     }
                     let version = map.get("version").and_then(Value::as_u64).unwrap_or(1) + 1;
                     let mut versions = vec![version_entry(&map)];
@@ -450,8 +482,12 @@ impl HexDBEngine {
             if !write.allows(&doc) {
                 return Err(EngineError::Forbidden(format!("Your role may not store this file in '{}'.", tess)).into());
             }
+            let version = doc.data_json().get("version").and_then(Value::as_u64).unwrap_or(1);
             let mut items = vec![BatchItem { key: DocKey::new(tess, doc.id), op: WalOp::Put(doc), expected_seq: Some(expected) }];
             self.run_before_triggers(&mut items).await?;
+            if let Some(approving) = &approving {
+                items.push(approving.record(items[0].key.id, version));
+            }
             let stored_doc = match &items[0].op {
                 WalOp::Put(d) => d.clone(),
                 _ => unreachable!(),
@@ -462,7 +498,7 @@ impl HexDBEngine {
                     self.queue_extraction(tess, stored_doc.id, false);
                     self.quota_add(&login, tess, size, created);
                     drop(reservation);
-                return Ok(UploadResult { document: read.mask(stored_doc), created, unchanged: false });
+                return Ok(UploadResult { document: read.mask(stored_doc), created, unchanged: false, pending: false });
                 }
                 Ok(false) => continue,
                 // Another upload created the same path first: become a new version of it.
@@ -662,7 +698,7 @@ impl HexDBEngine {
         let parse = |k: &str| map.get(k).and_then(Value::as_str).and_then(crate::clock::parse_rfc3339).map(UtcTime);
         let options = UploadOptions { content_type: declared.clone(), modified_at: parse("modified_at"), created_at: parse("created_at") };
         let staged = Staged { manifest, size, sha256: hex::encode(sha.finalize()), content_type, compressed };
-        let result = self.commit_file(tess, &path, &name, &options, staged, pins, None).await?;
+        let result = self.commit_file(tess, &path, &name, &options, staged, pins, None, None).await?;
         let items = vec![BatchItem {
             key: DocKey::new(UPLOADS_TESSELLATION, session.id),
             op: WalOp::Delete { tessellation: UPLOADS_TESSELLATION.into(), id: session.id },
@@ -869,7 +905,7 @@ impl HexDBEngine {
 
     /// True for tessellations whose documents reference file content.
     pub(crate) fn holds_files(&self, tess: &str) -> bool {
-        tess == TRASH_TESSELLATION || self.tessellation_info(tess).is_some_and(|i| i.is_files())
+        tess == TRASH_TESSELLATION || tess == approvals::APPROVALS_TESSELLATION || self.tessellation_info(tess).is_some_and(|i| i.is_files())
     }
 
     pub(crate) fn queue_chunk_sync(&self, manifest: ChunkId) {
@@ -1063,11 +1099,21 @@ impl HexDBEngine {
     /// Make an earlier version current again. The version being replaced is
     /// kept as the newest earlier version, so a rollback can be undone.
     pub async fn restore_file_version(&self, tess: &str, id: &str, version: u64) -> Result<Document> {
-        self.ensure_writable()?;
         let write = self.caller_scope(tess, Action::Restore);
         let read = self.caller_scope(tess, Action::Read);
+        self.restore_version_as(tess, id, version, &write, &read, &caller_login()).await
+    }
+
+    /// `restore_file_version` within the given scopes, recorded as by `by`
+    /// (a rolled-back submission restores as its reviewer, whatever their role).
+    pub(crate) async fn restore_version_as(&self, tess: &str, id: &str, version: u64, write: &crate::access::Scope, read: &crate::access::Scope, by: &str) -> Result<Document> {
+        self.ensure_writable()?;
+        self.files_tessellation(tess)?;
+        let missing = || not_found(format!("File {} not found in '{}'.", id, tess));
+        let ulid = Ulid::from_string(id).map_err(|_| missing())?;
         for _ in 0..MAX_WRITE_RETRIES {
-            let (doc, seq) = self.visible_file(tess, id).await?;
+            let (doc, seq) = self.read_latest(&DocKey::new(tess, ulid)).await?;
+            let doc = doc.filter(|d| read.allows(d)).ok_or_else(missing)?;
             if !write.allows(&doc) {
                 return Err(EngineError::Forbidden(format!("Your role may not restore versions of this file in '{}'.", tess)).into());
             }
@@ -1093,7 +1139,7 @@ impl HexDBEngine {
             map.insert("version".into(), json!(current + 1));
             map.insert("versions".into(), Value::Array(self.trim_versions(versions)));
             map.insert("uploaded_at".into(), json!(now_text()));
-            map.insert("uploaded_by".into(), json!(caller_login()));
+            map.insert("uploaded_by".into(), json!(by));
             map.insert("restored_from".into(), json!(version));
             map.remove("meta");
             map.remove("thumbnail");
@@ -1275,13 +1321,7 @@ impl HexDBEngine {
                             return Err(EngineError::Forbidden(format!("Your role may not delete this file in '{}'.", tess)).into());
                         }
                     }
-                    let mut map = as_map(&previous);
-                    map.insert("from".into(), json!(tess));
-                    map.insert("trashed_at".into(), json!(now_text()));
-                    map.insert("trashed_by".into(), json!(caller_login()));
-                    let expires = jiff::Timestamp::now().as_millisecond() + (self.config.files.trash_days.max(1) as i64) * 86_400_000;
-                    let doc = document(TRASH_TESSELLATION, id, map, Some(expires));
-                    added.push(BatchItem { key: DocKey::new(TRASH_TESSELLATION, id), op: WalOp::Put(doc), expected_seq: None });
+                    added.push(self.trash_record(&tess, &previous, &caller_login()));
                 }
                 WalOp::Batch(_) => {}
             }
@@ -1291,6 +1331,17 @@ impl HexDBEngine {
             items.extend(added);
         }
         Ok(())
+    }
+
+    /// The trash entry for a file document deleted from `tess` by `by`.
+    pub(crate) fn trash_record(&self, tess: &str, previous: &Document, by: &str) -> BatchItem {
+        let mut map = as_map(previous);
+        map.insert("from".into(), json!(tess));
+        map.insert("trashed_at".into(), json!(now_text()));
+        map.insert("trashed_by".into(), json!(by));
+        let expires = jiff::Timestamp::now().as_millisecond() + (self.config.files.trash_days.max(1) as i64) * 86_400_000;
+        let doc = document(TRASH_TESSELLATION, previous.id, map, Some(expires));
+        BatchItem { key: DocKey::new(TRASH_TESSELLATION, previous.id), op: WalOp::Put(doc), expected_seq: None }
     }
 
     // -----------------------------------------------------------------------
@@ -1570,7 +1621,7 @@ impl HexDBEngine {
         let holders: Vec<String> = self
             .tessellation_details()
             .into_iter()
-            .filter(|(name, info)| info.is_files() || name == TRASH_TESSELLATION || name == UPLOADS_TESSELLATION || name == QUARANTINE_TESSELLATION)
+            .filter(|(name, info)| info.is_files() || name == TRASH_TESSELLATION || name == UPLOADS_TESSELLATION || name == QUARANTINE_TESSELLATION || name == approvals::APPROVALS_TESSELLATION)
             .map(|(name, _)| name)
             .collect();
         for tess in holders {
@@ -1793,7 +1844,7 @@ impl HexDBEngine {
             scan.insert("released_by".into(), json!(by));
             scan.insert("released_at".into(), json!(now_text()));
         }
-        let result = self.commit_file(&tess, &text("path"), &text("name"), &UploadOptions::default(), staged, Pins::new(self.blobs.clone()), Some(scan)).await?;
+        let result = self.commit_file(&tess, &text("path"), &text("name"), &UploadOptions::default(), staged, Pins::new(self.blobs.clone()), Some(scan), None).await?;
         self.remove_quarantined(&doc, seq).await?;
         warn!("🦠 Released quarantined '{}{}' into '{}' ({}).", text("path"), text("name"), tess, by);
         self.audit(by, "file.released", &format!("{}{}", text("path"), text("name")), json!({ "tessellation": tess, "quarantine_id": id, "id": result.document.id.to_string(), "detections": map.get("scan").and_then(|s| s.get("detections")) })).await;

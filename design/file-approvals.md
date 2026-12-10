@@ -17,33 +17,33 @@ Status: decided, 2026-12-10. The user's requirements (2026-12-09 and 2026-12-10)
 
 ### Submissions
 
-- With approvals on, every upload makes a **submission**: a new file, a new version, or a version restore. Resumable uploads, the CLI, drivers and the admin UI all count.
-- The content is stored, scanned, extracted and replicated as it is today. It is durable on success, like any upload. Only its visibility waits.
-- Submissions are kept in a system collection `_approvals`, replicated like other system data. Each submission holds:
-  - the tessellation, file ID and version
+- With approvals on for a files tessellation, every upload makes a **submission**: a new file or a new version. This covers resumable uploads, the CLI, drivers, the admin UI and quarantine releases.
+- The content is stored, scanned and replicated as it is today, and it is durable on success.
+- The tessellation is unchanged until the submission is approved. The pending document lives in `_approvals`, a replicated system tessellation, like the trash. So a pending file can't be found, searched, linked, embedded or downloaded through any of the tessellation's read paths (queries, SQL, GraphQL, MCP, A2A, the change feed, shares, thumbnails). It is reachable only through the approvals API, and only by its participants.
+- Replicas fetch a submission's chunks as they do the trash's, and garbage collection keeps them.
+- Each submission holds:
+  - the tessellation, path and name
+  - `file_id` and `base_version` (the live file and version it would replace, if any)
+  - the content fields and scan result
   - the uploader
-  - the reviewers and the required count, copied from the rule when the file is submitted
-  - each reviewer's decision (approve or decline, with time and an optional note)
-  - comment threads
-  - status: `pending`, `approved`, `declined`, `withdrawn` or `rolled_back`
-- The file document gains `approval`, written only by HexDB: `{status, live_version, submission}`.
+  - the reviewers (`{login, email}`, resolved from the rule's emails when it is submitted) and `required`
+  - `decisions`, `threads` and `status`: `pending`, `approved`, `declined`, `withdrawn` or `rolled_back`
 
-### What "live" means
+### Going live
 
-- **A new file that is pending** is hidden from everyone except its uploader, its reviewers and administrators. That covers queries, `$text` and vector search, SQL, GraphQL, MCP and A2A, the change feed for other users, folder listings, share links, and downloads.
-  - It is not embedded for vector search until it is approved.
-  - Path uniqueness still applies, so a second upload to the same path adds a version to the pending file.
-- **A new version that is pending** leaves the previous approved version live. Reads and downloads serve `live_version`; `?version=N` can reach the pending version for the uploader, the reviewers and administrators.
-- **Approval** (the N-th approve) makes the version live. `live_version` moves, the file becomes searchable and linkable, and it is embedded.
-- **Decline** keeps the previous live version, or nothing for a new file. The declined version stays in `versions` for the record, and the uploader can upload a fix as a new submission.
+- A submission goes live when it has `required` approvals from its reviewers (never its uploader's) and no open thread. That happens on the approval or thread resolution that completes it.
+- The file, or its new version, commits **in the same batch** as the submission's change to `approved` (with `file_id` and `live_version`). The commit runs as the uploader: their role, quota and `uploaded_by`, as if they had uploaded the file then. A crash can't leave one without the other.
+- An uploader who is gone or locked by then can't publish. The submission says so, and it can be declined.
+- Content already identical to the live version only updates the record.
+- **Decline:** one decline declines the submission. **Withdraw:** the uploader or an administrator. In both cases the record, and with it the content, is kept for `files.trash_days`, then removed. The audit trail keeps the decisions.
+- Earlier versions (`?version=N`, version restore) were all live once, so restoring one needs no approval.
 
 ### Rollback
 
-- An administrator or reviewer can roll back any approved version, using the existing version restore: an earlier approved version's content becomes the newest version, with `restored_from`.
-  - A rollback is live at once, without a new approval, since that content was approved before.
-  - The undone submission is marked `rolled_back`.
-- Rolling back a new file's only approved version takes the file out of view, back to the uploader's eyes only.
-- Every step is audited: `file.submitted`, `file.approved`, `file.declined`, `file.rolled_back` and `file.comment`.
+- An administrator or a reviewer of an approved submission can roll it back, while its version is still the file's current one.
+  - For a new version, the version before it is restored as a new version (`restored_from`), live at once.
+  - For a new file, the file goes to the trash.
+- Rolling back a later version first, or restoring a version directly, covers the other cases. Audited as `file.rolled_back`.
 
 ### Notifications
 
@@ -62,16 +62,16 @@ Status: decided, 2026-12-10. The user's requirements (2026-12-09 and 2026-12-10)
 
 ### Settings and rules
 
-- The lattice setting `files.approvals`: `{enabled: false, required: 1, reviewers: ["a@x.com", ...]}`, set under Settings > Files in the admin UI.
-- Reviewers are matched to lattice users by email.
-- `GET/POST /approvals`, `/approvals/{id}/approve|decline|comments|resolve`, and `/media/{id}/rollback`, or reuse `versions/{n}/restore`.
+- Rules live in one document in `_approval_rules`: a lattice `default` (`reviewers` by email, `required`) and `tessellations.<name>` (`enabled`, plus optional `reviewers` and `required` of its own). Set by administrators under Settings > Files in the admin UI.
+- Reviewer emails must be lattice users'. An enabled rule needs at least `required` reviewers.
+- Administrators can replace a pending submission's reviewers when it can't reach its count.
 - Asked on a replica, requests go to the Overseer, as uploads do.
 
 ### Guarantees to check
 
 - Durability: a submission and its decisions commit before the caller sees success.
 - Reads: pending content must not leak through any entry point. That includes the change feed, shares, thumbnails, sliced replica downloads, partitioned reads, and backup restores.
-- Upgrade: existing files carry no `approval` field and stay live. Turning approvals on doesn't hide them.
+- Upgrade: existing files stay live. Turning approvals on affects only later uploads.
 - Restore and PITR: `_approvals` restores with the files it describes.
 
 ## Decisions (user, 2026-12-10)
