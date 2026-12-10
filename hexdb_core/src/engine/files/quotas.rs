@@ -175,6 +175,13 @@ impl HexDBEngine {
     /// would take `login`, or the tessellation, past a limit, counting what
     /// other uploads being committed have reserved.
     pub async fn check_quota(&self, login: &str, tess: &str, bytes: u64, new_file: bool) -> Result<()> {
+        self.check_quota_with(login, tess, bytes, new_file, QuotaUsage::default()).await
+    }
+
+    /// [`check_quota`](Self::check_quota), counting `pending` too: the uploader's
+    /// uploads waiting for approval, which a new submission is checked with (so
+    /// pending uploads can't pile up past the quota) but which aren't charged yet.
+    pub(crate) async fn check_quota_with(&self, login: &str, tess: &str, bytes: u64, new_file: bool, pending: QuotaUsage) -> Result<()> {
         self.check_tessellation_quota(tess, bytes, new_file).await?;
         // HexDB's own work (replication, restores by the system) has no user quota.
         if login.is_empty() || login == "system" {
@@ -187,7 +194,7 @@ impl HexDBEngine {
         // Reserved first, counted second (see check_tessellation_quota).
         let reserved = self.quota_cache.reserved(login);
         let counted = self.quota_usage(login).await?;
-        let usage = QuotaUsage { bytes: counted.bytes + reserved.bytes, files: counted.files + reserved.files };
+        let usage = QuotaUsage { bytes: counted.bytes + reserved.bytes + pending.bytes, files: counted.files + reserved.files + pending.files };
         if let Some(max) = limits.bytes.filter(|max| usage.bytes.saturating_add(bytes) > *max) {
             return Err(EngineError::QuotaExceeded(format!(
                 "This would take your files past your {} MB quota ({} MB used). Delete files or old versions, empty your trash, or ask an administrator for more.",

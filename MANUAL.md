@@ -327,6 +327,8 @@ The admin UI is at `/ui/` on every hex (`/` redirects there). It's built from [h
 
 **Files.** Browse a files tessellation by folder, as a grid with thumbnails or as a list, or pick a type (audio, images, video, documents, archives) to list those files from every folder below. Upload by dropping files or with the Upload button (large files resume after a dropped connection), and search names, tags and metadata. Audio files have a play button in the grid and the list; they play in a bar at the bottom of the page (one at a time, streamed with Range requests, so long WAV masters start at once and can be seeked). When a search finds nothing, the page looks for close matches instead, so a typo such as "tatoo" still finds "tattooed". Videos without a server thumbnail show a frame the browser decodes itself. Open a file to preview it (images, audio, video), read its metadata, edit its name, folder, tags and description, download or restore earlier versions, or move it to the trash. Delete folder deletes a folder and everything below it, after showing what would go. The Trash view restores or deletes trashed files.
 
+**Reviews.** Uploads held for approval (see [File approvals](#file-approvals)): those waiting for your decision, the pending ones, or all you take part in. A submission opens in a side panel with a preview and a download, its reviewers and their decisions, Approve and Decline with a note, its threads with replies and Resolve, and Withdraw, Change reviewers and Roll back for those allowed. The navigation shows how many are waiting for you. Administrators set the rules on the Configuration page, under File approvals.
+
 **Queries.** A console for GraphQL and SQL, switched at the top left. GraphQL has schema-aware completion and validation, and variables; SQL has table and column completion, `?` or `$1` parameters (a JSON array), and runs `SELECT`s and `DELETE ... WHERE` (see [SQL](#10-sql); a delete is restorable from the Deletes page, and deleting a whole table needs the API's `all`). Both have examples written against the tessellations the hex has, history, and JSON or table results. Ctrl+Enter (Cmd+Enter on macOS) runs the query.
 
 **Tessellations**
@@ -1630,6 +1632,51 @@ Quarantining, releasing and deleting are audited (`file.quarantined`, `file.rele
 5. Check it: `/status` and the dashboard show ClamAV's version and signature date, and uploading the [EICAR test file](https://www.eicar.org/download-anti-malware-testfile/) (harmless, flagged by every scanner) puts it in quarantine.
 
 ClamAV needs 3-4 GB of memory: its engine takes about 1.2 GB, and twice that briefly while it loads new signatures. `ConcurrentDatabaseReload no` in `clamd.conf` keeps it near 1.3 GB, at the cost of about a minute's pause in scanning (uploads are held) while it reloads. The connection to clamd isn't encrypted, so keep it on a private network.
+
+### File approvals
+
+A files tessellation can hold every upload for review before it goes live, like a pull request. Approvals are off by default and are turned on per files tessellation. Administrators set them on the Configuration page, under File approvals, or with `PUT /approvals/rules`:
+
+```json
+{
+  "default": { "reviewers": ["ana@example.com", "raj@example.com", "lee@example.com"], "required": 2 },
+  "tessellations": {
+    "media": { "enabled": true },
+    "contracts": { "enabled": true, "reviewers": ["legal@example.com", "cfo@example.com"], "required": 1 }
+  }
+}
+```
+
+A tessellation uses the default's reviewers and count unless it sets its own. Reviewers are given by email address and must be users of the lattice; other addresses are refused. An enabled tessellation needs at least `required` reviewers.
+
+**Submissions.** With approvals on, every upload to the tessellation is a submission: a new file, or a new version of one. This covers PUTs, resumable uploads, the CLI, drivers, the admin UI and quarantine releases, and administrators' and reviewers' uploads too; nobody skips review. The content is stored, scanned and replicated as usual and is durable when the upload answers, but the tessellation doesn't change. The upload answers `202 Accepted` with the submission (`Location: /approvals/<id>`). Until it goes live, the file can't be found, queried, linked, shared or downloaded through the tessellation (REST, SQL, GraphQL, MCP, A2A, the change feed, thumbnails). Only its uploader, its reviewers and administrators can see the submission and its content. Files stored before approvals were turned on stay live.
+
+**Going live.** A submission goes live when it has `required` approvals from its reviewers and no open thread. The uploader's own approval never counts. The file, or its new version, commits in the same write as the submission's change to `approved`, as the uploader: their role, quota and `uploaded_by`, as if they had uploaded it then. An uploader who has since been removed or locked can't publish, and the submission says so. One decline declines the submission; a fix is a new upload. The uploader or an administrator can withdraw a pending submission. Declined and withdrawn submissions, and their content, are kept for `files.trash_days`, then removed. If a submission can't reach its count (too few reviewers besides its uploader), an administrator replaces its reviewers.
+
+**Threads.** The uploader, the reviewers and administrators can start comment threads on a submission and reply to them. A thread's author, the uploader or a reviewer can resolve or reopen it. Every thread must be resolved before the submission goes live: the approval that completes the count is recorded, and resolving the last open thread publishes the file.
+
+**Rollback.** An administrator, or a reviewer of an approved submission, can roll it back while its version is still the file's current one. A new version is undone by restoring the version before it, as a new version; a new file goes to the trash. Both are live at once. Earlier versions were all live once, so restoring a version directly needs no approval.
+
+**Notifications.** With outbound email set up (`email.*`), reviewers are emailed when a file is submitted, the uploader when it is approved, declined or rolled back, and the other participants when someone comments. Addresses on domains reserved never to deliver (`example.com`, `.example`, `.test`, `.invalid`, `.local`, `localhost`) are skipped, so demo and test users are never mailed. The Reviews page lists submissions either way, and the navigation shows how many are waiting for you.
+
+**Quotas.** A submission is checked against its uploader's quota when it is submitted, counting their other pending uploads, so pending uploads can't pile up past it. It is charged only when it goes live.
+
+**Turning approvals off** affects later uploads only. Pending submissions stay pending and can still be decided; the admin UI says how many before it turns a tessellation's approvals off. Deleting a files tessellation drops its submissions. Decisions, comments and rollbacks stay in the audit trail (`file.submitted`, `file.approved`, `file.declined`, `file.published`, `file.withdrawn`, `file.comment`, `file.thread_resolved`, `file.rolled_back`, `files.approval_rules`).
+
+```bash
+curl http://localhost:7700/approvals?waiting=true -H "Authorization: Bearer $KEY"     # waiting for your decision (?status=, ?tessellation=)
+curl http://localhost:7700/approvals/01J... -H "Authorization: Bearer $KEY"           # one submission, with its decisions and threads
+curl -o review.pdf http://localhost:7700/approvals/01J.../content -H "Authorization: Bearer $KEY"
+curl -X POST http://localhost:7700/approvals/01J.../approve -H "Authorization: Bearer $KEY" -d '{ "note": "Looks right" }'
+curl -X POST http://localhost:7700/approvals/01J.../decline -H "Authorization: Bearer $KEY" -d '{ "note": "Wrong logo" }'
+curl -X POST http://localhost:7700/approvals/01J.../comments -H "Authorization: Bearer $KEY" -d '{ "body": "Is page 3 final?" }'   # "thread": "<id>" to reply
+curl -X POST http://localhost:7700/approvals/01J.../threads/01J.../resolve -H "Authorization: Bearer $KEY"                  # or /reopen
+curl -X POST http://localhost:7700/approvals/01J.../withdraw -H "Authorization: Bearer $KEY"
+curl -X PUT  http://localhost:7700/approvals/01J.../reviewers -H "Authorization: Bearer $KEY" -d '{ "reviewers": ["ana@example.com"] }'
+curl -X POST http://localhost:7700/approvals/01J.../rollback -H "Authorization: Bearer $KEY"
+```
+
+**In a lattice.** Submissions are kept in `_approvals`, a replicated system tessellation, and their content is replicated, garbage-collected, backed up and restored like the trash's. Requests sent to a replica go to the Overseer. On a partitioned lattice a submission is in its file's partition (a new file's ID is reserved when it's submitted), so it moves with its slice and commits with its file in one partition. Requests about a submission go to its partition, the rules are partition 0's, and the list merges every partition's.
 
 ### Upload quotas
 

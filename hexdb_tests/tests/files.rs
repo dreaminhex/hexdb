@@ -864,3 +864,128 @@ fn approvals_hold_uploads_until_reviewed() -> Result<()> {
     assert_eq!(server.get_bytes("/media/_files/docs/a.txt", &[])?.0, StatusCode::NOT_FOUND);
     Ok(())
 }
+
+/// A bare SMTP server that takes messages and hands each one's text over.
+fn mock_smtp() -> Result<(u16, std::sync::mpsc::Receiver<String>)> {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ESMTP\r\n");
+            let (mut message, mut in_data) = (String::new(), false);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if in_data {
+                    if line == ".\r\n" {
+                        in_data = false;
+                        let _ = sender.send(std::mem::take(&mut message));
+                        let _ = writer.write_all(b"250 queued\r\n");
+                    } else {
+                        message.push_str(&line);
+                    }
+                    continue;
+                }
+                let reply: &[u8] = match line.get(..4).map(str::to_ascii_uppercase).as_deref() {
+                    Some("EHLO") | Some("HELO") => b"250 mock\r\n",
+                    Some("DATA") => {
+                        in_data = true;
+                        b"354 go ahead\r\n"
+                    }
+                    Some("QUIT") => {
+                        let _ = writer.write_all(b"221 bye\r\n");
+                        break;
+                    }
+                    _ => b"250 ok\r\n",
+                };
+                let _ = writer.write_all(reply);
+            }
+        }
+    });
+    Ok((port, receiver))
+}
+
+/// Messages that arrive within `wait`.
+fn mail(inbox: &std::sync::mpsc::Receiver<String>, wait: std::time::Duration) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(m) = inbox.recv_timeout(wait) {
+        out.push(m);
+    }
+    out
+}
+
+/// File approvals beyond the happy path: files stored before approvals stay live,
+/// pending uploads count against the quota when submitted, reviewers and the uploader
+/// are emailed (never at reserved domains), a pending submission survives a backup
+/// restore and goes live there, and deleting the tessellation drops its submissions.
+#[test]
+fn approvals_keep_existing_files_count_pending_email_and_restore() -> Result<()> {
+    let server = files_server()?;
+    let (smtp, inbox) = mock_smtp()?;
+    let res = server.request(Method::PUT, "/config", Some(&json!({ "changes": { "email.smtp_url": format!("smtp://127.0.0.1:{}", smtp), "email.from": "HexDB <hexdb@mail.hexdb.dev>" } })), &[])?;
+    assert!(res.status.is_success(), "{}", res.body);
+    let una = server.user_with_roles("una", json!([{ "name": "writer", "tessellations": ["media"] }]))?;
+    let rex = server.user_with_roles("rex", json!([{ "name": "reader", "tessellations": ["*"] }]))?;
+    server.user_with_roles("demo", json!([{ "name": "reader", "tessellations": ["*"] }]))?;
+    // rex can be mailed; demo is at example.com, which is reserved and never mailed.
+    assert!(server.request(Method::PATCH, "/users/rex", Some(&json!({ "email_address": "rex@mail.hexdb.dev" })), &[])?.status.is_success());
+    assert!(server.request(Method::PATCH, "/users/una", Some(&json!({ "email_address": "una@mail.hexdb.dev", "quota_files": 2 })), &[])?.status.is_success());
+
+    // Upgrade: a file stored before approvals were on stays live.
+    let before = server.send_bytes_as(Some(&una), Method::PUT, "/media/_files/old.txt", b"v1".to_vec())?;
+    assert_eq!(before.status, StatusCode::CREATED, "{}", before.body);
+    let rules = json!({ "default": { "reviewers": ["rex@mail.hexdb.dev", "demo@example.com"], "required": 1 }, "tessellations": { "media": { "enabled": true } } });
+    assert_eq!(server.request(Method::PUT, "/approvals/rules", Some(&rules), &[])?.status, StatusCode::OK);
+    assert_eq!(server.get_bytes("/media/_files/old.txt", &[])?.2, b"v1".to_vec());
+
+    // Its new version waits; version 1 is served meanwhile. Reviewers are mailed (rex only).
+    let v2 = server.send_bytes_as(Some(&una), Method::PUT, "/media/_files/old.txt", b"v2".to_vec())?;
+    assert_eq!(v2.status, StatusCode::ACCEPTED, "{}", v2.body);
+    assert_eq!(v2.body["base_version"], 1);
+    assert_eq!(server.get_bytes("/media/_files/old.txt", &[])?.2, b"v1".to_vec());
+    let sent = mail(&inbox, std::time::Duration::from_secs(5));
+    assert_eq!(sent.len(), 1, "{:?}", sent);
+    assert!(sent[0].contains("rex@mail.hexdb.dev") && sent[0].contains("Review needed: /old.txt"), "{}", sent[0]);
+
+    // una has 1 live file of 2: one new pending file fits, a second doesn't.
+    assert_eq!(server.send_bytes_as(Some(&una), Method::PUT, "/media/_files/new1.txt", b"n1".to_vec())?.status, StatusCode::ACCEPTED);
+    let over = server.send_bytes_as(Some(&una), Method::PUT, "/media/_files/new2.txt", b"n2".to_vec())?;
+    assert_eq!(over.status, StatusCode::INSUFFICIENT_STORAGE, "pending uploads count when submitting: {}", over.body);
+    mail(&inbox, std::time::Duration::from_secs(2));
+
+    // Approving the new version emails the uploader.
+    let id = v2.body["id"].as_str().unwrap().to_string();
+    let res = server.request_as(Some(&rex), Method::POST, &format!("/approvals/{}/approve", id), None, &[])?;
+    assert_eq!(res.body["status"], "approved", "{}", res.body);
+    assert_eq!(server.get_bytes("/media/_files/old.txt", &[])?.2, b"v2".to_vec());
+    let sent = mail(&inbox, std::time::Duration::from_secs(5));
+    assert!(sent.iter().any(|m| m.contains("una@mail.hexdb.dev") && m.contains("Approved: /old.txt")), "{:?}", sent);
+
+    // A backup with new1.txt pending; a fresh server restored from it approves it.
+    let pending = server.request(Method::GET, "/approvals?status=pending", None, &[])?.body["submissions"][0]["id"].as_str().unwrap().to_string();
+    let backup = server.request(Method::POST, "/backup", Some(&json!({ "name": "approvals" })), &[])?;
+    assert_eq!(backup.status, StatusCode::CREATED, "{}", backup.body);
+    let mut restored = TestServer::start()?;
+    restored.stop()?;
+    std::fs::remove_dir_all(restored.data_dir())?;
+    copy_dir(std::path::Path::new(backup.body["path"].as_str().unwrap()), &restored.data_dir())?;
+    restored.launch()?;
+    assert_eq!(restored.request(Method::GET, &format!("/approvals/{}", pending), None, &[])?.body["status"], "pending");
+    assert_eq!(restored.get_bytes(&format!("/approvals/{}/content", pending), &[])?.2, b"n1".to_vec());
+    assert_eq!(restored.get_bytes("/media/_files/new1.txt", &[])?.0, StatusCode::NOT_FOUND);
+    let res = restored.request_as(Some(&rex), Method::POST, &format!("/approvals/{}/approve", pending), None, &[])?;
+    assert_eq!(res.body["status"], "approved", "{}", res.body);
+    assert_eq!(restored.get_bytes("/media/_files/new1.txt", &[])?.2, b"n1".to_vec());
+
+    // Deleting the tessellation drops its submissions.
+    assert!(server.request(Method::DELETE, "/tessellations/media", None, &[])?.status.is_success());
+    assert_eq!(server.request(Method::GET, "/approvals", None, &[])?.body["submissions"], json!([]));
+    assert_eq!(server.request(Method::GET, &format!("/approvals/{}", pending), None, &[])?.status, StatusCode::NOT_FOUND);
+    Ok(())
+}

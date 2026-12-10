@@ -767,3 +767,57 @@ join_as = \"p1\"
     })?;
     Ok(())
 }
+
+/// File approvals on a split lattice: a submission is in its file's partition, the list
+/// merges every partition's, and a decision or a content download sent to either hex
+/// runs where the submission is.
+#[test]
+fn file_approvals_route_to_the_submissions_partition() -> Result<()> {
+    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let a = TestServer::start_with(lattice_hex(&ports, 0, 2048))?;
+    let b = TestServer::start_with(lattice_hex(&ports, 1, 1024))?;
+    let role = |s: &TestServer| -> Result<String> { Ok(s.request(Method::GET, "/status", None, &[])?.body["hex_type"].as_str().unwrap_or_default().to_string()) };
+    wait_until(Duration::from_secs(30), "one Overseer and a replica", || Ok(role(&a)? == "Overseer" && role(&b)? != "Overseer"))?;
+    let (ida, idb) = (hex_id(&a)?, hex_id(&b)?);
+    let map = json!([
+        { "id": 0, "slices": (0..32).collect::<Vec<u32>>(), "hexes": [ida] },
+        { "id": 1, "slices": (32..64).collect::<Vec<u32>>(), "hexes": [idb] },
+    ]);
+    let res = a.request(Method::PUT, "/status/partitions", Some(&json!({ "password": TEST_ADMIN_PASSWORD, "partitions": map })), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    wait_until(Duration::from_secs(30), "B to lead partition 1", || Ok(b.request(Method::GET, "/status/partitions", None, &[])?.body["this_hex"] == 1 && role(&b)? == "Overseer"))?;
+
+    assert_eq!(a.request(Method::POST, "/tessellations", Some(&json!({ "name": "media", "kind": "files" })), &[])?.status, 201);
+    let rex = a.user_with_roles("rex", json!([{ "name": "reader", "tessellations": ["*"] }]))?;
+    let rules = json!({ "default": { "reviewers": ["rex@example.com"], "required": 1 }, "tessellations": { "media": { "enabled": true } } });
+    assert_eq!(b.request(Method::PUT, "/approvals/rules", Some(&rules), &[])?.status, 200, "the rules are partition 0's, from either hex");
+    // B uploads only once it has partition 0's rules.
+    wait_until(Duration::from_secs(30), "B to have the rules", || {
+        Ok(b.request(Method::GET, "/approvals/rules", None, &[("x-hexdb-partition-local", "1")])?.body["rules"]["tessellations"]["media"]["enabled"] == true)
+    })?;
+
+    // One upload on each hex: each submission is in its uploading hex's partition.
+    let mut ids = Vec::new();
+    for (server, low, name) in [(&a, true, "a.txt"), (&b, false, "b.txt")] {
+        let res = server.send_bytes(Method::PUT, &format!("/media/_files/{}", name), name.as_bytes().to_vec(), &[])?;
+        assert_eq!(res.status, 202, "{}", res.body);
+        let id: ulid::Ulid = res.body["id"].as_str().unwrap_or_default().parse()?;
+        assert_eq!(hexdb_core::slicing::slice_of("_approvals", id) < 32, low, "{} in the wrong partition", name);
+        ids.push(id.to_string());
+    }
+    for server in [&a, &b] {
+        let list = server.request_as(Some(&rex), Method::GET, "/approvals?waiting=true", None, &[])?;
+        assert_eq!(list.body["submissions"].as_array().map(Vec::len), Some(2), "merged from both partitions: {}", list.body);
+    }
+
+    // Partition 1's submission, read, downloaded and approved through A.
+    let id = &ids[1];
+    assert_eq!(a.request_as(Some(&rex), Method::GET, &format!("/approvals/{}", id), None, &[])?.body["name"], "b.txt");
+    assert_eq!(a.get_bytes_as(Some(&rex), &format!("/approvals/{}/content", id), &[])?.2, b"b.txt".to_vec());
+    let res = a.request_as(Some(&rex), Method::POST, &format!("/approvals/{}/approve", id), None, &[])?;
+    assert_eq!(res.body["status"], "approved", "{}", res.body);
+    let file_id: ulid::Ulid = res.body["file_id"].as_str().unwrap_or_default().parse()?;
+    assert!(hexdb_core::slicing::slice_of("media", file_id) >= 32, "the file is in its submission's partition");
+    assert_eq!(b.get_bytes("/media/_files/b.txt", &[])?.2, b"b.txt".to_vec());
+    Ok(())
+}

@@ -233,6 +233,14 @@ fn view(doc: &Document) -> Value {
     Value::Object(out)
 }
 
+/// True for an address on a domain reserved never to deliver (RFC 2606, 6761, 6762):
+/// demo and test users' addresses, which approval emails skip.
+fn undeliverable(email: &str) -> bool {
+    let domain = email.rsplit_once('@').map(|(_, d)| d.trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default();
+    ["test", "example", "invalid", "localhost", "local"].iter().any(|tld| domain == *tld || domain.ends_with(&format!(".{}", tld)))
+        || ["example.com", "example.net", "example.org"].iter().any(|d| domain == *d || domain.ends_with(&format!(".{}", d)))
+}
+
 /// What happened to a submission, for the emails it sends ([`HexDBEngine::notify_approval`]).
 #[derive(Debug, Clone)]
 pub enum ApprovalEvent {
@@ -373,9 +381,11 @@ impl HexDBEngine {
         // A new file's ID is reserved now; the submission's is drawn in the same slice, so
         // on a partitioned lattice both are in one partition and move together.
         let file_id = existing.as_ref().map(|(d, _)| d.id).unwrap_or_else(|| self.new_document_id(new.tess));
-        // The quota is charged when it goes live; checked now so a submission that
-        // couldn't be stored isn't reviewed for nothing.
-        self.check_quota(&principal.login, new.tess, new.size, existing.is_none()).await?;
+        // The quota is charged when it goes live; checked now, with the uploader's other
+        // pending uploads, so a submission that couldn't be stored isn't reviewed for
+        // nothing and pending uploads can't pile up past the quota.
+        let pending = self.pending_usage(&principal.login).await?;
+        self.check_quota_with(&principal.login, new.tess, new.size, existing.is_none(), pending).await?;
         let users = crate::users::list_users(self).await?;
         let reviewers: Vec<Value> = rule
             .reviewers
@@ -469,6 +479,22 @@ impl HexDBEngine {
 
     fn decided_by(map: &Map<String, Value>, login: &str) -> bool {
         map.get("decisions").and_then(Value::as_array).into_iter().flatten().any(|d| d.get("by").and_then(Value::as_str) == Some(login))
+    }
+
+    /// What `login`'s pending submissions would add to their quota usage (in this
+    /// partition: a submission is in its file's).
+    async fn pending_usage(&self, login: &str) -> Result<super::quotas::QuotaUsage> {
+        let mut usage = super::quotas::QuotaUsage::default();
+        if !self.tessellation_exists(APPROVALS_TESSELLATION) {
+            return Ok(usage);
+        }
+        let filter = crate::filter::Filter::parse(&json!({ "uploaded_by": login, "status": "pending" }))?;
+        for doc in self.matching_documents(APPROVALS_TESSELLATION, &filter).await? {
+            let map = as_map(&doc);
+            usage.bytes += map.get("size").and_then(Value::as_u64).unwrap_or(0);
+            usage.files += u64::from(map.get("base_version").is_none_or(Value::is_null));
+        }
+        Ok(usage)
     }
 
     /// Pending submissions in `tess` (to warn before turning its approvals off).
@@ -836,7 +862,7 @@ impl HexDBEngine {
                 (logins, format!("New comment: {}", file), format!("{} commented on the submission of {} in '{}':\n\n{}", by, file, tess, body))
             }
         };
-        let mut to: Vec<String> = logins.iter().filter(|l| l.as_str() != by).filter_map(|l| email_of(l)).collect();
+        let mut to: Vec<String> = logins.iter().filter(|l| l.as_str() != by).filter_map(|l| email_of(l)).filter(|e| !undeliverable(e)).collect();
         to.sort_unstable_by_key(|e| e.to_ascii_lowercase());
         to.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         for address in to {
@@ -879,6 +905,16 @@ mod tests {
     fn sha(body: &str) -> String {
         use sha2::Digest;
         hex::encode(sha2::Sha256::digest(body.as_bytes()))
+    }
+
+    #[test]
+    fn reserved_domains_are_never_mailed() {
+        for email in ["demo@example.com", "a@reviewers.example", "b@x.test", "c@hexdb.local", "d@foo.invalid", "e@localhost"] {
+            assert!(undeliverable(email), "{}", email);
+        }
+        for email in ["rex@mail.hexdb.dev", "ana@examples.com", "x@test.io"] {
+            assert!(!undeliverable(email), "{}", email);
+        }
     }
 
     #[tokio::test]

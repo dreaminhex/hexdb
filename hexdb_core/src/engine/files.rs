@@ -1262,20 +1262,24 @@ impl HexDBEngine {
         Ok(purged)
     }
 
-    /// Drop a files tessellation's trashed files (when the tessellation is deleted).
+    /// Drop a files tessellation's trashed files and submissions (when the tessellation is deleted).
     pub(crate) async fn drop_trash_of(&self, tess: &str) -> Result<()> {
-        if !self.tessellation_exists(TRASH_TESSELLATION) {
-            return Ok(());
-        }
-        let filter = Filter::parse(&json!({ "from": tess }))?;
-        let items: Vec<BatchItem> = self
-            .matching_documents(TRASH_TESSELLATION, &filter)
-            .await?
-            .into_iter()
-            .map(|d| BatchItem { key: DocKey::new(TRASH_TESSELLATION, d.id), op: WalOp::Delete { tessellation: TRASH_TESSELLATION.into(), id: d.id }, expected_seq: None })
-            .collect();
-        for batch in items.chunks(1000) {
-            files::as_internal(self.commit(batch.to_vec())).await?;
+        // Its submissions go with it (pending ones could never go live); the audit
+        // trail keeps their decisions.
+        for (holder, field) in [(TRASH_TESSELLATION, "from"), (approvals::APPROVALS_TESSELLATION, "tessellation")] {
+            if !self.tessellation_exists(holder) {
+                continue;
+            }
+            let filter = Filter::parse(&json!({ field: tess }))?;
+            let items: Vec<BatchItem> = self
+                .matching_documents(holder, &filter)
+                .await?
+                .into_iter()
+                .map(|d| BatchItem { key: DocKey::new(holder, d.id), op: WalOp::Delete { tessellation: holder.into(), id: d.id }, expected_seq: None })
+                .collect();
+            for batch in items.chunks(1000) {
+                files::as_internal(self.commit(batch.to_vec())).await?;
+            }
         }
         Ok(())
     }
