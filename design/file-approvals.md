@@ -1,6 +1,6 @@
 # Design: file approvals (3.1)
 
-Status: proposal, 2026-12-10. The user's requirements (2026-12-09 and 2026-12-10) are below. Open questions are at the end. Nothing is built until they are answered.
+Status: decided, 2026-12-10. The user's requirements (2026-12-09 and 2026-12-10) are below. The user's decisions are at the end.
 
 ## Requirements (user)
 
@@ -74,12 +74,12 @@ Status: proposal, 2026-12-10. The user's requirements (2026-12-09 and 2026-12-10
 - Upgrade: existing files carry no `approval` field and stay live. Turning approvals on doesn't hide them.
 - Restore and PITR: `_approvals` restores with the files it describes.
 
-## Open questions (for the user)
+## Decisions (user, 2026-12-10)
 
-1. **Scope of the rule:** one rule for the whole lattice, or per files tessellation (optionally per folder)?
-2. **Who may decline:** does one decline block the file, like GitHub's "request changes", or are declines only counted until N approvals arrive?
-3. **Must every thread be resolved** before a file can go live?
-4. **Do administrators' and reviewers' own uploads skip approval?** An uploader never approves their own submission.
-5. **Reviewer emails that aren't lattice users:** reject them, or invite them as users with read access to the submission?
-6. **Turning approvals off with submissions pending:** approve them all, or leave them hidden until each is decided?
-7. **Rollback:** is it live at once (proposed), or does it need approval too?
+1. **Rule scope:** per files tessellation, with a lattice-wide default (reviewers and required count) that a tessellation inherits unless it sets its own. Turning approvals on is per tessellation as well, off by default.
+2. **Declines:** one decline blocks, like "request changes". The submission is declined and the uploader is notified. A fix is a new upload, which makes a new submission.
+3. **Threads:** every thread must be resolved before a file can go live. The N-th approval is recorded, but the version goes live only when no thread is open. The UI shows what's blocking.
+4. **No bypass:** with approvals on, every upload is reviewed, administrators' and reviewers' uploads included. An uploader can't approve their own submission, so a rule needs at least `required` reviewers other than the uploader. If a submission can't reach that number, it says so and an administrator must change the reviewers.
+5. **Reviewer emails** must belong to existing lattice users. Other addresses are rejected on save.
+6. **Turning approvals off** leaves pending submissions pending, and they can still be decided. The toggle warns with the count.
+7. **Rollback** to an earlier approved version is live at once, for administrators and reviewers. The uploader is notified, and the rollback is audited.
