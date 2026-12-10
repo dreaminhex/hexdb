@@ -792,8 +792,9 @@ fn file_approvals_route_to_the_submissions_partition() -> Result<()> {
     let rules = json!({ "default": { "reviewers": ["rex@example.com"], "required": 1 }, "tessellations": { "media": { "enabled": true } } });
     assert_eq!(b.request(Method::PUT, "/approvals/rules", Some(&rules), &[])?.status, 200, "the rules are partition 0's, from either hex");
     // B uploads only once it has partition 0's rules.
-    wait_until(Duration::from_secs(30), "B to have the rules", || {
-        Ok(b.request(Method::GET, "/approvals/rules", None, &[("x-hexdb-partition-local", "1")])?.body["rules"]["tessellations"]["media"]["enabled"] == true)
+    wait_until(Duration::from_secs(30), "B to have the rules and the tessellation", || {
+        Ok(b.request(Method::GET, "/approvals/rules", None, &[("x-hexdb-partition-local", "1")])?.body["rules"]["tessellations"]["media"]["enabled"] == true
+            && b.request(Method::GET, "/tessellations/media", None, &[("x-hexdb-partition-local", "1")])?.status == 200)
     })?;
 
     // One upload on each hex: each submission is in its uploading hex's partition.
