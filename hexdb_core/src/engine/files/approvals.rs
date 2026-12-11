@@ -830,7 +830,7 @@ impl HexDBEngine {
                 reviewers.iter().filter(|r| r.as_str() != uploader).cloned().collect(),
                 format!("Review needed: {}", file),
                 format!(
-                    "{} uploaded {} to '{}'. It needs {} approval(s) before it goes live.\n\nOpen Reviews in the HexDB admin UI to approve or decline it.",
+                    "{} uploaded {} to '{}'. It needs {} approval(s) before it goes live.",
                     uploader,
                     file,
                     tess,
@@ -865,10 +865,37 @@ impl HexDBEngine {
         let mut to: Vec<String> = logins.iter().filter(|l| l.as_str() != by).filter_map(|l| email_of(l)).filter(|e| !undeliverable(e)).collect();
         to.sort_unstable_by_key(|e| e.to_ascii_lowercase());
         to.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        if to.is_empty() {
+            return;
+        }
+        // A button straight to the submission, when the lattice knows its public address.
+        let label = match &event {
+            ApprovalEvent::Submitted => "Review the file",
+            ApprovalEvent::Comment { .. } => "Open the discussion",
+            _ => "Open in HexDB",
+        };
+        let link = crate::alerts::ui_link(self, &format!("reviews?id={}", get("id")));
+        let (text, html) = approval_message(&self.config.network.lattice_name, &subject, &text, label, link.as_deref());
         for address in to {
-            if let Err(e) = crate::email::send(self, std::slice::from_ref(&address), &subject, &text).await {
+            if let Err(e) = crate::email::send_html(self, std::slice::from_ref(&address), &subject, &text, &html).await {
                 tracing::warn!("⚠️ Approval email to {} not sent: {:#}", address, e);
             }
+        }
+    }
+}
+
+/// An approval email's text and HTML: the message, then a button to `link` when there
+/// is one (in the text, the link itself; without one, where to look).
+fn approval_message(lattice: &str, subject: &str, text: &str, label: &str, link: Option<&str>) -> (String, String) {
+    use crate::email_layout as layout;
+    let paragraphs: String = text.split("\n\n").filter(|p| !p.trim().is_empty()).map(layout::para).collect();
+    let first = text.lines().next().unwrap_or_default();
+    match link {
+        Some(url) => (format!("{}\n\n{}: {}", text, label, url), layout::page(lattice, subject, first, &(paragraphs + &layout::button(label, url)))),
+        None => {
+            let text = format!("{}\n\nOpen Reviews in the HexDB admin UI.", text);
+            let html = layout::from_text(lattice, subject, &text);
+            (text, html)
         }
     }
 }
@@ -905,6 +932,15 @@ mod tests {
     fn sha(body: &str) -> String {
         use sha2::Digest;
         hex::encode(sha2::Sha256::digest(body.as_bytes()))
+    }
+
+    #[test]
+    fn approval_emails_link_to_the_submission() {
+        let (text, html) = approval_message("lab", "Review needed: /a.txt", "rex uploaded /a.txt.", "Review the file", Some("https://lab.example/ui/reviews?id=01ABC"));
+        assert!(text.ends_with("Review the file: https://lab.example/ui/reviews?id=01ABC"), "{}", text);
+        assert!(html.contains(r#"href="https://lab.example/ui/reviews?id=01ABC""#) && html.contains(">Review the file</a>"));
+        let (text, html) = approval_message("lab", "Review needed: /a.txt", "rex uploaded /a.txt.", "Review the file", None);
+        assert!(text.ends_with("Open Reviews in the HexDB admin UI.") && !html.contains("href=\"http"));
     }
 
     #[test]

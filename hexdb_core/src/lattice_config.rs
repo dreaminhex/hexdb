@@ -159,6 +159,7 @@ pub const CONFIG: &[ConfigDef] = &[
     def("ai.embeddings.user_daily_tokens", ConfigKind::Integer { min: 0, max: 1_000_000_000 }, "200000", "Most tokens one user's similarity searches by text may use per day (0: no limit beyond the monthly budget)."),
     secret("email.smtp_url", "SMTP server for outbound email, with its credentials: smtps://user:password@smtp.example.com:465 (TLS), or smtp://user:password@host:587?tls=required (STARTTLS). Empty: no email."),
     text("email.from", "Sender of outbound email, e.g. HexDB <hexdb@example.com>."),
+    def("email.link_url", ConfigKind::Url, "\"\"", "This lattice's public address (e.g. https://hexdb.example.com), for the buttons and links in its emails, such as Review on an upload waiting for approval. Empty: oauth.resource, or the emails go without links."),
     def("security.review.enabled", ConfigKind::Boolean, "false", "Have the AI review the audit trail for signs of attack or misuse every security.review.interval_hours, and email administrators (and send the alert channels) what it finds of security.review.notify_severity or worse."),
     def("security.review.interval_hours", ConfigKind::Integer { min: 1, max: 24 }, "24", "Hours between security reviews; each covers the time since the last."),
     text("security.review.recipients", "Addresses security reviews are emailed to, separated by commas. Empty: every administrator with an email address."),

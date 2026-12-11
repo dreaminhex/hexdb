@@ -1657,7 +1657,7 @@ A tessellation uses the default's reviewers and count unless it sets its own. Re
 
 **Rollback.** An administrator, or a reviewer of an approved submission, can roll it back while its version is still the file's current one. A new version is undone by restoring the version before it, as a new version; a new file goes to the trash. Both are live at once. Earlier versions were all live once, so restoring a version directly needs no approval.
 
-**Notifications.** With outbound email set up (`email.*`), reviewers are emailed when a file is submitted, the uploader when it is approved, declined or rolled back, and the other participants when someone comments. Addresses on domains reserved never to deliver (`example.com`, `.example`, `.test`, `.invalid`, `.local`, `localhost`) are skipped, so demo and test users are never mailed. The Reviews page lists submissions either way, and the navigation shows how many are waiting for you.
+**Notifications.** With outbound email set up (`email.*`), reviewers are emailed when a file is submitted, the uploader when it is approved, declined or rolled back, and the other participants when someone comments. Addresses on domains reserved never to deliver (`example.com`, `.example`, `.test`, `.invalid`, `.local`, `localhost`) are skipped, so demo and test users are never mailed. Each email has a button straight to the submission on the Reviews page (`/ui/reviews?id=...`) when `email.link_url` is set to the lattice's public address (e.g. `hexdb config set email.link_url https://hexdb.example.com`; `oauth.resource` is used when it isn't); without either, it says to open Reviews. The Reviews page lists submissions either way, and the header's bell shows how many are waiting.
 
 **Quotas.** A submission is checked against its uploader's quota when it is submitted, counting their other pending uploads, so pending uploads can't pile up past it. It is charged only when it goes live.
 
@@ -3004,6 +3004,7 @@ hexdb config rollback 3 -m "bad key"
 | `ai.monthly_token_budget` | 1,000,000 | Tokens AI features may use per calendar month (0: no limit) |
 | `ai.max_concurrent_calls` | 8 | AI provider calls one hex makes at once; more wait up to 30 s for a turn (0: no limit) |
 | `email.smtp_url`, `email.from` | empty | Outbound email: the SMTP server (a secret) and the sender; see [AI security reviews](#ai-security-reviews) |
+| `email.link_url` | empty | The lattice's public address, for buttons and links in its emails (empty: `oauth.resource`); see [File approvals](#file-approvals) |
 | `security.review.enabled` | false | Have the AI review the audit trail on a schedule |
 | `security.review.interval_hours` | 24 | Hours between reviews (1 to 24) |
 | `security.review.recipients` | empty | Who flagged reviews are emailed to (empty: administrators with an email address) |

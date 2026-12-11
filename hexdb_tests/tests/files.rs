@@ -931,7 +931,7 @@ fn mail(inbox: &std::sync::mpsc::Receiver<String>, wait: std::time::Duration) ->
 fn approvals_keep_existing_files_count_pending_email_and_restore() -> Result<()> {
     let server = files_server()?;
     let (smtp, inbox) = mock_smtp()?;
-    let res = server.request(Method::PUT, "/config", Some(&json!({ "changes": { "email.smtp_url": format!("smtp://127.0.0.1:{}", smtp), "email.from": "HexDB <hexdb@mail.hexdb.dev>" } })), &[])?;
+    let res = server.request(Method::PUT, "/config", Some(&json!({ "changes": { "email.smtp_url": format!("smtp://127.0.0.1:{}", smtp), "email.from": "HexDB <hexdb@mail.hexdb.dev>", "email.link_url": "https://lab.hexdb.dev/" } })), &[])?;
     assert!(res.status.is_success(), "{}", res.body);
     let una = server.user_with_roles("una", json!([{ "name": "writer", "tessellations": ["media"] }]))?;
     let rex = server.user_with_roles("rex", json!([{ "name": "reader", "tessellations": ["*"] }]))?;
@@ -955,6 +955,9 @@ fn approvals_keep_existing_files_count_pending_email_and_restore() -> Result<()>
     let sent = mail(&inbox, std::time::Duration::from_secs(5));
     assert_eq!(sent.len(), 1, "{:?}", sent);
     assert!(sent[0].contains("rex@mail.hexdb.dev") && sent[0].contains("Review needed: /old.txt"), "{}", sent[0]);
+    // With a button straight to the submission (email.link_url).
+    let review = format!("https://lab.hexdb.dev/ui/reviews?id=3D{}", v2.body["id"].as_str().unwrap());
+    assert!(sent[0].replace("=\r\n", "").contains(&review), "{}", sent[0]);
 
     // una has 1 live file of 2: one new pending file fits, a second doesn't.
     assert_eq!(server.send_bytes_as(Some(&una), Method::PUT, "/media/_files/new1.txt", b"n1".to_vec())?.status, StatusCode::ACCEPTED);

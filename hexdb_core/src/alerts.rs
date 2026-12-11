@@ -252,10 +252,13 @@ fn link(engine: &HexDBEngine) -> Option<String> {
     ui_link(engine, "security-reviews")
 }
 
-/// A page of the admin UI at the lattice's public address (`oauth.resource`), if one is set.
+/// A page of the admin UI at the lattice's public address (`email.link_url`, else
+/// `oauth.resource`), if one is set.
 pub(crate) fn ui_link(engine: &HexDBEngine, page: &str) -> Option<String> {
-    let base = engine.config_value("oauth.resource");
-    let base = base.as_str().map(|s| s.trim().trim_end_matches('/')).filter(|s| !s.is_empty())?;
+    let base = ["email.link_url", "oauth.resource"].into_iter().find_map(|key| {
+        let value = engine.config_value(key);
+        value.as_str().map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty())
+    })?;
     Some(format!("{}/ui/{}", base, page))
 }
 

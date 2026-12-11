@@ -61,6 +61,15 @@ impl Tone {
     }
 }
 
+/// A call-to-action button linking to `url` (HTML; bulletproof for Outlook too).
+pub fn button(label: &str, url: &str) -> String {
+    format!(
+        r#"<table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:separate;margin:4px 0 20px 0"><tr><td align="center" bgcolor="{BRAND}" style="background:{BRAND};border-radius:6px"><a href="{url}" target="_blank" style="display:inline-block;padding:12px 22px;font-family:{FONT};font-size:15px;font-weight:700;color:#ffffff;text-decoration:none;border-radius:6px">{label}</a></td></tr></table>"#,
+        url = esc(url),
+        label = esc(label),
+    )
+}
+
 /// A colored banner: a bold line, then more (HTML).
 pub fn banner(tone: Tone, title: &str, body_html: &str) -> String {
     let (bg, border, ink) = tone.colors();
@@ -171,5 +180,7 @@ mod tests {
         assert_eq!(Tone::for_severity("high"), Tone::Danger);
         let text = from_text("lab", "T", "First line\nsecond\n\nNext paragraph");
         assert!(text.contains("First line<br>second") && text.contains("Next paragraph"));
+        let cta = button("Review <it>", "https://x.example/ui/reviews?id=1&a=2");
+        assert!(cta.contains(r#"href="https://x.example/ui/reviews?id=1&amp;a=2""#) && cta.contains("Review &lt;it&gt;"));
     }
 }
