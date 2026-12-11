@@ -104,7 +104,7 @@ fn is_lattice_route(method: &Method, path: &str) -> bool {
         Method::GET => {
             matches!(rest, "snapshot" | "catalog" | "changes" | "control/hexes") || one_segment("snapshot/") || one_segment("slice-snapshot/") || one_segment("chunks/")
         }
-        Method::POST => matches!(rest, "revoke" | "audit" | "ai-usage" | "content" | "ai-tool" | "security-review" | "throttle" | "share-download" | "elect" | "vote" | "rehash-key" | "mfa-step" | "first-password" | "retire" | "control/retire" | "tx/prepare" | "tx/finish" | "tx/decision" | "tx/read" | "tx/match" | "tx/history" | "tx/index" | "tx/cut" | "tx/move"),
+        Method::POST => matches!(rest, "revoke" | "audit" | "ai-usage" | "content" | "ai-tool" | "security-review" | "throttle" | "share-download" | "elect" | "vote" | "rehash-key" | "mfa-step" | "first-password" | "retire" | "control/retire" | "access" | "update-self" | "audit-archive" | "control/audit-archive" | "tx/prepare" | "tx/finish" | "tx/decision" | "tx/read" | "tx/match" | "tx/history" | "tx/index" | "tx/cut" | "tx/move"),
         _ => false,
     }
 }
@@ -681,6 +681,24 @@ pub async fn revoke_key(State(engine): Engine, Auth(principal): Auth, Path(id): 
 mod tests {
     use super::*;
 
+    /// Every hex-to-hex route the router serves is let through to its own signature
+    /// check; one missing here answers 401 to every hex (as /lattice/access once did).
+    #[test]
+    fn every_lattice_route_is_listed() {
+        let routes = include_str!("routes.rs");
+        let mut checked = 0;
+        for line in routes.lines() {
+            let Some(rest) = line.trim().strip_prefix(".route(\"/lattice/") else { continue };
+            let (path, handler) = rest.split_once('"').unwrap();
+            let method = if handler.contains("post(") { Method::POST } else { Method::GET };
+            let path: Vec<&str> = path.split('/').map(|seg| if seg.starts_with('{') { "x" } else { seg }).collect();
+            let path = format!("/lattice/{}", path.join("/"));
+            assert!(is_lattice_route(&method, &path), "{} {} is routed but not let through", method, path);
+            checked += 1;
+        }
+        assert!(checked > 20, "found {} lattice routes", checked);
+    }
+
     #[test]
     fn same_origin_accepts_the_host_a_trusted_proxy_reports() {
         let headers = |pairs: &[(&'static str, &str)]| {
@@ -712,6 +730,10 @@ mod tests {
             (Method::POST, "/lattice/tx/decision"),
             (Method::GET, "/lattice/control/hexes"),
             (Method::POST, "/lattice/control/retire"),
+            (Method::POST, "/lattice/access"),
+            (Method::POST, "/lattice/update-self"),
+            (Method::POST, "/lattice/audit-archive"),
+            (Method::POST, "/lattice/control/audit-archive"),
             (Method::POST, "/auth/login"),
             (Method::GET, "/health"),
             (Method::GET, "/ready"),

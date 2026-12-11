@@ -223,3 +223,24 @@ fn min_acks_covers_the_content_of_uploaded_files() -> Result<()> {
     assert!(body == data, "the replica's copy is the whole file ({} of {} bytes)", body.len(), data.len());
     Ok(())
 }
+
+#[test]
+fn replicas_pass_sign_ins_to_the_overseers_access_log() -> Result<()> {
+    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let overseer = TestServer::start_with(pair(ports, 0, 2048, ""))?;
+    let replica = TestServer::start_with(pair(ports, 1, 1024, ""))?;
+    let first = overseer.insert("notes", &json!({ "n": 1 }))?;
+    wait_until(Duration::from_secs(30), "the first sync", || has(&replica, &first))?;
+
+    let name = replica.request(Method::GET, "/health", None, &[])?.body["name"].clone();
+    let login = json!({ "login": hexdb_tests::TEST_ADMIN_LOGIN, "password": hexdb_tests::TEST_ADMIN_PASSWORD });
+    for _ in 0..3 {
+        assert_eq!(replica.request_as(None, Method::POST, "/auth/login", Some(&login), &[])?.status, reqwest::StatusCode::OK);
+    }
+    wait_until(Duration::from_secs(15), "the replica's sign-ins in the Overseer's access log", || {
+        let log = overseer.request(Method::GET, "/audit/access", None, &[])?.body;
+        let from_replica = log["entries"].as_array().into_iter().flatten().filter(|e| e["hex"] == name).count();
+        Ok(from_replica >= 3)
+    })?;
+    Ok(())
+}
