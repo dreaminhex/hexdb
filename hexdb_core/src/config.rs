@@ -110,6 +110,10 @@ pub struct NetworkConfig {
     /// Host other hexes should use to reach this one, when the endpoints bind 0.0.0.0.
     #[serde(default)]
     pub advertise_host: Option<String>,
+    /// The lattice's public address (e.g. https://hexdb.example.com), for links in its
+    /// emails when the lattice configuration's `email.link_url` isn't set. Hosting sets it.
+    #[serde(default)]
+    pub public_url: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -858,6 +862,7 @@ impl Default for HexConfig {
                 previous_lattice_secrets: Vec::new(),
                 trusted_proxies: Vec::new(),
                 advertise_host: None,
+                public_url: String::new(),
             },
             security: SecurityConfig {
                 admin_login: "hexdbadmin".into(),

@@ -253,12 +253,14 @@ fn link(engine: &HexDBEngine) -> Option<String> {
 }
 
 /// A page of the admin UI at the lattice's public address (`email.link_url`, else
-/// `oauth.resource`), if one is set.
+/// `oauth.resource`, else this hex's `network.public_url`), if one is set.
 pub(crate) fn ui_link(engine: &HexDBEngine, page: &str) -> Option<String> {
-    let base = ["email.link_url", "oauth.resource"].into_iter().find_map(|key| {
-        let value = engine.config_value(key);
-        value.as_str().map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty())
-    })?;
+    let base = ["email.link_url", "oauth.resource"]
+        .into_iter()
+        .map(|key| engine.config_value(key).as_str().unwrap_or_default().to_string())
+        .chain(std::iter::once(engine.config.network.public_url.clone()))
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .find(|s| !s.is_empty())?;
     Some(format!("{}/ui/{}", base, page))
 }
 
