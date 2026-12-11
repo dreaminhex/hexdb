@@ -12,7 +12,7 @@ It needs Java 11 or later and has no dependencies.
   <dependency>
     <groupId>com.dreaminhex</groupId>
     <artifactId>hexdb-jdbc</artifactId>
-    <version>3.1.2</version>
+    <version>3.1.3</version>
   </dependency>
   ```
 
