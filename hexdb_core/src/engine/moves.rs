@@ -224,6 +224,9 @@ pub(crate) struct MoveRuntime {
     copy: Mutex<Option<CopyTask>>,
     /// Wakes the move task (a copy was asked for).
     pub(crate) wake: tokio::sync::Notify,
+    /// Held while a move record is read, changed and saved where an administrator's abort
+    /// can race the move task (partition 0's Overseer), so neither save loses the other's.
+    record: tokio::sync::Mutex<()>,
 }
 
 /// The fence record of a slice: one per slice, so its ID tells the slice.
@@ -664,6 +667,11 @@ impl HexDBEngine {
         Ok(moves)
     }
 
+    /// A move's record as stored now.
+    async fn stored_move(&self, id: Ulid) -> Result<Option<SliceMove>> {
+        Ok(self.get_system_document(MOVES_TESSELLATION, id).await?.and_then(|d| serde_json::from_value(d.data_json()).ok()))
+    }
+
     async fn save_move(&self, mv: &mut SliceMove) -> Result<()> {
         mv.updated_ms = now_ms();
         // A crossing step: the record follows what the partitions did (see `engine::cuts`).
@@ -724,6 +732,7 @@ impl HexDBEngine {
 
     /// Ask the move under way to stop (before its flip; after it, it finishes).
     pub async fn abort_move(&self) -> Result<SliceMove> {
+        let _record = self.partitions.moves.record.lock().await;
         let Some(mut mv) = self.slice_moves().await?.into_iter().find(|m| m.state.in_progress()) else {
             bail!(EngineError::NotFound("No slice is moving.".into()));
         };
@@ -946,6 +955,10 @@ impl HexDBEngine {
                 if progress.snapshot_done && progress.published.saturating_sub(progress.applied) <= CLOSE_BEHIND {
                     match net.moves(mv.from, MoveCall::Fence { slice: mv.slice, id: mv.id }).await {
                         Ok(fence) => {
+                            // An abort asked for while the source fenced is kept: the next
+                            // round undoes the move (unfencing the slice) instead of flipping.
+                            let _record = self.partitions.moves.record.lock().await;
+                            mv.abort_requested |= self.stored_move(mv.id).await?.is_some_and(|m| m.abort_requested);
                             mv.state = MoveState::Fenced;
                             mv.fence_hex = fence["hex"].as_str().unwrap_or_default().to_string();
                             mv.source_history = fence["history"].as_str().unwrap_or_default().to_string();
@@ -971,6 +984,12 @@ impl HexDBEngine {
                     return Ok(());
                 }
                 if progress.history == mv.source_history && progress.applied >= mv.fence_seq && progress.replicated {
+                    // No abort can come in between this check and the flip.
+                    let _record = self.partitions.moves.record.lock().await;
+                    if self.stored_move(mv.id).await?.is_some_and(|m| m.abort_requested) {
+                        mv.abort_requested = true;
+                        return self.begin_abort(&mut mv, "An administrator stopped the move.").await;
+                    }
                     self.flip_slice(mv.slice, mv.from, mv.to).await?;
                     mv.state = MoveState::Flipped;
                     mv.flipped_ms = now_ms();
