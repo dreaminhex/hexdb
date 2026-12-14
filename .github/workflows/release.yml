@@ -25,6 +25,9 @@ name: Release
 #                                            MAVEN_GPG_PRIVATE_KEY (+ MAVEN_GPG_PASSPHRASE)
 
 on:
+  # A tag created by GITHUB_TOKEN does not trigger push workflows. The one-time
+  # 3.1.7 job dispatches this same workflow on the tag, subject to verify below.
+  workflow_dispatch:
   push:
     # v and a digit: "v*" also matched the extension's vscode-v* tags and ran a whole release.
     tags: ["v[0-9]*"]
@@ -41,6 +44,7 @@ jobs:
   # Nothing is published unless CI passed on this exact commit: the tag must point at a commit
   # pushed to main (or a features/ branch) whose CI run succeeded. Builds go ahead meanwhile.
   verify:
+    if: github.event_name == 'push' || github.ref == 'refs/tags/v3.1.7'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:

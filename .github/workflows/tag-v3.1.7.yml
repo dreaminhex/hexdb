@@ -1,0 +1,98 @@
+name: Tag HexDB 3.1.7
+
+# One release only. No checkout or PR code runs with write permissions.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: hexdb-tag-v3.1.7
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'dreaminhex/hexdb' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_sha == github.sha &&
+      contains(github.event.workflow_run.head_commit.message, '3.1.7')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      eligible: ${{ steps.check.outputs.eligible }}
+    steps:
+      - name: Require the merged release PR, its predecessor and the main checks
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          merge=$(gh api "$repo/pulls/103" --jq 'select(.merged and .base.ref == "main" and .head.ref == "3.1.7") | .merge_commit_sha')
+          if [[ "$merge" != "$GITHUB_SHA" ]]; then
+            echo "Only the merge of #103 can tag v3.1.7."
+            exit 0
+          fi
+          prev=$(gh api "$repo/pulls/102" --jq 'select(.merged and .base.ref == "main") | .merge_commit_sha')
+          [[ "$prev" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(gh api "$repo/compare/$prev...$GITHUB_SHA" --jq .status)" == ahead ]]
+          gh api "$repo/contents/hexdb_api/Cargo.toml?ref=$GITHUB_SHA" --jq .content | base64 -d | grep -Fx 'version = "3.1.7"'
+          for i in {1..30}; do
+            runs=$(gh api "$repo/actions/runs?head_sha=$GITHUB_SHA&per_page=100")
+            if jq -e '
+              def passed($path; $event):
+                [.workflow_runs[] | select(.path == $path and .event == $event and .head_branch == "main")]
+                | max_by(.id) | .conclusion == "success";
+              passed(".github/workflows/ci.yml"; "push") and
+              passed(".github/workflows/assurance.yml"; "push") and
+              passed("dynamic/github-code-scanning/codeql"; "dynamic")
+            ' <<<"$runs" >/dev/null; then
+              echo 'eligible=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::The release commit lacks passing CI, assurance or CodeQL."
+          exit 1
+
+  tag:
+    needs: check
+    if: needs.check.outputs.eligible == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Create v3.1.7 once and dispatch the existing release on that tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          tag=v3.1.7
+          [[ "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          existing=$(gh api "$repo/git/matching-refs/tags/$tag" --jq '.[] | select(.ref == "refs/tags/v3.1.7") | .object.sha')
+          if [[ -z "$existing" ]]; then
+            gh api --method POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          else
+            [[ "$existing" == "$GITHUB_SHA" ]]
+            count=$(gh api "$repo/actions/workflows/release.yml/runs?head_sha=$GITHUB_SHA" --jq .total_count)
+            if [[ "$count" != 0 ]]; then
+              echo "A release run already exists for $tag."
+              exit 0
+            fi
+          fi
+          [[ "$(gh api "$repo/git/ref/tags/$tag" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"

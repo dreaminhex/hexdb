@@ -6,6 +6,7 @@ on:
       - .dockerignore
       - docker/**
       - .github/workflows/runtime-check.yml
+      - .github/workflows/release.yml
 
 permissions:
   contents: read
