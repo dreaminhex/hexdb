@@ -25,6 +25,9 @@ name: Release
 #                                            MAVEN_GPG_PRIVATE_KEY (+ MAVEN_GPG_PASSPHRASE)
 
 on:
+  # A tag created by GITHUB_TOKEN does not trigger push workflows. The one-time
+  # 3.1.7 job dispatches this same workflow on the tag, subject to verify below.
+  workflow_dispatch:
   push:
     # v and a digit: "v*" also matched the extension's vscode-v* tags and ran a whole release.
     tags: ["v[0-9]*"]
@@ -41,6 +44,7 @@ jobs:
   # Nothing is published unless CI passed on this exact commit: the tag must point at a commit
   # pushed to main (or a features/ branch) whose CI run succeeded. Builds go ahead meanwhile.
   verify:
+    if: github.event_name == 'push' || github.ref == 'refs/tags/v3.1.7'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -286,7 +290,8 @@ jobs:
           path: drivers/java/target/hexdb-jdbc-*.jar
 
   publish:
-    needs: [verify, binaries, macos, msi, deb, jdbc]
+    # Hold the GitHub release and its downstream packages until both images pass on both architectures.
+    needs: [verify, binaries, macos, msi, deb, jdbc, image]
     runs-on: ubuntu-latest
     steps:
       # For the release notes (packaging/release-notes/<tag>.md, if there is one).
@@ -445,11 +450,7 @@ jobs:
             org.opencontainers.image.description=HexDB (slim: the server only, without script runtimes, OCR or ffmpeg)
             org.opencontainers.image.licenses=Apache-2.0
             org.opencontainers.image.version=${{ steps.tags.outputs.version }}
-      # Each architecture (arm64 emulated): its programs and script runtimes run, the server starts
-      # and runs a script function in each runtime through the API, and there's no critical
-      # vulnerability with a fix available. Scans read each architecture's own digest from the
-      # registry and check the report is for that architecture (docker/trivy_scan.sh).
-      - name: Smoke test and scan both architectures
+      - name: Smoke test full and slim on both architectures
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/hexdb@${{ steps.push.outputs.digest }}
           SLIM: ghcr.io/${{ github.repository_owner }}/hexdb@${{ steps.push-slim.outputs.digest }}
@@ -459,32 +460,47 @@ jobs:
             docker pull --quiet --platform "$platform" "$IMAGE"
             DOCKER_DEFAULT_PLATFORM="$platform" sh docker/smoke.sh "$IMAGE"
             python3 docker/smoke_server.py "$IMAGE" "$platform"
-            sh docker/trivy_scan.sh "$IMAGE" "${platform#linux/}" gate.json --exit-code 1 --severity CRITICAL --ignore-unfixed
             # Slim: the server starts and answers; scripts are refused.
             docker pull --quiet --platform "$platform" "$SLIM"
             python3 docker/smoke_server.py "$SLIM" "$platform" --slim
-            sh docker/trivy_scan.sh "$SLIM" "${platform#linux/}" gate.json --exit-code 1 --severity CRITICAL --ignore-unfixed
           done
-      # The gate above only stops fixable critical findings; the full scan of every image and
-      # architecture is kept for triage (packaging/trivy-triage.md) and attached to the release
-      # as evidence (the image-reports job): trivy-<full|slim>-<amd64|arm64>.json.
-      - name: Full scans
+      # Scan each platform digest once. Use the same unfiltered report for the release
+      # decision and the release assets. trivy_scan.sh also verifies the architecture.
+      - name: Scan full and slim on AMD64 and ARM64
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/hexdb@${{ steps.push.outputs.digest }}
           SLIM: ghcr.io/${{ github.repository_owner }}/hexdb@${{ steps.push-slim.outputs.digest }}
         run: |
           set -eu
           mkdir -p trivy
+          failed=0
           for arch in amd64 arm64; do
             for variant in full slim; do
               if [ "$variant" = full ]; then ref="$IMAGE"; else ref="$SLIM"; fi
-              sh docker/trivy_scan.sh "$ref" "$arch" "trivy/trivy-$variant-$arch.json"
+              report="trivy/trivy-$variant-$arch.json"
+              if ! sh docker/trivy_scan.sh "$ref" "$arch" "$report" --list-all-pkgs; then
+                echo "::error::Trivy scan failed for $variant linux/$arch"
+                failed=1
+                continue
+              fi
+              # Require a package inventory. Check every finding, including secrets
+              # and vulnerabilities with no FixedVersion. Finish all four reports.
+              if ! jq -e '
+                any(.Results[]; .Class == "os-pkgs" and (.Packages | type == "array" and length > 0)) and
+                all(.Results[] | .. | objects; .Severity != "HIGH" and .Severity != "CRITICAL")
+              ' "$report" >/dev/null; then
+                echo "::error::$variant linux/$arch has HIGH or CRITICAL findings or an incomplete scan. See $report"
+                failed=1
+              fi
             done
           done
+          exit "$failed"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() && hashFiles('trivy/*.json') != '' }}
         with:
           name: trivy-image
           path: trivy/*.json
+          overwrite: true
       - name: Tag the tested image
         env:
           REPO: ghcr.io/${{ github.repository_owner }}/hexdb
@@ -647,7 +663,7 @@ jobs:
           $global:LASTEXITCODE = 0
 
   npm:
-    needs: verify
+    needs: [verify, image]
     runs-on: ubuntu-latest
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -672,7 +688,7 @@ jobs:
           fi
 
   pypi:
-    needs: verify
+    needs: [verify, image]
     runs-on: ubuntu-latest
     env:
       TWINE_USERNAME: __token__
@@ -694,7 +710,7 @@ jobs:
   # GitHub's OIDC token is exchanged for a one-hour API key; nothing long-lived is
   # stored.
   nuget:
-    needs: verify
+    needs: [verify, image]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -729,7 +745,7 @@ jobs:
   # A Central Portal user token (central.sonatype.com) and a GPG key whose
   # public half is on a keyserver; the com.dreaminhex namespace must be verified.
   maven-central:
-    needs: verify
+    needs: [verify, image]
     runs-on: ubuntu-latest
     env:
       MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}

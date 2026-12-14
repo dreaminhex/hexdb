@@ -96,7 +96,7 @@ cosign verify "ghcr.io/dreaminhex/hexdb@${DIGEST}" \
 ```
 
 - **Runtime changes.** For pull requests that change the container build or its checks, the [runtime workflow](https://github.com/dreaminhex/hexdb/blob/main/.github/workflows/runtime-check.yml) tests the full image on native AMD64 and ARM64 runners. It exercises Python, JavaScript and TypeScript through the API. Any High or Critical Trivy finding fails this check, even if no fix is available.
-- **Releases.** The release workflow tests and scans both variants on both architectures. The Trivy scan blocks image tagging only for Critical findings with an available fix. Check the release's Trivy reports for all findings by image and architecture.
+- **Releases.** The release workflow tests and scans the full and slim images on AMD64 and ARM64. **Any High or Critical Trivy finding blocks the entire release, even when no fix is available.** All four scans must succeed, match the requested architecture and include an OS package inventory before the workflow tags images, creates the GitHub release or publishes packages. The [scan reports](https://github.com/dreaminhex/hexdb/blob/main/packaging/trivy-triage.md) used for this decision accompany each successful release.
 
 ## Hardening checklist
 
@@ -117,6 +117,7 @@ These are selected security and data integrity changes. See [release notes](http
 
 | Version | What changed |
 | --- | --- |
+| 3.1.7 | Extended the release check from fixable Critical findings to all High and Critical findings. All publication channels now wait for the same four image scans. |
 | [3.1.6](https://github.com/dreaminhex/hexdb/pull/102) | Limited ODBC parameter reads and partition map inputs, simplified Node.js connection URI parsing, escaped identifiers in VS Code and the Google Drive plugin, and added null checks in the Windows sandbox. |
 | [3.1.5](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.1.5_release_notes.md) | All 16 findings in Artifact Hub's 3.1.4 report traced to Node.js 24. The full image moves to Node.js 26 LTS (26.15.0 or later on 26.x). Test custom JavaScript and TypeScript functions and plugins before rollout. |
 | [3.1.4](https://github.com/dreaminhex/hexdb/releases/tag/v3.1.4) | On Fly.io, new access log entries and sign-in digests use the visitor address from Fly Proxy. Historical entries retain the original recorded address. |
