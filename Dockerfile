@@ -103,7 +103,7 @@ ENTRYPOINT ["hexdb-entrypoint"]
 # small ffmpeg with dav1d for AV1. HexDB finds the programs on its own (files.tesseract,
 # files.ffmpeg). No curl: the health check is HexDB's own.
 FROM slim
-RUN apk add --no-cache python-3.13 nodejs-24 tesseract tesseract-eng dav1d zlib
+RUN apk add --no-cache python-3.13 'nodejs-24>=24.24.0-r0' tesseract tesseract-eng dav1d zlib
 COPY --from=binaries /usr/local/bin/ffmpeg /usr/local/bin/
 COPY --from=binaries /usr/share/doc/ffmpeg /usr/share/doc/ffmpeg
 COPY docker/hexdb.toml /etc/hexdb/hexdb.toml
