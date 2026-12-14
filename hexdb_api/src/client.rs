@@ -8,6 +8,9 @@
 // first address that isn't a trusted proxy is the client. Requests from
 // anywhere else keep their TCP peer address, so clients can't spoof it.
 //
+// On Fly.io, Fly Proxy supplies `Fly-Client-IP` for the original browser.
+// HexDB trusts that header only while running with Fly machine/app environment.
+//
 // A trusted proxy that terminates TLS (Fly, a load balancer, nginx) says so
 // with `X-Forwarded-Proto: https`. HexDB then marks the session cookie
 // `Secure` and sends HSTS, as it does when it serves TLS itself, so a browser
@@ -102,6 +105,48 @@ impl TrustedProxies {
     }
 }
 
+/// Fly Proxy puts the original browser address in this header and overwrites
+/// it at the edge. It is only trusted here when the process has Fly's
+/// machine/app environment, never from an arbitrary sender.
+fn fly_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    headers
+        .get("fly-client-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+}
+
+fn running_on_fly() -> bool {
+    std::env::var_os("FLY_APP_NAME").is_some() || std::env::var_os("FLY_MACHINE_ID").is_some()
+}
+
+fn resolved_address(peer: Option<IpAddr>, headers: &HeaderMap, proxies: &TrustedProxies) -> String {
+    match peer {
+        Some(peer) => {
+            if running_on_fly() {
+                if let Some(ip) = fly_client_ip(headers) {
+                    return ip.to_string();
+                }
+            }
+            proxies.resolve(peer, headers).to_string()
+        }
+        None => "unknown".into(),
+    }
+}
+
+fn reached_https(peer: Option<IpAddr>, headers: &HeaderMap, proxies: &TrustedProxies) -> bool {
+    peer.is_some_and(|peer| {
+        proxies.says_https(peer, headers)
+            || running_on_fly()
+                && headers
+                    .get_all("x-forwarded-proto")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .flat_map(|v| v.split(','))
+                    .next_back()
+                    .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+    })
+}
+
 /// Record the client address on every request (see the module comment). A
 /// request forwarded by a replica carries the original client's address,
 /// believed only with a valid lattice signature (see `crate::forward`).
@@ -111,14 +156,14 @@ pub async fn resolve_client(
     next: Next,
 ) -> Response {
     use crate::forward::{signed_target, Forwarded, FORWARDED_FOR_HEADER, FORWARD_SIGNATURE_HEADER};
-    let mut address = match peer(request.extensions()) {
-        Some(peer) => proxies.resolve(peer, request.headers()).to_string(),
-        None => "unknown".into(),
-    };
-    let https = peer(request.extensions()).is_some_and(|peer| proxies.says_https(peer, request.headers()));
+    let peer_ip = peer(request.extensions());
+    let mut address = resolved_address(peer_ip, request.headers(), &proxies);
+    let https = reached_https(peer_ip, request.headers(), &proxies);
     // The public host a trusted proxy reports (`same_origin` checks Origin against it);
     // from anyone else the header is dropped, so it can't be spoofed.
-    if !peer(request.extensions()).is_some_and(|peer| proxies.trusts(peer)) {
+    let trusted_proxy = peer_ip.is_some_and(|peer| proxies.trusts(peer))
+        || (running_on_fly() && fly_client_ip(request.headers()).is_some());
+    if !trusted_proxy {
         request.headers_mut().remove("x-forwarded-host");
     }
     let forwarded_for = request.headers().get(FORWARDED_FOR_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -229,5 +274,14 @@ mod tests {
         // From anyone else: the header is ignored.
         assert_eq!(proxies.resolve(stranger, &headers("1.2.3.4")), stranger);
         assert_eq!(TrustedProxies::default().resolve(proxy, &headers("1.2.3.4")), proxy);
+    }
+
+    #[test]
+    fn fly_proxy_header_is_parsed_as_the_original_client() {
+        let mut h = HeaderMap::new();
+        h.insert("fly-client-ip", "198.51.100.7".parse().unwrap());
+        assert_eq!(fly_client_ip(&h), Some("198.51.100.7".parse().unwrap()));
+        h.insert("fly-client-ip", "not an address".parse().unwrap());
+        assert_eq!(fly_client_ip(&h), None);
     }
 }

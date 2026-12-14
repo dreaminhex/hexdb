@@ -105,6 +105,7 @@ pub struct NetworkConfig {
     pub previous_lattice_secrets: Vec<String>,
     /// Reverse proxies (IP addresses or CIDR ranges) whose `X-Forwarded-For`
     /// header is trusted for the client address. Empty: the TCP peer is the client.
+    /// Fly.io is handled separately through Fly-Client-IP.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
     /// Host other hexes should use to reach this one, when the endpoints bind 0.0.0.0.

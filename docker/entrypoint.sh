@@ -8,6 +8,7 @@
 #
 # On Fly.io, other hexes reach this one at <machine>.vm.<app>.internal, so that
 # is what it announces unless HEXDB_NETWORK__ADVERTISE_HOST says otherwise.
+# HexDB reads Fly-Client-IP for public request geolocation and client identity.
 set -e
 
 if [ -n "$FLY_MACHINE_ID" ] && [ -n "$FLY_APP_NAME" ] && [ -z "$HEXDB_NETWORK__ADVERTISE_HOST" ]; then
