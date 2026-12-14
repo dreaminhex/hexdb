@@ -37,6 +37,9 @@ use std::time::{Duration, Instant};
 
 const CACHE_FOR: Duration = Duration::from_secs(60);
 
+const FILE_LIMIT_HELP: &str = "Files in the trash still count. Permanently delete unwanted files from the trash or ask an administrator to raise the limit.";
+const BYTE_LIMIT_HELP: &str = "Earlier versions and files in the trash still count. Remove unwanted versions, permanently delete unwanted files from the trash, or ask an administrator to raise the limit.";
+
 /// What a user's uploads keep stored.
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
 pub struct QuotaUsage {
@@ -198,14 +201,14 @@ impl HexDBEngine {
         let usage = QuotaUsage { bytes: counted.bytes + reserved.bytes + pending.bytes, files: counted.files + reserved.files + pending.files };
         if let Some(max) = limits.bytes.filter(|max| usage.bytes.saturating_add(bytes) > *max) {
             return Err(EngineError::QuotaExceeded(format!(
-                "This would take your files past your {} MB quota ({} MB used). Delete files or old versions, empty your trash, or ask an administrator for more.",
+                "This upload would exceed your {} MB quota ({} MB used). {BYTE_LIMIT_HELP}",
                 max / (1024 * 1024),
                 usage.bytes / (1024 * 1024)
             ))
             .into());
         }
         if let Some(max) = limits.files.filter(|max| new_file && usage.files >= *max) {
-            return Err(EngineError::QuotaExceeded(format!("You have {} files, your quota. Delete some, or ask an administrator for more.", max)).into());
+            return Err(EngineError::QuotaExceeded(format!("You reached your file limit ({max}). {FILE_LIMIT_HELP}")).into());
         }
         Ok(())
     }
@@ -304,8 +307,7 @@ impl HexDBEngine {
         if let Some(mb) = quota.mb.filter(|m| *m > 0) {
             if usage.bytes.saturating_add(bytes) > mb.saturating_mul(1024 * 1024) {
                 return Err(EngineError::QuotaExceeded(format!(
-                    "'{}' holds at most {} MB of files ({} MB used, its trash and earlier versions included). Delete files or old versions, empty its trash, or ask for a larger quota.",
-                    tess,
+                    "This upload would exceed the {} MB quota for '{tess}' ({} MB used). {BYTE_LIMIT_HELP}",
                     mb,
                     usage.bytes / (1024 * 1024)
                 ))
@@ -313,12 +315,12 @@ impl HexDBEngine {
             }
         }
         if let Some(max) = quota.files.filter(|f| *f > 0 && new_file && usage.files >= *f) {
-            return Err(EngineError::QuotaExceeded(format!("'{}' holds at most {} files, and it's full.", tess, max)).into());
+            return Err(EngineError::QuotaExceeded(format!("'{tess}' reached its file limit ({max}). {FILE_LIMIT_HELP}")).into());
         }
         Ok(())
     }
 
-    /// Forget counted usage (after deletes and purges, which free space).
+    /// Invalidate the cache after a delete or purge. Trashed files still count until purged.
     pub(crate) fn quota_forget(&self) {
         self.quota_cache.usage.lock().unwrap().clear();
     }
