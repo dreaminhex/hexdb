@@ -1,6 +1,8 @@
 # Image findings: triage
 
-Each release scans its images on both architectures (`.github/workflows/release.yml`). The release stops on a critical finding with a fix available. Everything else is in the full reports, one per image and architecture (`trivy-full-amd64.json`, `trivy-full-arm64.json`, `trivy-slim-amd64.json`, `trivy-slim-arm64.json`), attached to each GitHub release and kept as the `trivy-image` artifact of its run, and triaged here.
+The [release workflow](../.github/workflows/release.yml) scans the full and slim images for AMD64 and ARM64. Any High or Critical finding blocks the release across all channels, even when no fix is available. A failed scan, a mismatched architecture or a missing OS package inventory also blocks publication.
+
+The same four reports drive this decision and accompany a successful release (`trivy-full-amd64.json`, `trivy-full-arm64.json`, `trivy-slim-amd64.json`, `trivy-slim-arm64.json`). If a scan fails, check the run's `trivy-image` artifact for available reports.
 
 Owner of every entry: the HexDB maintainers. Review by the date given, or at the next release whose report changes the picture, whichever is first. An entry whose packages get a fix is dropped: the release picks up fixed Debian packages itself (`apt-get upgrade` in the image).
 
@@ -34,4 +36,4 @@ Since 2.5.9 there is a slim image (`hexdb:<version>-slim`): the server, the CLI 
 
 1. After a release, download its `trivy-*.json` assets (or the `trivy-image` artifact of its run) and compare them with the table above.
 2. A new finding in a component not listed, or a listed one now reachable from requests, gets a row (or a fix) before the next release.
-3. A critical finding with a fix available already stops the release; a high one with a fix should be picked up by rebuilding (a patch release) within 30 days.
+3. For a blocked release, use the report to identify the affected variant, architecture and component. Update, remove or replace the component and rebuild. All four scans must pass before publication. The historical entries above do not grant exceptions.
