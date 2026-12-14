@@ -59,12 +59,14 @@ jobs:
           docker save "$IMAGE" -o "$RUNNER_TEMP/runtime.tar"
           docker run --rm -v "$RUNNER_TEMP/runtime.tar:/runtime.tar:ro" "$TRIVY" \
             image --input /runtime.tar --scanners vuln --format json --list-all-pkgs --no-progress > report.json
-          jq -e --arg arch "$ARCH" '
+          node_version=$(docker run --rm --entrypoint node "$IMAGE" --version)
+          jq -e --arg arch "$ARCH" --arg node "$node_version" '
             .Metadata.ImageConfig.architecture == $arch and
-            any(.Results[] | select(.Class == "os-pkgs") | .Packages[]?; .Name == "nodejs-24")
+            any(.Results[] | select(.Class == "os-pkgs") | .Packages[]?;
+                .Name == "nodejs-26" and ("v" + (.Version | split("-")[0])) == $node)
           ' report.json >/dev/null
           jq -r '
-            (.Results[] | .Packages[]? | select(.Name == "nodejs-24") | "nodejs-24 " + .Version),
+            (.Results[] | .Packages[]? | select(.Name == "nodejs-26") | "nodejs-26 " + .Version),
             ([.Results[] | .Vulnerabilities[]?] | "Total findings " + (length | tostring))
           ' report.json | tee -a "$GITHUB_STEP_SUMMARY"
           jq -e 'all(.Results[] | .Vulnerabilities[]?; .Severity != "HIGH" and .Severity != "CRITICAL")' report.json >/dev/null

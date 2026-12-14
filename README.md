@@ -52,7 +52,7 @@ What version 2.6.0 downloads and installs. Installed is the server (storage engi
 | Linux x64 | 28.6 MB Debian package (43.2 MB archive) | 112.1 MB | 85.0 MB | 21.2 MB | 3.1 MB | 2.8 MB |
 | Linux arm64, Raspberry Pi | 24.3 MB Debian package (39.0 MB archive) | 97.2 MB | 72.0 MB | 19.7 MB | 2.7 MB | 2.8 MB |
 
-The server and CLI are about twice their 2.2 size: since then they carry the YARA-X malware scanner (with the wasmtime engine it compiles rules with), and previews for RAW photos, PDF pages and SVG, all built in rather than installed separately. The macOS installer (`hexdb-macos-universal.dmg`, 85.9 MB) holds both Mac builds. The Docker image is larger than the server alone, because it also carries Python and Node.js 24 for script functions and plugins, Tesseract and a small ffmpeg; the `slim` image is the server only.
+The server and CLI are about twice their 2.2 size: since then they carry the YARA-X malware scanner (with the wasmtime engine it compiles rules with), and previews for RAW photos, PDF pages and SVG, all built in rather than installed separately. The macOS installer (`hexdb-macos-universal.dmg`, 85.9 MB) holds both Mac builds. The Docker image is larger than the server alone, because it also carries Python and Node.js 26 LTS for script functions and plugins, Tesseract and a small ffmpeg; the `slim` image is the server only.
 
 ### Speed
 
