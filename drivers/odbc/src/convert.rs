@@ -410,7 +410,13 @@ pub unsafe fn param_value(p: &ParamBinding) -> Result<Value, OdbcError> {
                 }
                 _ => p.buffer_len.max(0).min(MAX_PARAMETER_BYTES as SqlLen) as usize,
             };
-            Value::String(String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, len)).into_owned())
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, len);
+            if c_type == SQL_C_CHAR {
+                let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+                Value::String(String::from_utf8_lossy(&bytes[..end]).into_owned())
+            } else {
+                Value::String(String::from_utf8_lossy(bytes).into_owned())
+            }
         }
         SQL_C_WCHAR => {
             let units = ptr as *const u16;
