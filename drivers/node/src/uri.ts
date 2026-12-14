@@ -17,18 +17,26 @@ export interface ConnectionUri {
 
 /** Whether `text` is a hexdb:// or hexdbs:// URI (as opposed to a plain http(s) URL). */
 export function isConnectionUri(text: string): boolean {
-  return /^hexdbs?:/i.test(text.trim())
+  const lower = text.trim().toLowerCase()
+  return lower.startsWith("hexdb://") || lower.startsWith("hexdbs://")
 }
 
 /** Parse a hexdb:// or hexdbs:// URI; throws an Error naming the problem if it isn't valid. */
 export function parseConnectionUri(uri: string): ConnectionUri {
   const text = uri.trim()
-  const scheme = /^(hexdbs?):\/\//i.exec(text)
-  if (!scheme) {
-    throw new Error(/^hexdbs?:/i.test(text) ? "A HexDB URI needs // after the scheme: hexdb://host" : "A HexDB URI starts with hexdb:// or hexdbs://")
+  const lower = text.toLowerCase()
+  let tls: boolean
+  let prefixLength: number
+  if (lower.startsWith("hexdbs://")) {
+    tls = true
+    prefixLength = "hexdbs://".length
+  } else if (lower.startsWith("hexdb://")) {
+    tls = false
+    prefixLength = "hexdb://".length
+  } else {
+    throw new Error(lower.startsWith("hexdb:") || lower.startsWith("hexdbs:") ? "A HexDB URI needs // after the scheme: hexdb://host" : "A HexDB URI starts with hexdb:// or hexdbs://")
   }
-  const tls = scheme[1].toLowerCase() === "hexdbs"
-  let rest = text.slice(scheme[0].length)
+  let rest = text.slice(prefixLength)
   if (rest.includes("#")) throw new Error("A HexDB URI can't have a fragment (#)")
 
   let query = ""

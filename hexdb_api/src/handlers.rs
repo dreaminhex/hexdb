@@ -2173,8 +2173,17 @@ pub async fn put_partitions(
         hexdb_core::auth::reauth_failed(&engine, &principal.login, &client, "partitions.set").await;
         return Err(ApiError::forbidden("The password is wrong."));
     }
+    if input.partitions.len() > 64 {
+        return Err(ApiError::invalid("A lattice can have at most 64 partitions."));
+    }
     let mut partitions = Vec::with_capacity(input.partitions.len());
     for p in input.partitions {
+        if p.slices.len() > hexdb_core::slicing::SLICES as usize {
+            return Err(ApiError::invalid("A partition can hold at most 64 slices."));
+        }
+        if p.hexes.len() > 10_000 {
+            return Err(ApiError::invalid("A partition can have at most 10,000 hex IDs."));
+        }
         let mut mask: hexdb_core::slicing::SliceMask = 0;
         for slice in p.slices {
             if slice >= hexdb_core::slicing::SLICES {

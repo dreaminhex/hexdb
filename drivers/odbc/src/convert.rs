@@ -19,6 +19,8 @@ pub enum Put {
 
 /// Progress through one column's value across SQLGetData calls.
 pub const DONE: usize = usize::MAX;
+/// Largest parameter buffer HexDB accepts from an ODBC application.
+const MAX_PARAMETER_BYTES: usize = 16 * 1024 * 1024;
 
 /// The C type SQL_C_DEFAULT means for a column of this SQL type.
 pub fn default_c_type(sql_type: SqlSmallInt) -> SqlSmallInt {
@@ -392,26 +394,42 @@ pub unsafe fn param_value(p: &ParamBinding) -> Result<Value, OdbcError> {
     let value = match c_type {
         SQL_C_CHAR | SQL_C_BINARY => {
             let len = match ind {
-                Some(n) if n >= 0 => n as usize,
+                Some(n) if n >= 0 => (n as usize).min(p.buffer_len.max(0) as usize).min(MAX_PARAMETER_BYTES),
                 _ if c_type == SQL_C_CHAR => {
                     let mut n = 0;
                     let bytes = ptr as *const u8;
-                    while (p.buffer_len <= 0 || (n as SqlLen) < p.buffer_len) && *bytes.add(n) != 0 {
+                    let limit = if p.buffer_len <= 0 {
+                        MAX_PARAMETER_BYTES
+                    } else {
+                        p.buffer_len.min(MAX_PARAMETER_BYTES as SqlLen) as usize
+                    };
+                    while n < limit && *bytes.add(n) != 0 {
                         n += 1;
                     }
                     n
                 }
-                _ => p.buffer_len.max(0) as usize,
+                _ => p.buffer_len.max(0).min(MAX_PARAMETER_BYTES as SqlLen) as usize,
             };
-            Value::String(String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, len)).into_owned())
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, len);
+            if c_type == SQL_C_CHAR {
+                let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+                Value::String(String::from_utf8_lossy(&bytes[..end]).into_owned())
+            } else {
+                Value::String(String::from_utf8_lossy(bytes).into_owned())
+            }
         }
         SQL_C_WCHAR => {
             let units = ptr as *const u16;
             let len = match ind {
-                Some(n) if n >= 0 => n as usize / 2,
+                Some(n) if n >= 0 => ((n as usize / 2).min(p.buffer_len.max(0) as usize / 2)).min(MAX_PARAMETER_BYTES / 2),
                 _ => {
                     let mut n = 0;
-                    while (p.buffer_len <= 0 || ((n * 2) as SqlLen) < p.buffer_len) && *units.add(n) != 0 {
+                    let limit = if p.buffer_len <= 0 {
+                        MAX_PARAMETER_BYTES / 2
+                    } else {
+                        p.buffer_len.min(MAX_PARAMETER_BYTES as SqlLen) as usize / 2
+                    };
+                    while n < limit && *units.add(n) != 0 {
                         n += 1;
                     }
                     n
@@ -534,6 +552,9 @@ mod tests {
             let p = ParamBinding { c_type: SQL_C_CHAR, sql_type: SQL_INTEGER, ptr: text.as_mut_ptr() as *mut c_void, buffer_len: 3, ind: &mut ind };
             assert_eq!(param_value(&p).unwrap(), json!(42));
             let p = ParamBinding { sql_type: SQL_VARCHAR, ..p };
+            assert_eq!(param_value(&p).unwrap(), json!("42"));
+            let mut oversized: SqlLen = 1_000_000;
+            let p = ParamBinding { c_type: SQL_C_CHAR, sql_type: SQL_VARCHAR, ptr: text.as_mut_ptr() as *mut c_void, buffer_len: 3, ind: &mut oversized };
             assert_eq!(param_value(&p).unwrap(), json!("42"));
             let mut wide: Vec<u16> = "Ada".encode_utf16().collect();
             let mut wind: SqlLen = 6;

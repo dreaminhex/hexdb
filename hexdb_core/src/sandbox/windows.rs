@@ -91,6 +91,9 @@ unsafe fn allows(acl: *const ACL, sid: PSID, mask: u32) -> bool {
         if GetAce(acl, i, &mut ace) == 0 {
             continue;
         }
+        if ace.is_null() {
+            continue;
+        }
         let header = &*(ace as *const ACE_HEADER);
         if header.AceType != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags & INHERIT_ONLY_ACE != 0 {
             continue;

@@ -267,6 +267,12 @@ join_as = \"p2\"
     ] });
     assert_eq!(a.request(Method::POST, "/transactions", Some(&tx), &[])?.status, 409);
     assert_eq!(a.request(Method::GET, &format!("/orders/{}", in_a), None, &[])?.body["n"], 600);
+    assert_eq!(b.request(Method::GET, &format!("/orders/{}", in_b), None, &[])?.body["n"], 601);
+
+    // A rolled-back cross-partition write publishes no document event for either side.
+    let no_delivery = a.request(Method::GET, &format!("/changes?after={}&tessellation=orders&limit=100", feed.body["cursor"].as_str().unwrap_or_default()), None, &[])?;
+    assert!(no_delivery.status.is_success(), "{}", no_delivery.body);
+    assert!(no_delivery.body["changes"].as_array().unwrap().iter().all(|c| c["document"]["n"] != 700 && c["document"]["n"] != 701), "rollback delivered a change: {}", no_delivery.body);
 
     // With an Idempotency-Key, the transaction runs in the partition the key hashes to,
     // whichever hex gets it: the same request sent to the other partition is replayed.
