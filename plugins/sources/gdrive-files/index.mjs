@@ -38,8 +38,9 @@ async function drive(path, params = {}) {
 async function* walk(folderId, prefix) {
   let pageToken
   do {
+    const escapedFolderId = folderId.replace(/\\/g, "\\\\").replace(/'/g, "\\'")
     const params = {
-      q: `'${folderId.replace(/'/g, "\\'")}' in parents and trashed = false`,
+      q: `'${escapedFolderId}' in parents and trashed = false`,
       fields: "nextPageToken, files(id, name, mimeType, md5Checksum, modifiedTime, size)",
       pageSize: "1000",
       includeItemsFromAllDrives: "true",

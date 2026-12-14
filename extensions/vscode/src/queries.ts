@@ -271,7 +271,8 @@ export class Queries implements vscode.Disposable {
     // Columns of the tables the statement names.
     const text = doc.getText()
     for (const [name, columns] of tables) {
-      if (new RegExp(`\\b${name.replace(/[-]/g, "\\-")}\\b`, "i").test(text)) for (const c of columns) items.push(column(c, name))
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      if (new RegExp(`\\b${escaped}\\b`, "i").test(text)) for (const c of columns) items.push(column(c, name))
     }
     return items
   }
