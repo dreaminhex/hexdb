@@ -1,0 +1,77 @@
+name: Continuous assurance
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: New dependency risk
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
+          fail-on-scopes: runtime, development, unknown
+          license-check: false
+          retry-on-snapshot-warnings: true
+          comment-summary-in-pr: never
+
+  lockfiles:
+    name: All npm scopes and Cargo exceptions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: python3 .github/scripts/audit_policy.py
+      - name: Audit all tracked npm lockfiles, including build tools
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' -t locks < <(git ls-files -z -- 'package-lock.json' '*/package-lock.json')
+          (( ${#locks[@]} > 0 )) || { echo "No tracked lockfiles found"; exit 1; }
+          failures=0
+          for lock in "${locks[@]}"; do
+            echo "Auditing $(dirname "$lock")"
+            (cd "$(dirname "$lock")" && npm audit --package-lock-only --include=dev --audit-level=moderate --ignore-scripts --registry=https://registry.npmjs.org/) || failures=$((failures+1))
+          done
+          echo "${#locks[@]} lockfiles audited, $failures failed" >> "$GITHUB_STEP_SUMMARY"
+          exit "$((failures > 0))"
+
+  daily:
+    name: Rust advisory refresh and parser tests
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Check locked dependencies against current RustSec advisories
+        run: |
+          cargo install cargo-audit --version '=0.23.0' --locked
+          cargo audit --deny warnings
+      - name: Run the patched parser's own unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path vendor/nom-exif/Cargo.toml --lib
