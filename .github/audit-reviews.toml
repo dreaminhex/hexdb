@@ -1,0 +1,10 @@
+# Proposed internal dates. Review this file when changing .cargo/audit.toml.
+[exception.RUSTSEC-2024-0436]
+owner = "HexDB maintainers"
+reason = "paste maintenance advisory via lofty. Recheck the resolved graph and upstream status."
+review_by = 2027-01-14
+
+[exception.RUSTSEC-2025-0141]
+owner = "HexDB maintainers"
+reason = "bincode maintenance advisory via YARA-X. Recheck use and supported alternatives."
+review_by = 2027-01-14

@@ -133,21 +133,22 @@ impl HexDBEngine {
                     tracing::debug!("No uploaded_by index on '{}': {:#}", tess, e);
                 }
             }
-            let mut offset = 0;
+            // Resume in ID order. Increasing offsets would re-read and re-filter
+            // every earlier page of this user's files on a cold recount.
+            let mut after = None;
             loop {
-                let query = DocumentQuery { filter: filter.clone(), sort: vec![], offset, limit: 1000, after: None, with_total: false };
+                let query = DocumentQuery { filter: filter.clone(), sort: vec![], offset: 0, limit: 1000, after, with_total: false };
                 let page = self.query_documents_inner(&tess, &query).await?;
-                let count = page.documents.len();
                 for doc in &page.documents {
                     let data = doc.data_json();
                     let earlier: u64 = data["versions"].as_array().into_iter().flatten().filter_map(|v| v["size"].as_u64()).sum();
                     usage.bytes += data["size"].as_u64().unwrap_or(0) + earlier;
                     usage.files += 1;
                 }
-                if count < 1000 {
-                    break;
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => break,
                 }
-                offset += count;
             }
         }
         self.keep_count(login.to_string(), usage, added);
@@ -327,5 +328,43 @@ impl HexDBEngine {
         let limits = self.quota_limits(login).await?;
         let usage = if limits.bytes.is_some() || limits.files.is_some() { self.quota_usage(login).await? } else { QuotaUsage::default() };
         Ok(json!({ "limit_bytes": limits.bytes, "limit_files": limits.files, "used_bytes": usage.bytes, "used_files": usage.files }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QuotaUsage;
+    use crate::engine::{test_engine, writes::BatchItem};
+    use crate::{hex::DocKey, wal::WalOp};
+    use serde_json::json;
+    use ulid::Ulid;
+
+    #[tokio::test]
+    async fn quota_recount_crosses_a_full_page_and_counts_earlier_versions() {
+        let (engine, dir) = test_engine().await;
+        engine.create_files_tessellation("media").await.unwrap();
+
+        // Seed metadata in batches so the test exercises the cold count,
+        // independent of the upload path's incremental usage cache.
+        let mut items = Vec::new();
+        for i in 0..1002 {
+            let id = Ulid::generate();
+            let owner = if i == 500 { "other" } else { "ada" };
+            let data = json!({
+                "path": "/", "name": format!("{i}.bin"), "uploaded_by": owner,
+                "size": 7, "versions": [{ "size": 3 }]
+            });
+            let doc = super::super::document("media", id, data.as_object().unwrap().clone(), None);
+            items.push(BatchItem { key: DocKey::new("media", id), op: WalOp::Put(doc), expected_seq: Some(0) });
+            if items.len() == 250 || i == 1001 {
+                let batch = std::mem::take(&mut items);
+                assert!(crate::files::as_internal(engine.commit(batch)).await.unwrap());
+            }
+        }
+
+        assert_eq!(engine.quota_usage("ada").await.unwrap(), QuotaUsage { bytes: 10_010, files: 1001 });
+        assert_eq!(engine.quota_usage("other").await.unwrap(), QuotaUsage { bytes: 10, files: 1 });
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
