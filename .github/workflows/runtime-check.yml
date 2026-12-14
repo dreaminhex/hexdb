@@ -1,0 +1,78 @@
+name: Runtime image checks
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - docker/**
+      - .github/workflows/runtime-check.yml
+
+permissions:
+  contents: read
+
+jobs:
+  full:
+    name: Full runtime (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+      # Take only the prebuilt inputs from 3.1.4. No process from that image is started.
+      FIXTURE: ghcr.io/dreaminhex/hexdb@sha256:2e40a76269d9a98529517eaddab6b78eb8e526fac798566e17b3ce6179ab7e65
+      TRIVY: aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+      IMAGE: hexdb-runtime:local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rebuild the runtime locally with fixed server, CLI, ffmpeg and UI inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir prebuilt
+          mkdir "prebuilt/$ARCH"
+          docker pull --quiet --platform "linux/$ARCH" "$FIXTURE"
+          id=$(docker create --platform "linux/$ARCH" "$FIXTURE")
+          trap 'docker rm -v "$id" >/dev/null' EXIT
+          for file in hexdb_api hexdb ffmpeg; do
+            docker cp "$id:/usr/local/bin/$file" "prebuilt/$ARCH/"
+          done
+          docker cp "$id:/usr/share/doc/ffmpeg/COPYING.LGPLv2.1" "prebuilt/$ARCH/"
+          docker cp "$id:/usr/share/hexdb/ui" prebuilt/ui
+          docker buildx build --pull --load --platform "linux/$ARCH" --build-arg BINARIES=prebuilt -t "$IMAGE" .
+      - name: Exercise the full image and script runtimes
+        run: |
+          sh docker/smoke.sh "$IMAGE"
+          python3 docker/smoke_server.py "$IMAGE" "linux/$ARCH"
+      - name: Scan the local image and check the architecture, runtime and findings
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker save "$IMAGE" -o "$RUNNER_TEMP/runtime.tar"
+          docker run --rm -v "$RUNNER_TEMP/runtime.tar:/runtime.tar:ro" "$TRIVY" \
+            image --input /runtime.tar --scanners vuln --format json --list-all-pkgs --no-progress > report.json
+          node_version=$(docker run --rm --entrypoint node "$IMAGE" --version)
+          jq -e --arg arch "$ARCH" --arg node "$node_version" '
+            .Metadata.ImageConfig.architecture == $arch and
+            any(.Results[] | select(.Class == "os-pkgs") | .Packages[]?;
+                .Name == "nodejs-26" and ("v" + (.Version | split("-")[0])) == $node)
+          ' report.json >/dev/null
+          jq -r '
+            (.Results[] | .Packages[]? | select(.Name == "nodejs-26") | "nodejs-26 " + .Version),
+            ([.Results[] | .Vulnerabilities[]?] | "Total findings " + (length | tostring))
+          ' report.json | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e 'all(.Results[] | .Vulnerabilities[]?; .Severity != "HIGH" and .Severity != "CRITICAL")' report.json >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() && hashFiles('report.json') != '' }}
+        with:
+          name: full-runtime-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: report.json
+          retention-days: 14
