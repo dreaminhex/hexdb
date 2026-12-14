@@ -1,25 +1,5 @@
 Package: hexdb
 Architecture: arm64
-Version: 3.1.0-1
-Priority: optional
-Section: database
-Maintainer: Dream In Hex <matthew@dreaminhex.com>
-Installed-Size: 123964
-Depends: adduser, ca-certificates, libc6 (>= 2.28)
-Filename: pool/main/h/hexdb/hexdb_3.1.0-1_arm64.deb
-Size: 31995204
-MD5sum: d55c3142c3aa9d3206ff6ca40e5cee64
-SHA1: ac39bf93fcaa1cfc9b299906090ce0f5d3edf239
-SHA256: b64a93c2ddcc394d966a2e9e05a38f6dd7ca9d6578b645a875585d75d481184b
-SHA512: 792b5b0c26ef65b895900a685181230a2775790a99f06230e62ccccd15647aeaad32e214524b1995a797de9db784ac4f8481b6d91549146ab7fdae71e098fdc7
-Homepage: https://hexdb.app
-Description: HexDB server: a document database with REST, GraphQL, replication and an admin
- UI
- HexDB, a document database: the server, the hexdb CLI, the admin UI and the
- ODBC driver.
-
-Package: hexdb
-Architecture: arm64
 Version: 3.1.1-1
 Priority: optional
 Section: database
@@ -92,6 +72,26 @@ MD5sum: 5d10fffffdf792ecd39d88d52aa26c76
 SHA1: 2bacb076fafab2a249da7e09e059f802c3640fa1
 SHA256: 92d6770733fd2863d0c922fd201f75456a30ea2ff615382cd26a5f4053eddc51
 SHA512: a5394fc4e306791c3ef8ffaa557a13455fffe662248b71b22bf10db63b2dc864a0b37caaae9f36a09021d871eb03c6dcc7e4f096c0639b44d5bd437daa806a66
+Homepage: https://hexdb.app
+Description: HexDB server: a document database with REST, GraphQL, replication and an admin
+ UI
+ HexDB, a document database: the server, the hexdb CLI, the admin UI and the
+ ODBC driver.
+
+Package: hexdb
+Architecture: arm64
+Version: 3.1.7-1
+Priority: optional
+Section: database
+Maintainer: Dream In Hex <matthew@dreaminhex.com>
+Installed-Size: 123969
+Depends: adduser, ca-certificates, libc6 (>= 2.28)
+Filename: pool/main/h/hexdb/hexdb_3.1.7-1_arm64.deb
+Size: 31991268
+MD5sum: c7d42d6726c6019a42afb02c6e3d190b
+SHA1: 68cefaa14374e3fd7c975b378a979b3ea43e125b
+SHA256: 0175fd6584358ddb39d18187133bab37fafec0a98f5690322cadbab90379a3e6
+SHA512: cb28738987fc35446171cbf742795e5084fb3f19e552347565ce4ca2a64ceab4e5d194cddc7833e4c7eb740233abc981311d88d1c6d0722699d59b5dd52aa557
 Homepage: https://hexdb.app
 Description: HexDB server: a document database with REST, GraphQL, replication and an admin
  UI
