@@ -6,6 +6,7 @@ import { NoticeBar } from "@/components/notice-bar"
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { Toaster } from "@/components/ui/sonner"
 import { AuthProvider, has, useAuth, type Requirement } from "@/lib/auth"
+import { ReviewQueueContext, usePendingReviews } from "@/hooks/use-review-queue"
 import { useRoute } from "@/lib/router"
 import { ShareView } from "@/pages/share-view"
 import { LoginPage } from "@/pages/login"
@@ -78,6 +79,13 @@ const PAGES: Record<string, Page> = {
   "/account": { title: "Account", element: AccountPage },
 }
 
+// One poll and one change listener per signed-in shell. Keep page renders
+// independent of poll updates by passing the shell through as children.
+function ReviewQueueProvider({ children }: { children: React.ReactNode }) {
+  const queue = usePendingReviews()
+  return <ReviewQueueContext.Provider value={queue}>{children}</ReviewQueueContext.Provider>
+}
+
 function Shell() {
   const { me } = useAuth()
   const route = useRoute()
@@ -96,18 +104,20 @@ function Shell() {
   const Page = page.element
 
   return (
-    <SidebarProvider>
-      <AppSidebar variant="inset" activeRoute={active} />
-      <SidebarInset>
-        <NoticeBar />
-        <SiteHeader title={page.title} />
-        <div className="flex min-h-0 flex-1 flex-col">
-          <Suspense fallback={<div className="text-muted-foreground p-6 text-sm">Loading…</div>}>
-            <Page />
-          </Suspense>
-        </div>
-      </SidebarInset>
-    </SidebarProvider>
+    <ReviewQueueProvider key={me.login}>
+      <SidebarProvider>
+        <AppSidebar variant="inset" activeRoute={active} />
+        <SidebarInset>
+          <NoticeBar />
+          <SiteHeader title={page.title} />
+          <div className="flex min-h-0 flex-1 flex-col">
+            <Suspense fallback={<div className="text-muted-foreground p-6 text-sm">Loading…</div>}>
+              <Page />
+            </Suspense>
+          </div>
+        </SidebarInset>
+      </SidebarProvider>
+    </ReviewQueueProvider>
   )
 }
 
