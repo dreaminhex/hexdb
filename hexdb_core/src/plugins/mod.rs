@@ -486,6 +486,12 @@ pub fn spawn_plugins(engine: Arc<HexDBEngine>, shutdown_rx: watch::Receiver<()>)
     }
 }
 
+/// Wait out standby or restart backoff. A shutdown signal and a closed
+/// sender both stop the plugin. Only an elapsed delay permits another try.
+async fn shutdown_during(rx: &mut watch::Receiver<()>, delay: Duration) -> bool {
+    tokio::time::timeout(delay, rx.changed()).await.is_ok()
+}
+
 /// Keep a plugin running while this hex is the Overseer.
 async fn run_plugin(engine: Arc<HexDBEngine>, manifest: Manifest, dir: PathBuf, mut shutdown_rx: watch::Receiver<()>) {
     let id = manifest.id.clone();
@@ -493,10 +499,10 @@ async fn run_plugin(engine: Arc<HexDBEngine>, manifest: Manifest, dir: PathBuf, 
     loop {
         if !engine.is_writable() {
             engine.plugins.update(&id, |p| p.state = "standby".into());
-            tokio::select! {
-                _ = shutdown_rx.changed() => return,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+            if shutdown_during(&mut shutdown_rx, Duration::from_secs(1)).await {
+                return;
             }
+            continue;
         }
         if !first {
             engine.plugins.update(&id, |p| p.restarts += 1);
@@ -518,9 +524,8 @@ async fn run_plugin(engine: Arc<HexDBEngine>, manifest: Manifest, dir: PathBuf, 
                     p.state = "error".into();
                     p.last_error = Some(format!("{:#}", e));
                 });
-                tokio::select! {
-                    _ = shutdown_rx.changed() => return,
-                    _ = tokio::time::sleep(RESTART_DELAY) => {}
+                if shutdown_during(&mut shutdown_rx, RESTART_DELAY).await {
+                    return;
                 }
             }
         }
@@ -903,6 +908,16 @@ async fn run_once(engine: &Arc<HexDBEngine>, manifest: &Manifest, dir: &Path) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plugin_wait_retries_only_after_timeout() {
+        let (tx, mut rx) = watch::channel(());
+        assert!(!shutdown_during(&mut rx, Duration::ZERO).await);
+        tx.send(()).unwrap();
+        assert!(shutdown_during(&mut rx, Duration::from_secs(1)).await);
+        drop(tx);
+        assert!(shutdown_during(&mut rx, Duration::from_secs(1)).await);
+    }
 
     #[test]
     fn parses_manifests() {

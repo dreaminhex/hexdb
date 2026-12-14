@@ -1,69 +1,67 @@
-# Security Policy
+# HexDB security policy
 
-HexDB stores other people's data, so security reports get priority over feature work. Thank you for taking the time to report a problem responsibly.
+**[Report a vulnerability privately](https://github.com/dreaminhex/hexdb/security/advisories/new)** or email [support@hexdb.app](mailto:support@hexdb.app?subject=Security) with "Security" in the subject. Please keep vulnerabilities out of public issues, discussions and pull requests.
 
 ## Supported versions
 
-Security fixes are released as patch versions of the current minor release. Upgrade to the latest patch to get them; a lattice is upgraded one hex at a time without downtime (see [Restarts and upgrades](MANUAL.md#restarts-and-upgrades)).
+For security updates, install the [latest published patch](https://github.com/dreaminhex/hexdb/releases/latest). For a rolling upgrade, update one hex at a time, replicas first and the Overseer last. Wait for each hex to catch up before moving on. See [Restarts and upgrades](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#restarts-and-upgrades).
 
-| Version | Supported |
+| Release line | Security support |
 | --- | --- |
-| 2.5.x | Yes |
-| 2.4.x | Critical fixes only, until 2.6.0 is released |
-| 2.3.x and earlier | No |
+| 3.1.x | All security fixes |
+| 3.0.x | Critical fixes only until 3.2.0 is released |
+| 2.x and earlier | No longer supported |
 
-The same applies to everything released with HexDB: the server and `hexdb` CLI, the admin UI, the container image and Helm chart, the installers and packages, and the drivers (JavaScript, Python, .NET, Entity Framework Core, ODBC, JDBC). The VS Code extension, HexDB for VS Code, is supported in its latest version.
+This covers the server, `hexdb` CLI, admin UI, full and slim container images, Helm chart, installers, packages and drivers (JavaScript, Python, .NET, Entity Framework Core, ODBC and JDBC). We support the latest version of HexDB for VS Code.
+
+**3.1.6 security review, December 14, 2026.** The [changes for 3.1.6](https://github.com/dreaminhex/hexdb/pull/102) address all actionable CodeQL alerts and other security findings open at the time of the review. We documented and dismissed false positives separately in GitHub code scanning. See the [security history](#security-history) for the changes and [GitHub Releases](https://github.com/dreaminhex/hexdb/releases) for availability.
 
 ## Reporting a vulnerability
 
-**Please don't open a public issue, discussion or pull request for a vulnerability.**
+Send your report through [GitHub's private reporting form](https://github.com/dreaminhex/hexdb/security/advisories/new) or by email to [support@hexdb.app](mailto:support@hexdb.app?subject=Security). Include what you can from this list.
 
-Report it privately, either way:
+- HexDB version (`hexdb --version` or an authenticated `GET /health`), platform and affected component. For a container, include the image variant, architecture and digest if available.
+- Relevant settings, such as roles, row filters, field masks, file approvals, plugins, replication or partitioning.
+- Steps to reproduce with synthetic data, what you expected and what happened.
+- The access required and the impact on confidentiality, integrity or availability.
 
-- **GitHub:** [Report a vulnerability](https://github.com/dreaminhex/hexdb/security/advisories/new) (the repository's Security tab). This keeps the report, the discussion and the fix in one private advisory.
-- **Email:** support@hexdb.app, with "Security" in the subject.
-
-Please include what you can of:
-
-- the HexDB version (`hexdb --version`, or `GET /health` signed in) and the platform;
-- the configuration that matters (with secrets removed): TLS, replication and slicing, roles, row filters and field masks, plugins;
-- steps to reproduce, or a proof of concept;
-- what an attacker gains (read or change data they shouldn't, escalate privileges, crash or stall a hex, recover keys) and what access they need first.
+Remove passwords, keys, tokens and personal or customer data from logs, screenshots and examples.
 
 ## What happens next
 
-| Step | Within |
+| Step | Time frame |
 | --- | --- |
-| We acknowledge your report | 3 business days |
-| We confirm or decline it, with our assessment of its severity | 7 days |
-| Updates on the fix | at least every 7 days until it's released |
-| Fix released, for a critical or high-severity issue | 30 days, sooner where we can |
+| We acknowledge your report | Within 3 business days |
+| We confirm or decline it and assess severity | Within 7 days |
+| We send progress updates | At least every 7 days until release |
+| We release a fix for a critical or high-severity issue | Within 30 days, sooner where we can |
 
-- **Accepted:** we fix it in the supported versions, publish a GitHub security advisory (requesting a CVE where it applies) and release notes, and credit you by name or handle unless you'd rather not be named.
-- **Declined:** we explain why, for example that it's expected behavior, out of scope (below) or not reproducible. You're welcome to send more detail.
-- **Disclosure:** please give us until the fix is released, or 90 days from your report, whichever comes first, before you publish. If we need longer we'll say why and agree a date with you.
+If we accept a report, we fix it in the supported versions, publish a GitHub security advisory and release notes, and request a CVE where applicable. We'll credit you by name or handle unless you prefer to remain anonymous.
+
+If we decline a report, we'll explain why. You're welcome to send more detail.
+
+**Coordinated disclosure.** Please wait until we release a fix or 90 days have passed since your report, whichever comes first, before publishing details. If we need longer, we'll explain why and agree on a date with you.
 
 HexDB doesn't run a paid bug bounty.
 
 ## Scope
 
-In scope:
+We accept reports about this repository, including the server, CLI, admin UI, drivers, plugin SDK, VS Code extension, images, Helm chart and packaging. HexDB Enterprise and [hexdb.app](https://hexdb.app) are also in scope.
 
-- this repository: the server, CLI, admin UI, drivers, plugins SDK, VS Code extension, container image, Helm chart and packaging;
-- HexDB Enterprise and the website at hexdb.app.
+Examples include bypassing row filters or field masks, exposing a pending upload to an unauthorized user, bypassing file approvals, crossing a lattice boundary, or accepting a tampered update or backup.
 
-Out of scope:
+### Out of scope
 
-- **Things administrators can do by design.** Administrators can run code on the server (script functions, process plugins), change any role, read any data and change the lattice configuration. A finding that needs an administrator account isn't a vulnerability unless it crosses a boundary an administrator shouldn't, such as reading the storage key or another lattice's data.
-- **The public playground's demo login.** Its credentials are published on purpose and its data resets every hour. Problems that let a visitor do more than the demo roles allow are in scope.
-- Denial of service by traffic volume, social engineering, physical access, and attacks that need a compromised machine or a malicious plugin the administrator installed.
-- Plain HTTP between hexes or to clients: HexDB supports TLS on every link and recommends it (see [Transport](MANUAL.md#transport) and [Between hexes](MANUAL.md#between-hexes)).
-- Vulnerabilities in third-party dependencies without a way to exploit them through HexDB. Report those upstream; tell us too if HexDB is affected.
-- Reports from automated scanners without a demonstrated impact (missing headers, version banners, TLS cipher grades).
+- **Intended administrator powers.** Administrators can run script functions and process plugins, manage roles, read data and configure their lattice. A report involving an administrator is in scope if it crosses a protected boundary, such as exposing the storage key or another lattice's data.
+- **The public playground's demo credentials.** We publish these intentionally. Access beyond the demo roles is in scope.
+- Traffic-volume denial of service, social engineering, physical access, and attacks that require a compromised machine or a malicious plugin installed by the administrator.
+- The option to use plain HTTP. We recommend TLS for [clients](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#transport) and [between hexes](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#between-hexes).
+- Third-party vulnerabilities without a demonstrated impact through HexDB. Please report these upstream and tell us if HexDB is affected.
+- Scanner output alone, such as version banners, missing headers or cipher grades. Include the impact on HexDB so we can assess it.
 
 ## Testing guidelines
 
-We won't pursue or support legal action against good-faith research that follows these guidelines:
+We won't pursue or support legal action against good-faith research that follows these guidelines.
 
 - Test against a HexDB you run yourself. It's free and starts with `hexdb start` or one `docker run`.
 - On the public playground, stay within the demo login, don't degrade it for other visitors, and don't try to reach its administrator account or other hexes' infrastructure.
@@ -72,42 +70,60 @@ We won't pursue or support legal action against good-faith research that follows
 
 ## Verifying a release
 
-Every release is built by GitHub Actions from a tagged commit, and nothing is published unless CI passed on that exact commit (see [packaging/RELEASING.md](packaging/RELEASING.md)):
+The [release workflow](https://github.com/dreaminhex/hexdb/blob/main/.github/workflows/release.yml) requires a successful CI run on the exact tagged commit before publication.
 
-- The GitHub release lists a SHA-256 for every file (`SHA256SUMS`).
-- The container image `ghcr.io/dreaminhex/hexdb` carries an SBOM and build provenance, and its digest is signed with Sigstore under the release workflow's GitHub identity:
+### Downloads
 
-  ```bash
-  cosign verify ghcr.io/dreaminhex/hexdb@<digest>     --certificate-identity-regexp 'https://github.com/dreaminhex/hexdb/'     --certificate-oidc-issuer https://token.actions.githubusercontent.com
-  ```
-- Before it's pushed, the image is smoke-tested and scanned, and the push stops on a fixable critical vulnerability.
-
-**Signed files.** Since 2.8, each release's `SHA256SUMS` and `release.json` are signed with HexDB's release key (minisign, Ed25519; key ID `0B5D1046AF056849`):
-
-```
-RWRJaAWvRhBdC4KxSmsWuyilQEN/KA0MHYHI502i1Nbozm9uq+wkHbt+
-```
-
-Check a download with [minisign](https://jedisct1.github.io/minisign/):
+Since 2.7.3, HexDB has signed `SHA256SUMS` and `release.json` with its Ed25519 release key (ID `0B5D1046AF056849`). Download your package, `SHA256SUMS` and `SHA256SUMS.minisig` from the same release into an empty directory. Verify the signature with [minisign](https://jedisct1.github.io/minisign/) before checking the file.
 
 ```bash
-minisign -Vm SHA256SUMS -P RWRJaAWvRhBdC4KxSmsWuyilQEN/KA0MHYHI502i1Nbozm9uq+wkHbt+
-sha256sum --ignore-missing -c SHA256SUMS
+minisign -Vm SHA256SUMS -P RWRJaAWvRhBdC4KxSmsWuyilQEN/KA0MHYHI502i1Nbozm9uq+wkHbt+ &&
+  sha256sum --ignore-missing -c SHA256SUMS
 ```
 
-The signature's trusted comment names the version and file (`HexDB 2.8.0 SHA256SUMS`). HexDB checks the same before it updates itself, and refuses anything else.
+Check that the trusted comment names the intended version and file (for example, `HexDB 3.1.4 SHA256SUMS`) and that your exact filename reports `OK`. To verify the release manifest, download `release.json` and `release.json.minisig` and run the same minisign command with `release.json` in place of `SHA256SUMS`.
+
+**Emergency updates.** Only a signed manifest can mark a release as an emergency. By default, the Overseer alerts administrators and starts a rolling update 30 minutes later. Set `updates.emergency_auto = false` on the Overseer to keep alerts and start the update manually. See [Operations](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#23-operations) for deployments that require operator action.
+
+### Container images
+
+The full and slim images include a software bill of materials and build provenance. The release workflow signs both image digests with Sigstore. Set `TAG` to the Git tag (including the leading `v`) and `DIGEST` to the multi-platform image digest (including `sha256:`) for your chosen variant.
+
+```bash
+cosign verify "ghcr.io/dreaminhex/hexdb@${DIGEST}" \
+  --certificate-identity "https://github.com/dreaminhex/hexdb/.github/workflows/release.yml@refs/tags/${TAG}" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+- **Runtime changes.** For pull requests that change the container build or its checks, the [runtime workflow](https://github.com/dreaminhex/hexdb/blob/main/.github/workflows/runtime-check.yml) tests the full image on native AMD64 and ARM64 runners. It exercises Python, JavaScript and TypeScript through the API. Any High or Critical Trivy finding fails this check, even if no fix is available.
+- **Releases.** The release workflow tests and scans both variants on both architectures. The Trivy scan blocks image tagging only for Critical findings with an available fix. Check the release's Trivy reports for all findings by image and architecture.
 
 ## Hardening checklist
 
-The defaults are safe for most deployments; these tighten them further. Each is described in the [manual](MANUAL.md):
-
-- TLS on every link: clients and between hexes (`[tls]`).
-- `plugins.require_full_sandbox = true`, so plugins never run where the sandbox can't confine their file access (a Linux kernel without Landlock, macOS).
-- Leave `streams.private_networks` and `a2a.push_private_networks` off unless webhooks must reach your own network.
-- Grant roles with row filters and field masks rather than broad reads; the manual explains how several grants combine.
-- `replication.min_acks` of 1 or more and a majority `replication.quorum`, so an acknowledged write survives losing the Overseer.
+- Enable [TLS](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#transport) for clients and between hexes. Limit `network.trusted_proxies` to proxies you control.
+- Enable [MFA](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#multi-factor-authentication) for administrators. Grant only the access each role needs with [row filters and field masks](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#row-filters-and-field-masks).
+- Enable [file approvals](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#file-approvals) where uploads need review. Choose enough reviewers to meet the threshold without counting the uploader.
+- Set `plugins.require_full_sandbox = true` to prevent sandboxed plugins from starting without file isolation. Leave `streams.private_networks` and `a2a.push_private_networks` off unless required.
+- On replicated lattices, use `replication.min_acks` of at least 1 and a majority `replication.quorum`. Review [durability options](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#durability-options) for the effects on writes.
+- Verify the [audit trail](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#the-audit-trail) with `hexdb audit-verify`. Use a separate Object Lock bucket for the audit archive and run regular restore drills with `hexdb verify-backup`.
 
 ## Security design
 
-How HexDB authenticates and authorizes requests, encrypts data at rest and between hexes, and audits access is described in the manual's [Security](MANUAL.md#19-security) chapter. It's a good place to start before testing, and it says what HexDB protects against and what it doesn't.
+The manual's [Security chapter](https://github.com/dreaminhex/hexdb/blob/main/MANUAL.md#19-security) explains authentication, authorization, encryption, key management and auditing.
 
+## Security history
+
+These are selected security and data integrity changes. See [release notes](https://github.com/dreaminhex/hexdb/releases) for the complete changes and [security advisories](https://github.com/dreaminhex/hexdb/security/advisories) for published vulnerabilities.
+
+| Version | What changed |
+| --- | --- |
+| [3.1.6](https://github.com/dreaminhex/hexdb/pull/102) | Limited ODBC parameter reads and partition map inputs, simplified Node.js connection URI parsing, escaped identifiers in VS Code and the Google Drive plugin, and added null checks in the Windows sandbox. |
+| [3.1.5](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.1.5_release_notes.md) | All 16 findings in Artifact Hub's 3.1.4 report traced to Node.js 24. The full image moves to Node.js 26 LTS (26.15.0 or later on 26.x). Test custom JavaScript and TypeScript functions and plugins before rollout. |
+| [3.1.4](https://github.com/dreaminhex/hexdb/releases/tag/v3.1.4) | On Fly.io, new access log entries and sign-in digests use the visitor address from Fly Proxy. Historical entries retain the original recorded address. |
+| [3.1.2](https://github.com/dreaminhex/hexdb/releases/tag/v3.1.2) – [3.1.3](https://github.com/dreaminhex/hexdb/releases/tag/v3.1.3) | Restored signed requests between hexes for replica sign-in logging, self-updates and audit archive configuration. Missing sign-ins cannot be recovered. Fixed a race that could let a canceled slice move finish. |
+| [3.1.0](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.1.0_release_notes.md) – [3.1.1](https://github.com/dreaminhex/hexdb/releases/tag/v3.1.1) | Optional file approvals keep submissions private to the uploader, reviewers and administrators. Publication requires enough independent approvals and no unresolved threads. |
+| [3.0.0](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.0.0_release_notes.md) | Backups and point-in-time restores use a consistent point across all partitions, preserving both sides of a cross-partition write. |
+| [2.9.0](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_2.9.0_release_notes.md) – [2.9.1](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_2.9.1_release_notes.md) | Added atomic cross-partition writes, updated `serde_json` to 1.0.157 and fixed a race that could send an earlier upload for automatic AI tagging. |
+| [2.8.0](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_2.8.0_release_notes.md) – [2.8.4](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_2.8.3-2.8.4_release_notes.md) | Added signature checks for rolling updates, restore drills and cloud workload identity. Fixed [S3 backup and audit uploads](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_2.8.1-2.8.2_release_notes.md), protected cross-partition links and updated the malware scanner's Wasmtime runtime to 48.0.11. |
+| [2.7.0](https://github.com/dreaminhex/hexdb/releases/tag/v2.7.0) – [2.7.3](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_2.7.1-2.8_release_notes.md) | Added customer-managed keys, point-in-time recovery with integrity checks, hash-chained audit events, optional write-once archives and signed release files. |
+| [2.5.x – 2.6.0](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_2.5.0-2.7.0_release_notes.md) | Fixed data loss during interrupted replica rebuilds, protected masked fields across roles, restricted stream credentials and network access, prevented MFA code reuse across hexes and required a password change on the first administrator sign-in by default. |

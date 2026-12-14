@@ -16,7 +16,7 @@ fn put(server: &TestServer, key: &str, path: &str, data: Vec<u8>) -> Result<(Sta
 }
 
 #[test]
-fn uploads_stop_at_the_quota_and_deleting_frees_room() -> Result<()> {
+fn uploads_stop_at_the_quota_and_purging_frees_room() -> Result<()> {
     let server = TestServer::start()?;
     assert!(server.request(Method::POST, "/tessellations", Some(&json!({ "name": "media", "kind": "files" })), &[])?.status.is_success());
     let key = server.user_with_roles("una", json!([{ "name": "writer", "tessellations": ["media"] }]))?;
@@ -29,6 +29,7 @@ fn uploads_stop_at_the_quota_and_deleting_frees_room() -> Result<()> {
     let (status, body) = put(&server, &key, "b.bin", bytes(600 * 1024, 2))?;
     assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{}", body);
     assert_eq!(body["error"]["code"], "quota_exceeded");
+    assert!(body["error"]["message"].as_str().unwrap().contains("Earlier versions and files in the trash still count"));
     let quota = server.request_as(Some(&key), Method::GET, "/auth/quota", None, &[])?.body;
     assert_eq!(quota["limit_bytes"], 1024 * 1024);
     assert_eq!(quota["used_bytes"], 600 * 1024);
@@ -49,8 +50,17 @@ fn uploads_stop_at_the_quota_and_deleting_frees_room() -> Result<()> {
     let listed = server.request(Method::POST, "/media/_query", Some(&json!({ "filter": { "name": "a.bin" } })), &[])?.body;
     let id = listed["documents"][0]["id"].as_str().unwrap().to_string();
     assert_eq!(server.request_as(Some(&key), Method::DELETE, &format!("/media/{}", id), None, &[])?.status, StatusCode::NO_CONTENT);
+    // Even one more byte fits the storage budget, but not a fourth file.
+    let (status, body) = put(&server, &key, "e.txt", b"e".to_vec())?;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(body["error"]["code"], "quota_exceeded");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("Files in the trash still count") && message.contains("Permanently delete"), "{message}");
     assert_eq!(put(&server, &key, "b.bin", bytes(600 * 1024, 2))?.0, StatusCode::INSUFFICIENT_STORAGE, "trashed files still count");
     assert!(server.request(Method::DELETE, &format!("/media/_trash/{}", id), None, &[])?.status.is_success());
+    // Retry with both limits unchanged so only the purge can free the slot.
+    assert_eq!(put(&server, &key, "e.txt", b"e".to_vec())?.0, StatusCode::CREATED);
+    assert_eq!(put(&server, &key, "b.bin", bytes(600 * 1024, 2))?.0, StatusCode::INSUFFICIENT_STORAGE);
     let res = server.request(Method::PATCH, "/users/una", Some(&json!({ "quota_files": 0 })), &[])?;
     assert!(res.status.is_success(), "{}", res.body);
     assert_eq!(put(&server, &key, "b.bin", bytes(600 * 1024, 2))?.0, StatusCode::CREATED, "room again after purging (and no file limit)");
@@ -60,7 +70,9 @@ fn uploads_stop_at_the_quota_and_deleting_frees_room() -> Result<()> {
     assert!(res.status.is_success(), "{}", res.body);
     let vic = server.user_with_roles("vic", json!([{ "name": "writer", "tessellations": ["media"] }]))?;
     assert_eq!(put(&server, &vic, "v1.txt", b"1".to_vec())?.0, StatusCode::CREATED);
-    assert_eq!(put(&server, &vic, "v2.txt", b"2".to_vec())?.0, StatusCode::INSUFFICIENT_STORAGE);
+    let (status, body) = put(&server, &vic, "v2.txt", b"2".to_vec())?;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    assert!(body["error"]["message"].as_str().unwrap().contains("file limit (1)"), "{body}");
     for i in 0..3 {
         let res = server.send_bytes(Method::PUT, &format!("/media/_files/admin-{}.txt", i), b"x".to_vec(), &[])?;
         assert!(res.status.is_success(), "administrators aren't held to the default: {}", res.body);
@@ -79,6 +91,7 @@ fn uploads_stop_at_the_quota_and_deleting_frees_room() -> Result<()> {
     let res = server.send_bytes(Method::PUT, "/inbox/_files/third.txt", b"x".to_vec(), &[])?;
     assert_eq!((res.status, res.error_code()), (StatusCode::INSUFFICIENT_STORAGE, Some("quota_exceeded")), "even an administrator: {}", res.body);
     assert!(res.body["error"]["message"].as_str().unwrap().contains("'inbox'"), "{}", res.body);
+    assert!(res.body["error"]["message"].as_str().unwrap().contains("Files in the trash still count"));
     let info = server.request(Method::GET, "/tessellations/inbox", None, &[])?.body;
     assert_eq!((info["quota"]["files"].as_u64(), info["quota_used"]["files"].as_u64()), (Some(2), Some(2)), "{}", info);
     assert_eq!(server.request(Method::PUT, "/tessellations/inbox/quota", Some(&json!(null)), &[])?.status, StatusCode::OK);
