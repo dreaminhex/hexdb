@@ -2176,7 +2176,7 @@ pub async fn put_partitions(
     if input.partitions.len() > 64 {
         return Err(ApiError::invalid("A lattice can have at most 64 partitions."));
     }
-    let mut partitions = Vec::with_capacity(input.partitions.len());
+    let mut partitions = Vec::with_capacity(64);
     for p in input.partitions {
         if p.slices.len() > hexdb_core::slicing::SLICES as usize {
             return Err(ApiError::invalid("A partition can hold at most 64 slices."));
