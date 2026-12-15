@@ -15,7 +15,7 @@ jobs:
           python3 - <<'PY'
           import subprocess, yaml
           for enabled, ha in [(True,False),(True,True),(False,True)]:
-              values = f'clamav.enabled={enabled},clamav.highAvailability={ha}'.lower()
+              values = f'clamav.enabled={str(enabled).lower()},clamav.highAvailability={str(ha).lower()}'
               out = subprocess.check_output(['helm','template','sample','deploy/helm/hexdb','--set',values])
               docs = {d['kind']:d for d in yaml.safe_load_all(out) if d and d['metadata']['name'].endswith('-clamav')}
               if not enabled:
