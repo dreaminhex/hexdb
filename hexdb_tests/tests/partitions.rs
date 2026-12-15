@@ -828,3 +828,31 @@ fn file_approvals_route_to_the_submissions_partition() -> Result<()> {
     assert_eq!(b.get_bytes("/media/_files/b.txt", &[])?.2, b"b.txt".to_vec());
     Ok(())
 }
+
+/// Force the gap between two group polls: B has a cursor, but no long poll
+/// outstanding when A publishes the map. A must refuse B's old group feed.
+#[test]
+fn a_replica_offline_during_the_split_learns_its_partition() -> Result<()> {
+    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let a = TestServer::start_with(lattice_hex(&ports, 0, 4096))?;
+    let mut b = TestServer::start_with(lattice_hex(&ports, 1, 1024))?;
+    wait_until(Duration::from_secs(30), "B following A before the split", || {
+        Ok(a.request(Method::GET, "/status", None, &[])?.body["hex_type"] == "Overseer"
+            && b.request(Method::GET, "/status", None, &[])?.body["replication"]["state"] == "streaming")
+    })?;
+    let mut map = split(&hex_id(&a)?);
+    map[1]["hexes"] = json!([hex_id(&b)?]);
+    b.stop()?;
+    let res = a.request(Method::PUT, "/status/partitions", Some(&json!({
+        "password": TEST_ADMIN_PASSWORD, "partitions": map
+    })), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    b.launch()?;
+    wait_until(Duration::from_secs(30), "returning B leading partition 1", || {
+        let p = b.request(Method::GET, "/status/partitions", None, &[])?.body;
+        Ok(p["epoch"] == 2 && p["this_hex"] == 1
+            && b.request(Method::GET, "/status", None, &[])?.body["hex_type"] == "Overseer")
+    })?;
+    assert_eq!(a.request(Method::GET, "/status/partitions", None, &[])?.body["this_hex"], 0);
+    Ok(())
+}
