@@ -255,7 +255,12 @@ impl Aggregation {
             groups.insert(String::new(), (Vec::new(), self.aggregates.iter().map(|a| Accumulator::new(a.op)).collect()));
         }
 
-        let mut rows: Vec<_> = groups
+        let total_groups = groups.len();
+        let end = self.offset.saturating_add(self.limit);
+        if self.limit == 0 || self.offset >= total_groups {
+            return Ok(AggregateResult { rows: Vec::new(), total_groups, matched });
+        }
+        let rows = groups
             .into_values()
             .map(|(key, accs)| {
                 let mut row = Map::new();
@@ -266,24 +271,14 @@ impl Aggregation {
                     row.insert(spec.name.clone(), acc.finish());
                 }
                 row
-            })
-            .enumerate()
-            .collect();
+            });
 
         let sort: Vec<SortKey> = if self.sort.is_empty() {
             self.group_by.iter().map(|g| SortKey { field: g.clone(), descending: false }).collect()
         } else {
             self.sort.clone()
         };
-        let total_groups = rows.len();
-        let end = self.offset.saturating_add(self.limit);
-        if self.limit == 0 || self.offset >= total_groups {
-            return Ok(AggregateResult { rows: Vec::new(), total_groups, matched });
-        }
-        // Keep the former stable BTreeMap iteration order on ties, even
-        // when selection partitions a run of equal aggregate values.
-        type Row = (usize, Map<String, Value>);
-        let compare = |(ia, a): &Row, (ib, b): &Row| {
+        let compare = |a: &Map<String, Value>, b: &Map<String, Value>| {
             for key in &sort {
                 let ord = sort_order(a.get(&key.field), b.get(&key.field));
                 let ord = if key.descending { ord.reverse() } else { ord };
@@ -291,14 +286,23 @@ impl Aggregation {
                     return ord;
                 }
             }
-            ia.cmp(ib)
+            Ordering::Equal
         };
-        if end < total_groups / 2 {
-            rows.select_nth_unstable_by(end, compare);
-            rows.truncate(end);
-        }
-        rows.sort_unstable_by(compare);
-        let rows = rows.into_iter().skip(self.offset).take(self.limit).map(|(_, row)| row).collect();
+        let rows = if end <= total_groups / 4 {
+            // Preserve BTreeMap order on ties even when selection divides a tie.
+            type Ranked = (usize, Map<String, Value>);
+            let ranked = |(ia, a): &Ranked, (ib, b): &Ranked| compare(a, b).then_with(|| ia.cmp(ib));
+            let mut prefix: Vec<_> = rows.enumerate().collect();
+            prefix.select_nth_unstable_by(end, ranked);
+            prefix.truncate(end);
+            prefix.sort_unstable_by(ranked);
+            prefix.into_iter().skip(self.offset).map(|(_, row)| row).collect()
+        } else {
+            // Full pages avoid carrying ordinals and retain the adaptive stable sort.
+            let mut all: Vec<_> = rows.collect();
+            all.sort_by(compare);
+            all.into_iter().skip(self.offset).take(self.limit).collect()
+        };
         Ok(AggregateResult { rows, total_groups, matched })
     }
 }
