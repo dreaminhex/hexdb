@@ -1203,7 +1203,12 @@ mod tests {
             let docs: Vec<_> = (0..n).map(|i| {
                 let mut row = serde_json::json!({"id": format!("{:06}", (i * parts + p) / 2), "payload": payload, "part": p});
                 if i % 5 != 0 {
-                    row["a"] = serde_json::json!({"v": [serde_json::json!(null), serde_json::json!("x"), serde_json::json!(i % 7)][i % 3]});
+                    let value = match i % 3 {
+                        0 => serde_json::Value::Null,
+                        1 => serde_json::json!("x"),
+                        _ => serde_json::json!(i % 7),
+                    };
+                    row["a"] = serde_json::json!({"v": value});
                 }
                 row
             }).collect();
