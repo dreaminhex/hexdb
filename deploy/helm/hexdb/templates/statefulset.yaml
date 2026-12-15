@@ -36,7 +36,14 @@ spec:
       terminationGracePeriodSeconds: 60
       containers:
         - name: hexdb
+          {{- if .Values.image.digest }}
+          {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" .Values.image.digest) }}
+          {{- fail "image.digest must be a sha256 index digest" }}
+          {{- end }}
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          {{- else }}
           image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
+          {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: api

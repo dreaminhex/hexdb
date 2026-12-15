@@ -9,6 +9,8 @@ image:
   repository: ghcr.io/dreaminhex/hexdb
   # Defaults to the chart's appVersion.
   tag: ""
+  # An immutable sha256 index digest takes precedence over tag.
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

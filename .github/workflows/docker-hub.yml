@@ -62,8 +62,15 @@ jobs:
           if [ "${{ inputs.latest }}" = "true" ]; then
             tags+=(-t "$target:latest")
           fi
-          docker buildx imagetools create "${tags[@]}" "$source"
-          docker buildx imagetools inspect "$target:$version"
+          digest() {
+            docker buildx imagetools inspect "$1" | awk '$1=="Digest:" {print $2}'
+          }
+          expected=$(digest "$source")
+          [[ $expected =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker buildx imagetools create "${tags[@]}" "${source%:*}@$expected"
+          for ref in "${tags[@]}"; do
+            [[ $ref == -t ]] || [[ $(digest "$ref") == "$expected" ]] || exit 1
+          done
       - name: Update the Docker Hub page
         if: env.DOCKERHUB_TOKEN != ''
         # The image is what matters; a page update refused (a token without the Delete scope) only warns.

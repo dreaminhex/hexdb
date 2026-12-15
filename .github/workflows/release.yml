@@ -501,20 +501,14 @@ jobs:
           name: trivy-image
           path: trivy/*.json
           overwrite: true
-      - name: Tag the tested image
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign, verify and promote the scanned image indexes
         env:
           REPO: ghcr.io/${{ github.repository_owner }}/hexdb
           DIGEST: ${{ steps.push.outputs.digest }}
           SLIM_DIGEST: ${{ steps.push-slim.outputs.digest }}
           VERSION: ${{ steps.tags.outputs.version }}
-        run: |
-          docker buildx imagetools create -t "$REPO:$GITHUB_REF_NAME" -t "$REPO:$VERSION" -t "$REPO:latest" "$REPO@$DIGEST"
-          docker buildx imagetools create -t "$REPO:$VERSION-slim" -t "$REPO:slim" "$REPO@$SLIM_DIGEST"
-      # Signed by digest, keyless (Sigstore, this workflow's GitHub identity). Check with:
-      #   cosign verify ghcr.io/<owner>/hexdb@<digest> --certificate-identity-regexp 'https://github.com/<owner>/hexdb/' --certificate-oidc-issuer https://token.actions.githubusercontent.com
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - name: Sign the images
-        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/hexdb@${{ steps.push.outputs.digest }}" "ghcr.io/${{ github.repository_owner }}/hexdb@${{ steps.push-slim.outputs.digest }}"
+        run: bash docker/promote.sh
 
   # The image scans as release assets, once both the release and the scans exist (artifacts
   # expire; customers asking for evidence get the reports for the exact images).
