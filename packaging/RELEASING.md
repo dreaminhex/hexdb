@@ -244,3 +244,9 @@ docker run -d --name hexdb -p 7700:7700 -v hexdb-data:/var/lib/hexdb \
 ```
 
 After any desktop install, `hexdb start` creates the user's configuration and encryption key on first run (in `%LOCALAPPDATA%\HexDB`, `~/Library/Application Support/HexDB` or `~/.config/hexdb`) and prints where the generated administrator password is. The Debian package and Homebrew's service use `/etc/hexdb` and `$(brew --prefix)/etc/hexdb` instead.
+
+### Release evidence
+
+Every eligible release now waits for the same-commit partition soak and a four-round, alternating comparison to the most recent stable version in its ancestry. These run in parallel with each other. Plan for additional build time, especially for emergency releases. Missing prior tags, unsuccessful recovery checks, benchmark errors or missing data block publication. Absolute latency on shared runners is noisy. Compare the per-round spread before drawing conclusions about performance. Timing changes alone do not automatically reject a build.
+
+Look for `partition-evidence` (commit, seed, duration and test log), `benchmark-evidence` (compiler, CPU, hashes and eight JSON files), and the checksummed `benchmark-comparison.txt` asset. Each JSON has one round's latency samples as seconds and nanoseconds. Memory, rates and error counters are cumulative through that round. Rerun a failing soak with its seed. Investigate a repeatable 10% p99 rise or 5% throughput loss on matched dedicated hosts before promoting a release candidate.
