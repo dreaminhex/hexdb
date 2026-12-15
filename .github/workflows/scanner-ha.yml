@@ -1,0 +1,36 @@
+name: Scanner availability
+on:
+  pull_request:
+    paths: ['deploy/helm/hexdb/**', '.github/workflows/scanner-ha.yml']
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check single, HA and disabled scanner profiles
+        run: |
+          helm lint deploy/helm/hexdb
+          python3 - <<'PY'
+          import subprocess, yaml
+          for enabled, ha in [(True,False),(True,True),(False,True)]:
+              values = f'clamav.enabled={enabled},clamav.highAvailability={ha}'.lower()
+              out = subprocess.check_output(['helm','template','sample','deploy/helm/hexdb','--set',values])
+              docs = {d['kind']:d for d in yaml.safe_load_all(out) if d and d['metadata']['name'].endswith('-clamav')}
+              if not enabled:
+                  assert not docs
+                  continue
+              spec = docs['Deployment']['spec']
+              assert spec['replicas'] == (2 if ha else 1)
+              pod = spec['template']['spec']
+              assert '--ping=1' in pod['containers'][0]['readinessProbe']['exec']['command']
+              assert ('PodDisruptionBudget' in docs) == ha
+              if ha:
+                  rule = pod['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0]
+                  pdb = docs['PodDisruptionBudget']['spec']
+                  assert rule['topologyKey'] == 'kubernetes.io/hostname'
+                  assert rule['labelSelector'] == spec['selector'] == pdb['selector']
+                  assert docs['Service']['spec']['selector'] == spec['selector']['matchLabels']
+                  assert pdb['minAvailable'] == 1 and spec['strategy']['rollingUpdate']['maxSurge'] == 0
+          PY
