@@ -1,0 +1,17 @@
+name: Image promotion tests
+on:
+  pull_request:
+    paths: ['docker/*promote.sh', '.github/workflows/test-promotion.yml', 'deploy/helm/hexdb/**']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: |
+          bash docker/test_promote.sh
+          digest=sha256:$(printf 'a%.0s' {1..64})
+          helm template test deploy/helm/hexdb --set image.digest="$digest" --set image.tag=ignored > rendered.yaml
+          grep -F "ghcr.io/dreaminhex/hexdb@$digest" rendered.yaml
+          if helm template test deploy/helm/hexdb --set image.digest=invalid; then exit 1; fi
