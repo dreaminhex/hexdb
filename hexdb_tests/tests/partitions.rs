@@ -555,7 +555,7 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
     let slice_of = |id: &str| hexdb_core::slicing::slice_of("orders", ulid::Ulid::from_string(id).unwrap());
     let slice = slice_of(&ids[0]);
     let moving: Vec<&String> = ids.iter().filter(|id| slice_of(id) == slice).collect();
-    let c = TestServer::start_with(TestOptions { extra_toml: "\n[partitioning]\nenabled = true\njoin_as = \"p1\"\n".into(), ..lattice_hex(&ports, 1, 1024) })?;
+    let mut c = TestServer::start_with(TestOptions { extra_toml: "\n[partitioning]\nenabled = true\njoin_as = \"p1\"\n".into(), ..lattice_hex(&ports, 1, 1024) })?;
     let idc = hex_id(&c)?;
     wait_until(Duration::from_secs(30), "C listed as a candidate", || {
         Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["candidates"].as_array().is_some_and(|l| l.iter().any(|h| h["id"] == idc.as_str())))
@@ -573,6 +573,9 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
     let keyed = || a.request(Method::PATCH, &format!("/orders/{}", target), Some(&json!({ "n": 1 })), &[("idempotency-key", "before-the-move")]);
     assert_eq!(keyed()?.status, 200);
     let state = |server: &TestServer| -> Result<String> { Ok(server.request(Method::GET, "/status/partitions", None, &[])?.body["moves"][0]["state"].as_str().unwrap_or_default().to_string()) };
+    // Keep the destination offline until the conflict check. A fast move can
+    // otherwise finish during the second admin request's password check.
+    c.stop()?;
     let (last_written, refused) = std::thread::scope(|scope| -> Result<(i64, Vec<String>)> {
         // A client patching one document of the slice the whole time (through A). The fence
         // holds its writes; none is refused.
@@ -599,6 +602,7 @@ fn a_slice_moves_to_a_new_partition_while_it_takes_writes() -> Result<()> {
         let res = start(slice, 1)?;
         assert_eq!(res.status, 202, "{}", res.body);
         assert_eq!(start(slice ^ 1, 1)?.status, 409, "one move at a time");
+        c.launch()?;
         if let Err(e) = wait_until(Duration::from_secs(90), "the move done", || Ok(state(&a)? == "done")) {
             eprintln!("MOVES {}", a.request(Method::GET, "/status/partitions", None, &[])?.body);
             for (name, server) in [("A", &a), ("C", &c)] {
@@ -680,10 +684,13 @@ fn a_slice_move_can_be_undone_and_survives_its_destination_restarting() -> Resul
     let start = || a.request(Method::POST, "/status/partitions/move", Some(&json!({ "slice": slice, "to": 1, "password": TEST_ADMIN_PASSWORD })), &[]);
     let state = || -> Result<String> { Ok(a.request(Method::GET, "/status/partitions", None, &[])?.body["moves"][0]["state"].as_str().unwrap_or_default().to_string()) };
 
-    // Undone before the flip.
+    // Guarantee the copy cannot finish before the abort request arrives.
+    // Bring the destination back for cleanup and verify the rollback below.
+    c.stop()?;
     assert_eq!(start()?.status, 202);
     let res = a.request(Method::POST, "/status/partitions/move/abort", Some(&json!({ "password": TEST_ADMIN_PASSWORD })), &[])?;
     assert_eq!(res.status, 200, "{}", res.body);
+    c.launch()?;
     wait_until(Duration::from_secs(60), "the move undone", || Ok(state()? == "aborted"))?;
     let p = a.request(Method::GET, "/status/partitions", None, &[])?.body;
     assert_eq!(p["partitions"][1]["slices"], json!([]), "{}", p);
@@ -826,5 +833,33 @@ fn file_approvals_route_to_the_submissions_partition() -> Result<()> {
     let file_id: ulid::Ulid = res.body["file_id"].as_str().unwrap_or_default().parse()?;
     assert!(hexdb_core::slicing::slice_of("media", file_id) >= 32, "the file is in its submission's partition");
     assert_eq!(b.get_bytes("/media/_files/b.txt", &[])?.2, b"b.txt".to_vec());
+    Ok(())
+}
+
+/// Force the gap between two group polls: B has a cursor, but no long poll
+/// outstanding when A publishes the map. A must refuse B's old group feed.
+#[test]
+fn a_replica_offline_during_the_split_learns_its_partition() -> Result<()> {
+    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let a = TestServer::start_with(lattice_hex(&ports, 0, 4096))?;
+    let mut b = TestServer::start_with(lattice_hex(&ports, 1, 1024))?;
+    wait_until(Duration::from_secs(30), "B following A before the split", || {
+        Ok(a.request(Method::GET, "/status", None, &[])?.body["hex_type"] == "Overseer"
+            && b.request(Method::GET, "/status", None, &[])?.body["replication"]["state"] == "streaming")
+    })?;
+    let mut map = split(&hex_id(&a)?);
+    map[1]["hexes"] = json!([hex_id(&b)?]);
+    b.stop()?;
+    let res = a.request(Method::PUT, "/status/partitions", Some(&json!({
+        "password": TEST_ADMIN_PASSWORD, "partitions": map
+    })), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    b.launch()?;
+    wait_until(Duration::from_secs(30), "returning B leading partition 1", || {
+        let p = b.request(Method::GET, "/status/partitions", None, &[])?.body;
+        Ok(p["epoch"] == 2 && p["this_hex"] == 1
+            && b.request(Method::GET, "/status", None, &[])?.body["hex_type"] == "Overseer")
+    })?;
+    assert_eq!(a.request(Method::GET, "/status/partitions", None, &[])?.body["this_hex"], 0);
     Ok(())
 }
