@@ -6,6 +6,7 @@ name: Soak
 # while partition 1 forms and rebalancing moves half the slices to it.
 # A separate scheduled signal. Preserve the seed and investigate each failed run.
 on:
+  workflow_call:
   schedule:
     - cron: '43 3 * * *'
   workflow_dispatch:
@@ -60,9 +61,18 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SOAK_SEED" =~ ^[0-9]{1,19}$ && "$SOAK_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] || exit 2
-          echo "Commit $GITHUB_SHA, seed $SOAK_SEED, seconds per case $SOAK_SECONDS" >> "$GITHUB_STEP_SUMMARY"
+          echo "Commit $GITHUB_SHA, seed $SOAK_SEED, seconds per case $SOAK_SECONDS" | tee soak-meta.txt >> "$GITHUB_STEP_SUMMARY"
           cargo test --locked -p hexdb_tests --test partition_soak -- --ignored --nocapture --test-threads=1 2>&1 | tee soak.txt
           grep -Eq 'test result: ok[.] ([2-9]|[1-9][0-9]+) passed' soak.txt
+      - name: Save recovery evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: partition-evidence
+          path: |
+            soak-meta.txt
+            soak.txt
+          if-no-files-found: error
       - name: Keep the test servers' logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
