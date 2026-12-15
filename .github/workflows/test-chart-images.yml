@@ -1,0 +1,31 @@
+name: Chart image policy
+on:
+  pull_request:
+    paths: ['.github/scripts/*chart_images.py', '.github/workflows/*chart*.yml', 'deploy/helm/hexdb/**']
+permissions:
+  contents: read
+jobs:
+  profiles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: |
+          python3 .github/scripts/test_chart_images.py
+          PYTHONPATH=.github/scripts python3 - <<'PY'
+          from unittest.mock import patch
+          import chart_images as gate
+          def scan(argv, check):
+              assert check
+              gate.Path(argv[4]).write_text(gate.json.dumps({
+                  "Metadata":{"ImageConfig":{"architecture":argv[3]}},
+                  "Results":[{"Class":"os-pkgs","Packages":[{}]}]
+              }))
+          run = gate.subprocess.run
+          def dispatch(argv, **kw):
+              if argv[0] == 'sh':
+                  return scan(argv, **kw)
+              return run(argv, **kw)
+          with patch.object(gate, 'digest', return_value='sha256:'+'a'*64), patch('subprocess.run', dispatch):
+              gate.main('3.2.1')
+          assert len(list(gate.OUT.glob('*.json'))) == 5
+          PY

@@ -28,13 +28,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve default images and scan both architectures
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          python3 .github/scripts/test_chart_images.py
+          python3 .github/scripts/chart_images.py "${TAG#v}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: helm-image-scans
+          path: chart-scans/*.json
+          if-no-files-found: error
       - name: Package and push the chart
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          command -v helm >/dev/null || curl -fsSL https://raw.githubusercontent.com/helm/helm/v3.16.4/scripts/get-helm-3 | bash
           version="${TAG#v}"
           sed -i "s/HEXDB_VERSION/${version}/" deploy/helm/hexdb/Chart.yaml
           grep -q "ghcr.io/dreaminhex/hexdb:${version}" deploy/helm/hexdb/Chart.yaml
