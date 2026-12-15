@@ -376,3 +376,7 @@ The end-to-end tests in `hexdb_tests` start real servers on free ports in tempor
 ## License
 
 HexDB is licensed under the [Apache License 2.0](LICENSE).
+
+### Image scan evidence
+
+The publishing workflow resolves both default images to tagged index digests, checks Helm's default and scanner-disabled manifests, and scans the Linux AMD64 and ARM64 manifests of each. The Helm job's `helm-image-scans` artifact contains the index references and Trivy reports. Missing reports, incomplete inventory, platform mismatch or High/Critical findings block chart publication. Artifact Hub excludes the upstream ClamAV image, so consult the separate artifact for scanner coverage. Image overrides and locally rendered source charts need their own verification. If changing registries, override the corresponding tag/digest as well. Refresh the chart for scanner engine updates. Runtime signature freshness is separate.
