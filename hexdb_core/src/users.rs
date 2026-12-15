@@ -53,8 +53,8 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     },
     BuiltinRole {
         name: "operator",
-        description: "Run the server: status, logs, plugins, integrations, flush and compaction. No document access.",
-        permissions: &[Action::Status, Action::Logs, Action::Plugins, Action::Integrations, Action::Maintenance],
+        description: "Run the server: status, logs, plugins, flush and compaction. No document access.",
+        permissions: &[Action::Status, Action::Logs, Action::Plugins, Action::Maintenance],
     },
     BuiltinRole { name: "auditor", description: "Review the audit trail and server status. No document access.", permissions: &[Action::Status, Action::Audit] },
     BuiltinRole { name: "ai", description: "Run prompts through the lattice's AI provider (POST /ai/complete) and use the AI chat, within the token budget.", permissions: &[Action::Ai, Action::Chat] },

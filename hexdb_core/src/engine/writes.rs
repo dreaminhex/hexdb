@@ -24,6 +24,8 @@ use crate::{
     document::{is_reserved_field, CompactFields, Document, FieldValue},
     hex::DocKey,
     wal::{WalOp, WalRecord},
+    integrations,
+    slicing,
 };
 use anyhow::{anyhow, bail, Result};
 use crate::clock::UtcTime;
@@ -1491,6 +1493,58 @@ impl HexDBEngine {
             }
             let (deltas, created) = self.count_deltas(&state, &prepared).await;
             let origin = crate::access::current_trigger();
+            if !replicated {
+                self.ensure_system_tessellation(integrations::OUTBOX_TESSELLATION)?;
+                let partition = self.my_partition().unwrap_or(0);
+                let history = self.history_id();
+                let source_items = items.clone();
+                for (i, item) in source_items.iter().enumerate() {
+                    let WalOp::Put(document) = &item.op else { continue };
+                    if self.is_system_tessellation(&item.key.tessellation)
+                        || item.key.tessellation.starts_with('_')
+                        || origin.as_deref() == Some(crate::engine::moves::MOVE_ORIGIN)
+                    {
+                        continue;
+                    }
+                    let operation = if created.contains(&i) { "document.created" } else { "document.updated" };
+                    let event_id = integrations::integration_event_id(
+                        partition,
+                        &history,
+                        first + i as u64,
+                        &item.key.tessellation,
+                        &document.id,
+                        operation,
+                    );
+                    let record = integrations::IntegrationOutboxRecord {
+                        event_id: event_id.clone(),
+                        partition,
+                        history_id: history.clone(),
+                        commit_seq: first + i as u64,
+                        source_tessellation: item.key.tessellation.clone(),
+                        source_id: document.id.to_string(),
+                        operation: operation.to_string(),
+                        committed_document: document.data_json(),
+                        slice: slicing::slice_of(&item.key.tessellation, document.id),
+                        created: jiff::Timestamp::now().as_millisecond(),
+                    };
+                    let hash = blake3::derive_key("HexDB 2026 integration outbox id v1", event_id.as_bytes());
+                    let outbox_id = Ulid::from(u128::from_be_bytes(hash[..16].try_into().expect("16 bytes")));
+                    let outbox_doc = Document {
+                        id: outbox_id,
+                        tessellation: integrations::OUTBOX_TESSELLATION.to_string(),
+                        data: crate::document::infer_fields_from_json(&serde_json::to_value(&record)?),
+                        ttl: None,
+                    };
+                    let key = DocKey::new(integrations::OUTBOX_TESSELLATION, outbox_id);
+                    let bytes = serde_json::to_vec(&outbox_doc)?;
+                    items.push(BatchItem {
+                        key: key.clone(),
+                        op: WalOp::Put(outbox_doc),
+                        expected_seq: None,
+                    });
+                    prepared.push((key, Some(bytes), None));
+                }
+            }
             let count = items.len() as u64;
             let now = UtcTime::now();
             let changes: Vec<Change> = items

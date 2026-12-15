@@ -1890,10 +1890,40 @@ Other kinds of function receive the values their declared parameters name; for e
 
 ### Integration connections (in development)
 
-The `/integrations` configuration API is a draft and is not ready for use.
-Grant enforcement, credential redaction and recovery behavior have not yet
-passed the 3.2 acceptance checks. Do not configure production credentials or
-rely on these routes for delivery.
+The `/integrations` API stores connections, notification rules and import jobs;
+the provider workers and adapters are later 3.2 stages. Committed user writes
+also create partition-owned integration outbox records in the same WAL commit.
+Do not rely on the API yet to run delivery or imports.
+
+Administrators create and modify connections at `/integrations/connections`,
+rules at `/integrations/rules`, and import jobs at `/integrations/imports`.
+Each connection names an existing owner and a non-administrator user whose
+current permissions govern its work. Administrators approve the credential,
+principal and destination grants, and configure rules and jobs. A custom role
+with the `integrations` permission can read configuration and pause or resume
+connections, but cannot change grants or credentials. The built-in `operator`
+role does not include that permission.
+
+Credentials are write-only: provide `credential` when creating a connection
+or rotating its secret; omit it on other updates. Reads return a fingerprint,
+not the credential or webhook URL. Each connection has its own revision and
+checkpoint namespace. Rules select `document.created` events, a filter, fields
+and an approved destination. Import jobs specify fields, a destination
+tessellation and a cron schedule. Current principal permissions, row filters
+and field masks are checked by the adapter contract; a revoked grant prevents
+subsequent authorization.
+
+Durable delivery records remain in the integration delivery tessellations
+across restart and worker handoff. An intent has `pending`, `retry`,
+`delivered`, `outcome_unknown`, `paused` or `dead_letter` state. `retry`
+records provider timing and a bounded attempt history; `outcome_unknown`
+means a timeout may have reached the provider, and requires reconciliation or
+an explicit replay instead of an automatic resend. Pause and replay actions
+change durable intent state. `GET /integrations/delivery` lists intents and
+outbox records; attempt history is at
+`GET /integrations/delivery/{id}/attempts`. These routes require the
+`integrations` permission and audit state changes and replay actors without
+storing credentials or delivery payloads.
 
 Plugins extend HexDB without changing it. Each is a folder with a `plugin.toml` manifest, listed in the registry (`plugins.registry`, default `plugins.json` next to the config file):
 
@@ -2670,7 +2700,7 @@ A lattice can span cloud regions, and should: HexDB's first job is never to lose
 - **Where the Overseer goes.** Put the hex you'd rather lead in the region nearest your application, and give it the most memory (`memory.ram_mb`), which elections prefer. Any hex can take over.
 - **Slices across regions.** With slicing (the default), the Overseer keeps every slice and each slice is on another hex too, so losing any one region loses nothing. With `slice_copies = 2`, any two hexes can be lost.
 - **Seeing it.** Each hex reports its region (`identity.region`, or Fly.io's `FLY_REGION`), shown next to it on the dashboard's lattice card and in `/status` (`network.lattice.hexes[].region`); `network.lattice.regions` lists the regions the lattice spans.
-- **On Fly.io.** Machines of one app in several regions share the private network (`<app>.internal` resolves to all of them), so one app holds the whole lattice: `fly machine clone <id> --region ord` adds a hex in Chicago with its own volume, and it copies its data from the others. Give stopping hexes time (`kill_timeout = "60s"`).
+- **On Fly.io.** Machines of one app in several regions share the private network (`<app>.internal` resolves to all of them), so one app holds the whole lattice: `fly machine clone <id> --region ord` adds a hex in Chicago with its own volume, and it copies its data from the others. The Docker entrypoint sets `network.advertise_host` to `<machine>.vm.<app>.internal` unless the operator overrides it, and peer discovery/API replication use that private address. Give stopping hexes time (`kill_timeout = "60s"`). HexDB Enterprise hosting can isolate a lattice on its own Fly network and add up to five WireGuard peers for private operator access.
 
 ### Durability options
 

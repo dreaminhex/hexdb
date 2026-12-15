@@ -1140,6 +1140,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fly_private_machine_addresses_are_advertised_for_api_and_discovery() {
+        let mut config = HexConfig::default();
+        config.network.api_endpoint = "0.0.0.0:7700".into();
+        config.network.discovery_endpoint = "0.0.0.0:7702".into();
+        config.network.advertise_host = Some("48e39.vm.hexdb-staging.internal".into());
+        assert_eq!(advertised(&config, &config.network.api_endpoint), "48e39.vm.hexdb-staging.internal:7700");
+        assert_eq!(advertised(&config, &config.network.discovery_endpoint), "48e39.vm.hexdb-staging.internal:7702");
+    }
+
+    #[test]
     fn a_peer_others_still_see_is_not_lost_yet() {
         let mut overseer = hex("o", ROLE_OVERSEER, "auto", 1024);
         overseer.ip = "10.0.0.1:7702".into();

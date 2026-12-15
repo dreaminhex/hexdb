@@ -299,6 +299,8 @@ pub struct HexDBEngine {
     inflight: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Serializes user-management writes (e.g. so two users can't claim one login).
     pub(crate) users_lock: Mutex<()>,
+    /// Serializes integration configuration changes and their reference checks.
+    pub(crate) integrations_lock: Mutex<()>,
     /// Schema migrations in progress (or finished), per tessellation.
     pub(crate) schema_jobs: std::sync::Mutex<HashMap<String, schemas::MigrationStatus>>,
     /// Running stream sources and destinations (see `crate::streams`).
@@ -635,6 +637,7 @@ impl HexDBEngine {
             flush_threshold: ram_budget / 4,
             inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
             users_lock: Mutex::new(()),
+            integrations_lock: Mutex::new(()),
             upsert_lock: Mutex::new(()),
             query_stats: Default::default(),
             stream_tasks: Default::default(),
