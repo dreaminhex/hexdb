@@ -1020,6 +1020,29 @@ async fn ask_partition(engine: &HexDBEngine, partition: u32, parts: &axum::http:
     Ok((status, body))
 }
 
+// Take ownership of already validated rows. Do not assume the partitions
+// arrived sorted by the visible keys (a field may have been masked).
+fn partition_page(answers: Vec<serde_json::Value>, sort: &[hexdb_core::SortKey], offset: usize, limit: usize) -> Vec<serde_json::Value> {
+    let mut rows: Vec<_> = answers.into_iter().flat_map(|mut a| {
+        a.get_mut("documents").and_then(serde_json::Value::as_array_mut).map(std::mem::take).unwrap_or_default()
+    }).enumerate().collect();
+    let end = offset.saturating_add(limit);
+    if limit == 0 || offset >= rows.len() {
+        return Vec::new();
+    }
+    let order = hexdb_core::filter::api_order(sort);
+    // Preserve the former stable order for equal keys and equal IDs.
+    let cmp = |a: &(usize, serde_json::Value), b: &(usize, serde_json::Value)| {
+        order(&a.1, &b.1).then_with(|| a.0.cmp(&b.0))
+    };
+    if end < rows.len() / 2 {
+        rows.select_nth_unstable_by(end, cmp);
+        rows.truncate(end);
+    }
+    rows.sort_unstable_by(cmp);
+    rows.into_iter().skip(offset).take(limit).map(|(_, row)| row).collect()
+}
+
 /// Merges the partitions' answers into one, as a one-partition lattice would answer.
 /// `diagnostics` (each partition's plan and time) is the merged answer's `plan`.
 fn merge(plan: FanOut, answers: Vec<serde_json::Value>, partitions: usize, diagnostics: serde_json::Value) -> Response {
@@ -1029,18 +1052,15 @@ fn merge(plan: FanOut, answers: Vec<serde_json::Value>, partitions: usize, diagn
             axum::Json(serde_json::json!({ "count": count, "partitions": partitions, "plan": diagnostics })).into_response()
         }
         FanOut::Query { sort, limit, offset, fields, total, .. } => {
-            let mut documents: Vec<serde_json::Value> = answers.iter().flat_map(|a| a["documents"].as_array().cloned().unwrap_or_default()).collect();
-            documents.sort_by(|a, b| hexdb_core::filter::compare_api_documents(a, b, &sort));
-            let page: Vec<serde_json::Value> = documents
+            let total = if total { answers.iter().map(|a| a["total"].as_u64()).sum::<Option<u64>>() } else { None };
+            let page: Vec<serde_json::Value> = partition_page(answers, &sort, offset, limit)
                 .into_iter()
-                .skip(offset)
-                .take(limit)
                 .map(|d| match &fields {
                     Some(f) if !f.is_empty() => hexdb_core::project(&d, f),
                     _ => d,
                 })
                 .collect();
-            let total = if total { answers.iter().map(|a| a["total"].as_u64()).sum::<Option<u64>>() } else { None };
+
             axum::Json(serde_json::json!({ "documents": page, "total": total, "next": null, "partitions": partitions, "plan": diagnostics })).into_response()
         }
     }
@@ -1176,6 +1196,65 @@ async fn merged_approvals(engine: &Arc<HexDBEngine>, parts: axum::http::request:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pages(parts: usize, n: usize, bytes: usize) -> Vec<serde_json::Value> {
+        let payload = "a".repeat(bytes);
+        (0..parts).map(|p| {
+            let docs: Vec<_> = (0..n).map(|i| {
+                let mut row = serde_json::json!({"id": format!("{:06}", (i * parts + p) / 2), "payload": payload, "part": p});
+                if i % 5 != 0 {
+                    let value = match i % 3 {
+                        0 => serde_json::Value::Null,
+                        1 => serde_json::json!("x"),
+                        _ => serde_json::json!(i % 7),
+                    };
+                    row["a"] = serde_json::json!({"v": value});
+                }
+                row
+            }).collect();
+            serde_json::json!({"documents": docs})
+        }).collect()
+    }
+
+    fn reference(answers: &[serde_json::Value], sort: &[hexdb_core::SortKey], offset: usize, limit: usize) -> Vec<serde_json::Value> {
+        let mut rows: Vec<_> = answers.iter().flat_map(|a| a["documents"].as_array().unwrap().clone()).collect();
+        rows.sort_by(|a, b| hexdb_core::filter::compare_api_documents(a, b, sort));
+        rows.into_iter().skip(offset).take(limit).collect()
+    }
+
+    #[test]
+    fn partition_page_matches_stable_full_sort() {
+        let mut answers = pages(4, 37, 0);
+        answers.push(serde_json::json!({"documents":[]}));
+        for sort in [vec![], vec![hexdb_core::SortKey { field: "a.v".into(), descending: true }],
+            vec![hexdb_core::SortKey { field: "a.v".into(), descending: false }, hexdb_core::SortKey { field: "part".into(), descending: true }]] {
+            for (offset, limit) in [(0, 0), (1, 12), (70, 20), (145, 20), (200, 1)] {
+                assert_eq!(partition_page(answers.clone(), &sort, offset, limit), reference(&answers, &sort, offset, limit));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release benchmark"]
+    fn bench_partition_page() {
+        let sort = [hexdb_core::SortKey { field: "a.v".into(), descending: true }];
+        for parts in [2, 4, 8] {
+            for offset in [0, 450] {
+                let input = pages(parts, offset + 50, 4096);
+                for round in 0..6 {
+                    let owned = input.clone();
+                    let start = Instant::now();
+                    let expected = reference(&input, &sort, offset, 50);
+                    let baseline = start.elapsed();
+                    let start = Instant::now();
+                    let actual = partition_page(owned, &sort, offset, 50);
+                    let elapsed = start.elapsed();
+                    assert_eq!(actual, expected);
+                    eprintln!("parts={parts} offset={offset} round={round} baseline={baseline:?} new={elapsed:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_partition_answer_missing_its_parts_fails_the_read() {
