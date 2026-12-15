@@ -1888,6 +1888,13 @@ Other kinds of function receive the values their declared parameters name; for e
 
 ## 18. Plugins
 
+### Integration connections (in development)
+
+The `/integrations` configuration API is a draft and is not ready for use.
+Grant enforcement, credential redaction and recovery behavior have not yet
+passed the 3.2 acceptance checks. Do not configure production credentials or
+rely on these routes for delivery.
+
 Plugins extend HexDB without changing it. Each is a folder with a `plugin.toml` manifest, listed in the registry (`plugins.registry`, default `plugins.json` next to the config file):
 
 ```json
@@ -2195,6 +2202,7 @@ A role is a set of permissions:
 | `logs` | The server log | no |
 | `audit` | The audit trail | no |
 | `plugins` | Plugins and their delivery state | no |
+| `integrations` | Integration connections, rules and import jobs | no |
 | `maintenance` | Flush, compact and back up | no |
 | `ai` | Run prompts through the lattice's AI provider (`POST /ai/complete`), within its token budget | no |
 | `chat` | Ask the AI chat about the data you can read (`POST /ai/chat`, the Ask page), within the chat limits | no |

@@ -25,5 +25,6 @@ pub mod shares;
 pub mod queues;
 pub mod quarantine;
 pub mod approvals;
+pub mod integrations;
 pub mod grpc;
 pub mod live;

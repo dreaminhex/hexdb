@@ -159,10 +159,11 @@ pub enum Action {
     Chat,
     Share,
     Detokenize,
+    Integrations,
 }
 
 impl Action {
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 17] = [
         Action::Read,
         Action::Write,
         Action::Manage,
@@ -179,6 +180,7 @@ impl Action {
         Action::Chat,
         Action::Share,
         Action::Detokenize,
+        Action::Integrations,
     ];
 
     pub fn name(self) -> &'static str {
@@ -199,6 +201,7 @@ impl Action {
             Action::Chat => "chat",
             Action::Share => "share",
             Action::Detokenize => "detokenize",
+            Action::Integrations => "integrations",
         }
     }
 
@@ -229,6 +232,7 @@ impl Action {
             Action::Chat => "Ask the AI chat about the data you can read, within the chat limits (it never sees more than you can).",
             Action::Share => "Make sharing links to files and folders you can read, for people without an account.",
             Action::Detokenize => "Read the real values behind vault tokens in the granted tessellations (audited).",
+            Action::Integrations => "Manage integration connections, rules and import jobs.",
         }
     }
 }
