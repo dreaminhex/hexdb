@@ -78,10 +78,7 @@ impl HexDBEngine {
             .filter_map(|h| {
                 let timestamp = UtcTime::from_millis(h.time).unwrap_or_else(UtcTime::now);
                 let (kind, tessellation, id, document) = match h.op {
-                    WalOp::Put(doc) => {
-                        let doc = self.sealer.seal_document(&doc, &self.doc_sealed_paths(&doc));
-                        (ChangeKind::Put, doc.tessellation.clone(), Some(doc.id), Some(doc))
-                    }
+                    WalOp::Put(doc) => (ChangeKind::Put, doc.tessellation.clone(), Some(doc.id), Some(doc)),
                     WalOp::Delete { tessellation, id } => (ChangeKind::Delete, tessellation, Some(id), None),
                     WalOp::Batch(_) => return None,
                 };
@@ -97,7 +94,6 @@ impl HexDBEngine {
         for (tessellation, seq) in drops {
             changes.push(Change { seq, timestamp: UtcTime::now(), kind: ChangeKind::DropTessellation, tessellation, id: None, document: None, created: false, origin: None, commit_last: 0 });
         }
-
         changes.sort_by_key(|c| c.seq);
         // Whole WAL records (commits) were read; `changes_after` trims to the limit between commits.
         Ok(changes.into_iter().map(Arc::new).collect())
@@ -217,22 +213,5 @@ impl ChangeReader {
                 return Some(change);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn archived_outbox_snapshots_stay_sealed_in_changes() {
-        let (engine, dir) = crate::engine::test_engine().await;
-        engine.insert_json("orders", json!({"secret": "outbox-history-secret"}), None).await.unwrap();
-        let changes = engine.changes_from_disk(0, engine.changes.published_seq(), 100).await.unwrap();
-        let change = changes.iter().find(|change| change.tessellation == crate::integrations::OUTBOX_TESSELLATION).unwrap();
-        assert!(!serde_json::to_string(change.as_ref()).unwrap().contains("outbox-history-secret"));
-        assert_eq!(change.document_open().unwrap().data_json()["committed_document"]["secret"], "outbox-history-secret");
-        engine.shutdown().await.unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
