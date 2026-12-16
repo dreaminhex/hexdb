@@ -259,6 +259,12 @@ pub const PARTITION_LOCAL_TESSELLATIONS: &[&str] = &[
     crate::plugins::PLUGIN_CURSORS_TESSELLATION,
     crate::triggers::TRIGGER_CURSORS_TESSELLATION,
     crate::streams::STREAM_OFFSETS_TESSELLATION,
+    // Integration delivery: captured with the writes of the partition, delivered from it.
+    crate::integrations::OUTBOX_TESSELLATION,
+    crate::integrations::DELIVERY_INTENTS_TESSELLATION,
+    crate::integrations::DELIVERY_HISTORY_TESSELLATION,
+    crate::integrations::DELIVERY_ATTEMPTS_TESSELLATION,
+    crate::integrations::DELIVERY_CONTROL_TESSELLATION,
     crate::files::UPLOADS_TESSELLATION,
     crate::engine::moves::FENCES_TESSELLATION,
 ];

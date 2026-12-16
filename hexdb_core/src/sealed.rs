@@ -281,22 +281,25 @@ pub fn register_wipe_paths(policy: &SealPolicy) {
     ANY_SEALED.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Overwrite the strings and bytes of an opened value (envelopes are left alone).
+fn wipe_opened(value: &mut crate::document::FieldValue) {
+    use crate::document::FieldValue;
+    match value {
+        FieldValue::String(s) | FieldValue::DateTime(s) => zeroize::Zeroize::zeroize(s),
+        FieldValue::Binary(b) => zeroize::Zeroize::zeroize(b),
+        FieldValue::Array(items) => items.iter_mut().for_each(wipe_opened),
+        FieldValue::Object(map) if !map.contains_key(MARK) => map.values_mut().for_each(wipe_opened),
+        _ => {}
+    }
+}
+
 /// Overwrite the opened values of sealed fields in a document being freed:
 /// the strings at its tessellation's sealed paths (envelopes are left alone).
 pub fn wipe_dropped(doc: &mut Document) {
-    fn wipe_field(value: &mut crate::document::FieldValue) {
-        use crate::document::FieldValue;
-        match value {
-            FieldValue::String(s) | FieldValue::DateTime(s) => zeroize::Zeroize::zeroize(s),
-            FieldValue::Binary(b) => zeroize::Zeroize::zeroize(b),
-            FieldValue::Array(items) => items.iter_mut().for_each(wipe_field),
-            FieldValue::Object(map) if !map.contains_key(MARK) => map.values_mut().for_each(wipe_field),
-            _ => {}
-        }
-    }
-    if doc.tessellation == crate::integrations::OUTBOX_TESSELLATION {
-        if let Some(value) = doc.data.get_mut("committed_document") {
-            wipe_field(value);
+    // Captured integration fields are always sealed, so always opened when read.
+    if let Some(field) = crate::integrations::sealed_field(&doc.tessellation) {
+        if let Some(value) = doc.data.get_mut(field) {
+            wipe_opened(value);
         }
         return;
     }
@@ -318,7 +321,7 @@ pub fn wipe_dropped(doc: &mut Document) {
             };
         }
         if let Some(value) = at {
-            wipe_field(value);
+            wipe_opened(value);
         }
     }
 }

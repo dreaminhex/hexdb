@@ -24,8 +24,6 @@ use crate::{
     document::{is_reserved_field, CompactFields, Document, FieldValue},
     hex::DocKey,
     wal::{WalOp, WalRecord},
-    integrations,
-    slicing,
 };
 use anyhow::{anyhow, bail, Result};
 use crate::clock::UtcTime;
@@ -1369,6 +1367,17 @@ impl HexDBEngine {
         // From here on, masked fields are sealed: in the WAL, the hex and the change feed.
         self.seal_items(&mut items);
         let roles_changed = items.iter().any(|i| i.key.tessellation == crate::users::ROLES_TESSELLATION);
+        // What integrations capture follows their rules, connections, principals and control.
+        let integrations_changed = items.iter().any(|i| {
+            matches!(
+                i.key.tessellation.as_str(),
+                crate::integrations::RULES_TESSELLATION
+                    | crate::integrations::CONNECTIONS_TESSELLATION
+                    | crate::integrations::DELIVERY_CONTROL_TESSELLATION
+                    | crate::users::USERS_TESSELLATION
+                    | crate::users::ROLES_TESSELLATION
+            )
+        });
         let user_writes = items.iter().filter(|i| i.key.tessellation != IDEMPOTENCY_TESSELLATION).count() as u64;
         let touched: Vec<String> = if replicated {
             Vec::new()
@@ -1491,62 +1500,22 @@ impl HexDBEngine {
                     items.push(item);
                 }
             }
-            let (deltas, created) = self.count_deltas(&state, &prepared).await;
+            let (mut deltas, created) = self.count_deltas(&state, &prepared).await;
             let origin = crate::access::current_trigger();
-            if !replicated {
-                self.ensure_system_tessellation(integrations::OUTBOX_TESSELLATION)?;
-                let partition = self.my_partition().unwrap_or(0);
-                let history = self.history_id();
-                let source_items = items.clone();
-                for (i, item) in source_items.iter().enumerate() {
-                    let WalOp::Put(document) = &item.op else { continue };
-                    if self.is_system_tessellation(&item.key.tessellation)
-                        || item.key.tessellation.starts_with('_')
-                        || origin.as_deref() == Some(crate::engine::moves::MOVE_ORIGIN)
-                    {
-                        continue;
+            // Integration events are captured in the commit that creates their documents
+            // (see `crate::integrations`). A replicated batch already holds its records, and a
+            // slice move's copies aren't new documents.
+            if matches!(mode, CommitMode::Local | CommitMode::Prepared) && !created.is_empty() {
+                let start = items.len();
+                self.capture_integration_events(&mut items, &created, first, origin.as_deref())?;
+                if items.len() > start {
+                    for item in &items[start..] {
+                        prepared.push(prepare(item)?);
                     }
-                    let operation = if created.contains(&i) { "document.created" } else { "document.updated" };
-                    let event_id = integrations::integration_event_id(
-                        partition,
-                        &history,
-                        first + i as u64,
-                        &item.key.tessellation,
-                        &document.id,
-                        operation,
-                    );
-                    let mut record = integrations::IntegrationOutboxRecord {
-                        event_id: event_id.clone(),
-                        partition,
-                        history_id: history.clone(),
-                        commit_seq: first + i as u64,
-                        source_tessellation: item.key.tessellation.clone(),
-                        source_id: document.id.to_string(),
-                        operation: operation.to_string(),
-                        committed_document: crate::sealed::unsealed(document).data_json(),
-                        slice: slicing::slice_of(&item.key.tessellation, document.id),
-                        created: jiff::Timestamp::now().as_millisecond(),
-                    };
-                    let hash = blake3::derive_key("HexDB 2026 integration outbox id v1", event_id.as_bytes());
-                    let outbox_id = Ulid::from(u128::from_be_bytes(hash[..16].try_into().expect("16 bytes")));
-                    let record_json = serde_json::to_value(&record)?;
-                    crate::sealed::wipe(std::mem::take(&mut record.committed_document));
-                    let outbox_doc = Document {
-                        id: outbox_id,
-                        tessellation: integrations::OUTBOX_TESSELLATION.to_string(),
-                        data: crate::document::infer_fields_from_json(&record_json),
-                        ttl: None,
-                    };
-                    crate::sealed::wipe(record_json);
-                    let outbox_doc = self.sealer.seal_document(&outbox_doc, &self.doc_sealed_paths(&outbox_doc));
-                    let key = DocKey::new(integrations::OUTBOX_TESSELLATION, outbox_id);
-                    let bytes = serde_json::to_vec(&outbox_doc)?;
-                    items.push(BatchItem {
-                        key: key.clone(),
-                        op: WalOp::Put(outbox_doc),
-                        expected_seq: None,
-                    });
-                    prepared.push((key, Some(bytes), None));
+                    let (more, _) = self.count_deltas(&state, &prepared[start..]).await;
+                    for (tess, delta) in more {
+                        deltas.entry(tess).or_default().delta += delta.delta;
+                    }
                 }
             }
             let count = items.len() as u64;
@@ -1618,6 +1587,9 @@ impl HexDBEngine {
             // Done by the next commit if this request goes away before the refresh below.
             self.seal_refresh_pending.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        if integrations_changed {
+            self.integration_refresh_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         // Publish once durable, in a task of its own: the commit is accepted (it's
         // in the hex and queued to the WAL), so its sequence numbers must reach the
         // feed even if this request is dropped meanwhile (a timeout, a client gone),
@@ -1640,6 +1612,9 @@ impl HexDBEngine {
         self.writes_total.fetch_add(user_writes, std::sync::atomic::Ordering::Relaxed);
         if self.seal_refresh_pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.refresh_seal_policy().await;
+        }
+        if self.integration_refresh_pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.refresh_integration_capture().await;
         }
         if !replicated {
             let touched: Vec<&str> = touched.iter().map(String::as_str).collect();

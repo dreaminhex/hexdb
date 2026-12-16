@@ -78,10 +78,9 @@ async fn compaction_drops_deleted_and_expired_documents() -> Result<()> {
     let stats = engine.compact().await?;
     assert_eq!(stats.files_merged, 2);
     assert_eq!(stats.entries_kept, 1, "only the live document should remain on disk");
-    // The outbox is retained alongside "t", the trash, and delete history.
-    assert_eq!(engine.stats().await.sst_files, 4);
+    // One SSTable for "t", plus the delete's trash entry and history record.
+    assert_eq!(engine.stats().await.sst_files, 3);
     assert_eq!(engine.count_documents("t").await?, 1);
-    assert_eq!(engine.list_integration_outbox().await?.len(), 3);
 
     engine.shutdown().await?;
     drop(engine);
@@ -90,7 +89,6 @@ async fn compaction_drops_deleted_and_expired_documents() -> Result<()> {
     assert!(engine.get_document("t", &deleted.to_string()).await?.is_none());
     assert!(engine.get_document("t", &expiring.to_string()).await?.is_none());
     assert!(engine.get_document("t", &kept.to_string()).await?.is_some());
-    assert_eq!(engine.list_integration_outbox().await?.len(), 3);
     engine.shutdown().await
 }
 

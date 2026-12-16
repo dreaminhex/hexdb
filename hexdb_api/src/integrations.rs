@@ -1,14 +1,16 @@
 use crate::auth::Auth;
 use crate::handlers::{ApiError, ApiResult, Engine};
 use axum::{
-    extract::{rejection::JsonRejection, Path, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     response::IntoResponse,
     Json,
 };
 use hexdb_core::integrations::{
-    AdapterOutcome, DeliveryState, ImportJob, IntegrationConnection, NotificationRule,
+    DeliveryIntent, ImportJob, IntegrationConnection, NotificationRule, RestoredWork,
 };
 use serde_json::json;
+use serde::Deserialize;
+use ulid::Ulid;
 
 fn require_manage(principal: &hexdb_core::Principal) -> Result<(), ApiError> {
     principal.require_action(hexdb_core::Action::Integrations).map_err(Into::into)
@@ -134,59 +136,110 @@ pub async fn delete_import(Path(id): Path<String>, State(engine): Engine, Auth(p
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
-pub async fn delivery(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+/// The delivery endpoints name the partition whose deliveries they act on: those are
+/// kept by its own hexes, and requests for them are forwarded there.
+fn partition_here(engine: &hexdb_core::HexDBEngine, partition: u32) -> Result<(), ApiError> {
+    if engine.my_partition().unwrap_or(0) != partition {
+        return Err(ApiError::new(
+            axum::http::StatusCode::MISDIRECTED_REQUEST,
+            "wrong_partition",
+            format!("Partition {partition}'s integration deliveries are kept by its own hexes; send the request to one of them."),
+        ));
+    }
+    Ok(())
+}
+
+fn page_cursor(after: Option<String>) -> Result<Option<Ulid>, ApiError> {
+    after.map(|s| Ulid::from_string(&s).map_err(|_| ApiError::invalid("Invalid delivery page cursor."))).transpose()
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryPage {
+    after: Option<String>,
+    /// Finished deliveries (delivered, skipped, discarded) instead of unfinished ones.
+    #[serde(default)]
+    finished: bool,
+}
+
+/// A partition's delivery state (hold, capture overflow, backlog, what it captures) and a
+/// page of its deliveries. Captured fields, send tokens and source document IDs are never shown.
+pub async fn delivery(Path(partition): Path<u32>, State(engine): Engine, Auth(principal): Auth, Query(page): Query<DeliveryPage>) -> ApiResult {
     require_manage(&principal)?;
-    let intents = engine.list_integration_delivery_intents().await?;
-    let outbox = engine.list_integration_outbox().await?;
-    let outbox: Vec<_> = outbox.iter().map(|record| json!({
-        "event_id": record.event_id,
-        "partition": record.partition,
-        "history_id": record.history_id,
-        "commit_seq": record.commit_seq,
-        "operation": record.operation,
-        "slice": record.slice,
-        "created": record.created,
-    })).collect();
-    Ok(Json(json!({"intents": intents, "outbox": outbox})).into_response())
+    partition_here(&engine, partition)?;
+    let after = page_cursor(page.after)?;
+    let status = engine.integration_delivery_status().await?;
+    let (deliveries, next) = engine.integration_delivery_page(page.finished, after).await?;
+    let deliveries: Vec<_> = deliveries.iter().map(DeliveryIntent::summary).collect();
+    Ok(Json(json!({ "status": status, "deliveries": deliveries, "next": next })).into_response())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptPage {
+    after: Option<String>,
 }
 
 pub async fn delivery_attempts(
-    Path(id): Path<String>,
+    Path((partition, id)): Path<(u32, String)>,
     State(engine): Engine,
     Auth(principal): Auth,
+    Query(page): Query<AttemptPage>,
 ) -> ApiResult {
     require_manage(&principal)?;
-    let attempts = engine.list_integration_delivery_attempts(Some(&id)).await?;
-    Ok(Json(json!({"attempts": attempts})).into_response())
+    partition_here(&engine, partition)?;
+    if engine.get_integration_delivery_intent(&id).await?.is_none() {
+        return Err(ApiError::not_found("Integration delivery not found."));
+    }
+    let (attempts, next) = engine.integration_delivery_attempts_page(&id, page_cursor(page.after)?).await?;
+    Ok(Json(json!({ "attempts": attempts, "next": next })).into_response())
 }
 
-pub async fn record_attempt(
-    Path(id): Path<String>,
-    State(engine): Engine,
-    Auth(principal): Auth,
-    Json(outcome): Json<AdapterOutcome>,
-) -> ApiResult {
+pub async fn pause_delivery(Path((partition, id)): Path<(u32, String)>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     require_manage(&principal)?;
-    let intent = engine.record_integration_delivery_attempt(&id, outcome, &principal.login).await?;
-    Ok(Json(intent).into_response())
+    partition_here(&engine, partition)?;
+    Ok(Json(engine.pause_integration_delivery(&id, &principal).await?.summary()).into_response())
 }
 
-pub async fn pause_delivery(
-    Path(id): Path<String>,
-    State(engine): Engine,
-    Auth(principal): Auth,
-) -> ApiResult {
+/// Send a paused, dead-lettered or outcome-unknown delivery again. An outcome-unknown one
+/// may already have reached the provider: replaying it can post the message twice.
+pub async fn replay_delivery(Path((partition, id)): Path<(u32, String)>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     require_manage(&principal)?;
-    let intent = engine.set_integration_delivery_state(&id, DeliveryState::Paused, &principal.login).await?;
-    Ok(Json(intent).into_response())
+    partition_here(&engine, partition)?;
+    Ok(Json(engine.replay_integration_delivery(&id, &principal).await?.summary()).into_response())
 }
 
-pub async fn replay_delivery(
-    Path(id): Path<String>,
-    State(engine): Engine,
-    Auth(principal): Auth,
-) -> ApiResult {
+pub async fn discard_delivery(Path((partition, id)): Path<(u32, String)>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     require_manage(&principal)?;
-    let intent = engine.replay_integration_delivery(&id, &principal.login).await?;
-    Ok(Json(intent).into_response())
+    partition_here(&engine, partition)?;
+    Ok(Json(engine.discard_integration_delivery(&id, &principal).await?.summary()).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileDelivery {
+    /// `release_hold` (restored or cloned data) or `resume_capture` (after a full backlog).
+    action: String,
+    /// For `release_hold`: `resume` or `mark_unknown` the deliveries restored from before the hold.
+    #[serde(default)]
+    restored: Option<RestoredWork>,
+    confirm: bool,
+}
+
+/// An administrator's reconciliation: release a restored lattice's hold, or accept the
+/// events missed while capture was stopped and capture again.
+pub async fn reconcile_delivery(Path(partition): Path<u32>, State(engine): Engine, Auth(principal): Auth, body: Result<Json<ReconcileDelivery>, JsonRejection>) -> ApiResult {
+    principal.require_admin()?;
+    partition_here(&engine, partition)?;
+    let request = input(body)?;
+    if !request.confirm {
+        return Err(ApiError::invalid("Set confirm to true to reconcile integration delivery."));
+    }
+    let control = match (request.action.as_str(), request.restored) {
+        ("release_hold", Some(restored)) => engine.release_integration_hold(restored, &principal).await?,
+        ("release_hold", None) => return Err(ApiError::invalid("Say what happens to restored deliveries: restored is resume or mark_unknown.")),
+        ("resume_capture", None) => engine.resume_integration_capture(&principal).await?,
+        _ => return Err(ApiError::invalid("action must be release_hold (with restored) or resume_capture.")),
+    };
+    Ok(Json(control).into_response())
 }

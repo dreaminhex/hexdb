@@ -289,6 +289,19 @@ impl Scope {
         !self.hidden.is_empty() || !self.masked.is_empty()
     }
 
+    /// Every field path the row filters test (the combined one's and each grant's), and
+    /// whether one searches text in every string field. Deciding [`Self::allows`] and which
+    /// protections apply ([`Self::for_document`]) needs no other field.
+    pub fn referenced_paths(&self) -> (Vec<String>, bool) {
+        let (mut out, mut all_text) = (Vec::new(), false);
+        for filter in self.filter.iter().chain(self.views.iter().filter_map(|v| v.rows.as_ref())) {
+            let (paths, all) = filter.referenced_paths();
+            out.extend(paths);
+            all_text |= all;
+        }
+        (out, all_text)
+    }
+
     /// True if the caller may see (and write) this document.
     pub fn allows(&self, doc: &Document) -> bool {
         self.filter.as_ref().is_none_or(|f| f.matches(doc))

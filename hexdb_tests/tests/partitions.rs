@@ -482,6 +482,58 @@ join_as = \"p2\"
         Ok(b.request(Method::GET, "/tessellations/orders/indexes", None, &[])?.body.to_string().contains("by_n"))
     })?;
 
+    // Integration delivery: with no rule nothing is captured; a rule saved on partition 0
+    // reaches partition 1 through the system stream, and each partition captures and keeps
+    // its own events, exactly once each.
+    for (server, partition) in [(&a, 0), (&b, 1)] {
+        let delivery = server.request(Method::GET, &format!("/integrations/delivery/{partition}"), None, &[])?;
+        assert_eq!(delivery.status, 200, "{}", delivery.body);
+        assert_eq!((delivery.body["status"]["outbox"].as_u64(), delivery.body["status"]["active"].as_u64()), (Some(0), Some(0)), "{}", delivery.body);
+    }
+    let notifier = a.user_with_roles("notifier", json!([{ "name": "reader", "tessellations": ["orders"] }]))?;
+    let notifier_id = a.request_as(Some(&notifier), Method::GET, "/auth/me", None, &[])?.body["user_id"].as_str().unwrap_or_default().to_string();
+    let connection = json!({
+        "id": "slack", "name": "Slack", "provider": "slack", "account_id": "workspace",
+        "owner": notifier_id, "principal_user_id": notifier_id, "credential": "https://hooks.slack.invalid/services/partitions",
+        "allowed_destinations": ["sales"], "enabled": true
+    });
+    let res = a.request(Method::POST, "/integrations/connections", Some(&connection), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    let rule = json!({
+        "id": "leads", "name": "Leads", "connection_id": "slack", "event": "document.created",
+        "tessellations": ["orders"], "filter": { "lead": true }, "fields": ["n"], "destination": "sales", "enabled": true
+    });
+    let res = a.request(Method::POST, "/integrations/rules", Some(&rule), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    wait_until(Duration::from_secs(30), "partition 1 to capture for the rule", || {
+        Ok(b.request(Method::GET, "/integrations/delivery/1", None, &[])?.body["status"]["capturing"][0]["tessellation"] == "orders")
+    })?;
+    for (server, n) in [(&a, 100), (&b, 200)] {
+        for lead in [true, false] {
+            let res = server.request(Method::POST, "/orders", Some(&json!({ "n": n, "lead": lead })), &[])?;
+            assert_eq!(res.status, 201, "{}", res.body);
+        }
+    }
+    let mut events = Vec::new();
+    for partition in [0u32, 1] {
+        // Asked of either hex: a partition's deliveries are answered by that partition.
+        for server in [&a, &b] {
+            let mut deliveries = Vec::new();
+            wait_until(Duration::from_secs(30), "the partition's delivery", || {
+                let body = server.request(Method::GET, &format!("/integrations/delivery/{partition}"), None, &[])?.body;
+                deliveries = body["deliveries"].as_array().cloned().unwrap_or_default();
+                Ok(body["status"]["outbox"] == 0 && !deliveries.is_empty())
+            })?;
+            assert_eq!(deliveries.len(), 1, "{:?}", deliveries);
+            assert_eq!((deliveries[0]["partition"].as_u64(), deliveries[0]["state"].as_str()), (Some(u64::from(partition)), Some("pending")), "{:?}", deliveries);
+            events.push(deliveries[0]["event_id"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    assert_eq!(events[0], events[1]);
+    assert_eq!(events[2], events[3]);
+    assert_ne!(events[0], events[2], "one event per partition's write");
+    assert_eq!(a.request(Method::DELETE, "/integrations/rules/leads", None, &[])?.status, 204);
+
     // Partition 1 keeps its own documents and the system tessellations through a restart.
     let mut b = b;
     let before = local_count(&b, "orders")?;

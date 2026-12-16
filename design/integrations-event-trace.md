@@ -193,3 +193,45 @@ cargo test --locked -p hexdb_tests --test changes
 cargo test --locked -p hexdb_core --lib plugins::feeds
 cargo test --locked -p hexdb_core --lib changes
 ```
+
+## Decision update, 2026-12-16: durable delivery (#91)
+
+The first delivery build (an unconditional full-document outbox copy on every
+write, a cursor, slice-move transfer of outbox records) was replaced. The
+maintainer approved the redesign and the rollback of the unreleased 3.2.3 tag.
+This section supersedes the capture record, worker and slice-move parts above.
+
+- **Rule-gated capture.** Only creations in tessellations an enabled rule
+  watches get an outbox record, in the same commit (Local and Prepared commits;
+  replicated, moved and system-replicated commits never capture). The record keeps
+  only the fields the rules need: rule filter paths, rule fields and the
+  connection user's row-filter paths, or the whole document for a `$text` filter.
+  It is sealed with the lattice key under the document's own identity.
+- **Event identity** stays `BLAKE3(partition, history_id, commit_seq,
+  tessellation, source_id, operation)`, computed once at capture.
+- **No cursor.** The Overseer's capture loop turns outbox records into delivery
+  intents and deletes the records in the same commit. Each intent's ID is derived
+  from (event, rule, destination), so a capture repeated after a crash puts the
+  same intent instead of a second one.
+- **Sending.** An intent is marked `sending`, with a lease, before provider I/O.
+  A timeout, crash or expired lease gives `outcome_unknown`, which only an
+  operator replay sends again. Rule, connection, destination and the connection
+  user's permissions, row filters and field masks are checked again before every
+  send. Outside partition 0, partition 0's system records are confirmed current
+  over a signed `/lattice/changes?scope=system` request first.
+- **History.** Finished intents move to a history tessellation without their
+  payload, and history and attempts are deleted after `retention_days`.
+- **Backlog.** `max_backlog` unfinished intents stop capture visibly; missed
+  events are counted until an administrator resumes capture.
+- **Restore and clone.** A restored data directory carries a catalog flag; at
+  server start the hex turns it into a replicated hold in the partition's delivery
+  control record. An administrator releases it with `resume` or `mark_unknown`.
+- **Slice moves.** Outbox records and intents are partition-local and do not move
+  with slices: the partition that captured an event delivers it. A drained
+  partition is not removed while it has delivery work left.
+
+Regression coverage: the `integrations` unit tests in
+`hexdb_core/src/integrations.rs` (including a process-kill test at the capture
+and send boundaries), `hexdb_tests/tests/integrations.rs`, the two-partition
+delivery check in `hexdb_tests/tests/partitions.rs`, and the restore hold in
+`hexdb_tests/tests/point_in_time.rs`.

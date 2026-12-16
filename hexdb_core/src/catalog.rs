@@ -110,6 +110,10 @@ pub struct Catalog {
     /// key leaves every token, and lookups by value, as they were.
     #[serde(default)]
     pub token_key: String,
+    /// Set on restored or cloned data until its first start records the integration
+    /// delivery hold in the data (see `crate::integrations`).
+    #[serde(default)]
+    pub outbound_dispatch_held: bool,
 }
 
 impl Catalog {
@@ -203,6 +207,12 @@ mod tests {
         for bad in ["", "../etc", "a/b", "a.b", "has space", "WAL", "health", "_system", &"x".repeat(65)] {
             assert!(validate_tessellation_name(bad).is_err(), "{:?} should be rejected", bad);
         }
+    }
+
+    #[test]
+    fn older_catalogs_do_not_hold_dispatch() {
+        let catalog: Catalog = serde_json::from_str(r#"{"history_id":"old"}"#).unwrap();
+        assert!(!catalog.outbound_dispatch_held);
     }
 
     #[test]

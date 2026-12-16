@@ -275,6 +275,12 @@ async fn server() -> anyhow::Result<()> {
         }
     };
     info!("✅ Hex '{}' (id: {}) initializing as {}...", engine.name, engine.id, engine.role());
+    // Restored or cloned data records its integration delivery hold before any other hex
+    // can copy from it or it can lead.
+    if let Err(e) = engine.apply_restore_hold().await {
+        error!("❌ Failed to hold integration delivery on restored data: {:#}", e);
+        std::process::exit(1);
+    }
     // Answer other hexes' discovery handshakes from here on. Bound here, so a
     // hex that can't be reached stops instead of running without its lattice.
     let discovery = bind_discovery(&config.network.discovery_endpoint).await?;
@@ -406,6 +412,7 @@ async fn server() -> anyhow::Result<()> {
 
     // Stream sources and destinations run on the Overseer too, as do schedules.
     hexdb_core::streams::spawn_streams(engine.clone(), shutdown_rx.clone());
+    hexdb_core::integrations::spawn_delivery_worker(engine.clone(), shutdown_rx.clone());
     hexdb_core::functions::spawn_scheduler(engine.clone(), shutdown_rx.clone());
     hexdb_core::triggers::spawn_trigger_runner(engine.clone(), shutdown_rx.clone());
 

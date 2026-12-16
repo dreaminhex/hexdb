@@ -312,6 +312,7 @@ async fn rebuild(store: &ObjectStore, root: &str, state: &ShipState, bi: usize, 
     // A history of its own, so replicas and plugins don't take it for the original's.
     let mut catalog = crate::catalog::Catalog::load(to, keys)?.ok_or_else(|| anyhow!("the restored data has no catalog"))?;
     catalog.history_id = ulid::Ulid::generate().to_string();
+    catalog.outbound_dispatch_held = true;
     catalog.save(to, keys)?;
     Ok(RestoreReport {
         history: state.history.clone(),

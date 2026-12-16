@@ -301,6 +301,19 @@ pub struct HexDBEngine {
     pub(crate) users_lock: Mutex<()>,
     /// Serializes integration configuration changes and their reference checks.
     pub(crate) integrations_lock: Mutex<()>,
+    /// Integration delivery (see `crate::integrations`): what commits capture, the worker's
+    /// wake-ups and schedule, the adapters, and sends under way.
+    pub(crate) integration_capture: std::sync::RwLock<Arc<crate::integrations::CaptureIndex>>,
+    pub(crate) integration_refresh_pending: std::sync::atomic::AtomicBool,
+    pub(crate) integration_missed: AtomicU64,
+    pub(crate) integration_captured: tokio::sync::Notify,
+    pub(crate) integration_dispatch: tokio::sync::Notify,
+    pub(crate) integration_rescan: std::sync::atomic::AtomicBool,
+    pub(crate) integration_schedule: std::sync::Mutex<HashMap<Ulid, i64>>,
+    pub(crate) integration_sending: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub(crate) integration_adapters: std::sync::RwLock<HashMap<String, Arc<dyn crate::integrations::DeliveryAdapter>>>,
+    pub(crate) integration_fresh: std::sync::Mutex<Option<std::time::Instant>>,
+    pub(crate) integration_sends: tokio::sync::Semaphore,
     /// Schema migrations in progress (or finished), per tessellation.
     pub(crate) schema_jobs: std::sync::Mutex<HashMap<String, schemas::MigrationStatus>>,
     /// Running stream sources and destinations (see `crate::streams`).
@@ -608,6 +621,7 @@ impl HexDBEngine {
         let lattice_keys = crate::network::lattice_auth::LatticeKeys::with_previous(&config.lattice_keys()?);
         let live_settings = crate::settings::LiveSettings::from_config(&config);
         let prepare_timeout = std::time::Duration::from_millis(config.partitioning.prepare_timeout_ms.max(100));
+        let integration_concurrency = config.integrations.concurrency.clamp(1, 64);
         let engine = HexDBEngine {
             id: identity.id,
             name: identity.name,
@@ -638,6 +652,17 @@ impl HexDBEngine {
             inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
             users_lock: Mutex::new(()),
             integrations_lock: Mutex::new(()),
+            integration_capture: Default::default(),
+            integration_refresh_pending: Default::default(),
+            integration_missed: AtomicU64::new(0),
+            integration_captured: tokio::sync::Notify::new(),
+            integration_dispatch: tokio::sync::Notify::new(),
+            integration_rescan: Default::default(),
+            integration_schedule: Default::default(),
+            integration_sending: Default::default(),
+            integration_adapters: Default::default(),
+            integration_fresh: Default::default(),
+            integration_sends: tokio::sync::Semaphore::new(integration_concurrency),
             upsert_lock: Mutex::new(()),
             query_stats: Default::default(),
             stream_tasks: Default::default(),
@@ -706,6 +731,7 @@ impl HexDBEngine {
         // The configuration first: vector indexes need the embedding model.
         engine.refresh_lattice_config().await;
         engine.refresh_partition_map().await;
+        engine.refresh_integration_capture().await;
         engine.rebuild_indexes().await?;
         engine.load_metrics_history();
         engine.refresh_disk_usage().await;

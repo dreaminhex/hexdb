@@ -118,6 +118,10 @@ fn routed_partition(engine: &HexDBEngine, method: &Method, path: &str) -> Option
     }
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let first = segments.first().copied().unwrap_or_default();
+    // A partition's integration deliveries are kept by its own hexes: reads and actions go there.
+    if first == "integrations" && segments.get(1) == Some(&"delivery") {
+        return segments.get(2).and_then(|p| p.parse::<u32>().ok());
+    }
     // A submission's requests (reads too: its content streams from there) run in the
     // partition of its slice, which is its file's; the rules are partition 0's; the list
     // is every partition's (`fan_out_read`).

@@ -60,15 +60,63 @@ fn connection_management_is_isolated_redacted_and_survives_restart() -> Result<(
     assert_eq!(server.request_as(Some(&default_operator), Method::GET, "/integrations", None, &[])?.status, 403);
     assert_eq!(server.request_as(Some(&operator), Method::GET, "/integrations", None, &[])?.status, 200);
 
-    let document_id = server.insert("private-records", &json!({"secret":"private-outbox-value"}))?;
-    let delivery = server.request_as(Some(&operator), Method::GET, "/integrations/delivery", None, &[])?;
-    assert_eq!(delivery.status, 200, "{}", delivery.body);
-    let outbox = delivery.body["outbox"].as_array().unwrap();
-    assert!(!outbox.is_empty());
-    assert!(!delivery.body.to_string().contains("private-outbox-value"));
-    assert!(!delivery.body.to_string().contains("private-records"));
-    assert!(!delivery.body.to_string().contains(&document_id));
-    assert!(outbox.iter().all(|record| record.get("committed_document").is_none()));
+    // Delivery: a write to an unwatched tessellation captures nothing; a watched creation
+    // becomes one pending delivery (no Slack adapter until 3.2's Slack step), whose
+    // management view shows neither the captured fields nor the source document.
+    server.insert("private-records", &json!({"secret":"unwatched-value"}))?;
+    let rule = json!({
+        "id":"new-leads", "name":"New leads", "connection_id":"connection-0", "event":"document.created",
+        "tessellations":["crm0"], "filter":{"status":"lead"}, "fields":["company"],
+        "destination":"channel-0", "enabled":true
+    });
+    let created = server.request(Method::POST, "/integrations/rules", Some(&rule), &[])?;
+    assert_eq!(created.status, 200, "{}", created.body);
+    server.insert("crm0", &json!({"status":"customer","company":"Skipped Co"}))?;
+    let document_id = server.insert("crm0", &json!({"status":"lead","company":"Lead Co","phone":"private-phone-value"}))?;
+    let mut delivery = Value::Null;
+    for _ in 0..100 {
+        let page = server.request_as(Some(&operator), Method::GET, "/integrations/delivery/0", None, &[])?;
+        assert_eq!(page.status, 200, "{}", page.body);
+        delivery = page.body;
+        if delivery["status"]["outbox"] == 0 && delivery["deliveries"].as_array().is_some_and(|d| !d.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let deliveries = delivery["deliveries"].as_array().unwrap().clone();
+    assert_eq!(deliveries.len(), 1, "{}", delivery);
+    assert_eq!(deliveries[0]["state"], "pending", "{}", delivery);
+    assert_eq!(deliveries[0]["rule_id"], "new-leads");
+    assert_eq!(delivery["status"]["capturing"][0]["tessellation"], "crm0", "{}", delivery);
+    let text = delivery.to_string();
+    for hidden in ["Lead Co", "private-phone-value", "unwatched-value", document_id.as_str(), "payload", "send_token"] {
+        assert!(!text.contains(hidden), "{hidden} in {text}");
+    }
+    let id = deliveries[0]["id"].as_str().unwrap();
+    assert_eq!(server.request(Method::GET, "/integrations/delivery/1", None, &[])?.status, 421, "another partition's deliveries");
+    assert_eq!(server.request_as(Some(&reader), Method::GET, "/integrations/delivery/0", None, &[])?.status, 403);
+    // Provider outcomes can't be submitted through the API.
+    assert_eq!(server.request_as(Some(&operator), Method::POST, &format!("/integrations/delivery/0/{id}/attempt"), Some(&json!({"outcome":"delivered"})), &[])?.status, 404);
+    let paused = server.request_as(Some(&operator), Method::POST, &format!("/integrations/delivery/0/{id}/pause"), None, &[])?;
+    assert_eq!((paused.status.as_u16(), paused.body["state"].as_str()), (200, Some("paused")), "{}", paused.body);
+    let replayed = server.request_as(Some(&operator), Method::POST, &format!("/integrations/delivery/0/{id}/replay"), None, &[])?;
+    assert_eq!((replayed.status.as_u16(), replayed.body["state"].as_str()), (200, Some("pending")), "{}", replayed.body);
+    let attempts = server.request_as(Some(&operator), Method::GET, &format!("/integrations/delivery/0/{id}/attempts"), None, &[])?;
+    assert_eq!((attempts.status.as_u16(), attempts.body["attempts"].as_array().map(Vec::len)), (200, Some(0)), "{}", attempts.body);
+    let discarded = server.request_as(Some(&operator), Method::POST, &format!("/integrations/delivery/0/{id}/discard"), None, &[])?;
+    assert_eq!((discarded.status.as_u16(), discarded.body["state"].as_str()), (200, Some("discarded")), "{}", discarded.body);
+    let finished = server.request_as(Some(&operator), Method::GET, "/integrations/delivery/0?finished=true", None, &[])?;
+    assert_eq!(finished.body["deliveries"][0]["state"], "discarded", "{}", finished.body);
+    // Reconciling is an administrator's, and only when something is held or stopped.
+    let release = json!({"action":"release_hold","restored":"mark_unknown","confirm":true});
+    assert_eq!(server.request_as(Some(&operator), Method::POST, "/integrations/delivery/0/reconcile", Some(&release), &[])?.status, 403);
+    assert_eq!(server.request(Method::POST, "/integrations/delivery/0/reconcile", Some(&json!({"action":"release_hold","confirm":true})), &[])?.status, 400);
+    assert_eq!(server.request(Method::POST, "/integrations/delivery/0/reconcile", Some(&json!({"action":"resume_capture","confirm":false})), &[])?.status, 400);
+    assert_eq!(server.request(Method::POST, "/integrations/delivery/0/reconcile", Some(&release), &[])?.status, 409);
+    assert_eq!(server.request(Method::POST, "/integrations/delivery/0/reconcile", Some(&json!({"action":"resume_capture","confirm":true})), &[])?.status, 409);
+    let audit = server.request(Method::GET, "/audit", None, &[])?.body.to_string();
+    assert!(audit.contains("integration.delivery.replay") && audit.contains("integration.delivery.state"));
+    assert_eq!(server.request(Method::DELETE, "/integrations/rules/new-leads", None, &[])?.status, 204);
 
     let mut paused = connections[0].clone();
     paused["enabled"] = json!(false);

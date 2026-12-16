@@ -1890,36 +1890,79 @@ Other kinds of function receive the values their declared parameters name; for e
 
 ### Integration connections (in development)
 
-The `/integrations` API stores connections, notification rules and import jobs.
-The delivery implementation and provider workers are incomplete. Do not use
-this prototype with production data. Earlier prototype builds stored outbox
-snapshots without field sealing; existing on-disk records are not automatically
-rewritten.
+The `/integrations` API stores connections, notification rules and import jobs,
+and delivers rule notifications durably. The Slack and HubSpot adapters are not
+finished yet, so no message reaches a provider: deliveries wait as `pending`
+until an adapter for the connection's provider is installed.
 
 Administrators create and modify connections at `/integrations/connections`,
 rules at `/integrations/rules`, and import jobs at `/integrations/imports`.
 Each connection names an existing owner and a non-administrator user whose
 current permissions govern its work. Administrators approve the credential,
 principal and destination grants, and configure rules and jobs. A custom role
-with the `integrations` permission can read configuration and pause or resume
-connections, but cannot change grants or credentials. The built-in `operator`
-role does not include that permission.
+with the `integrations` permission can read configuration, pause or resume
+connections, and pause, replay or discard deliveries, but cannot change grants
+or credentials. The built-in `operator` role does not include that permission.
 
 Credentials are write-only: provide `credential` when creating a connection
 or rotating its secret; omit it on other updates. Reads return a fingerprint,
-not the credential or webhook URL. Each connection has its own revision and
-checkpoint namespace. Rules select `document.created` events, a filter, fields
-and an approved destination. Import jobs specify fields, a destination
-tessellation and a cron schedule. Current principal permissions, row filters
-and field masks are checked by the adapter contract; a revoked grant prevents
-subsequent authorization.
+not the credential or webhook URL. Rules select `document.created` events in
+named tessellations, a filter, the fields to send and an approved destination.
+Import jobs specify fields, a destination tessellation and a cron schedule.
 
-The experimental delivery API is not connected to a production dispatcher.
-`GET /integrations/delivery` returns outbox metadata without source document
-snapshots or identifiers. New outbox snapshots are sealed in memory and on
-write. Restore, failover, slice movement, retry scheduling and delivery
-guarantees are not verified. The prototype has no outbox retention policy:
-snapshots remain after their source documents are deleted or expire.
+**How delivery works.**
+
+- *Capture.* A document created in a tessellation that an enabled rule watches is
+  recorded in the same commit as the write, so a write that succeeds has its event
+  and one that fails has none. Only the fields a rule needs are kept (its filter
+  and fields, and the fields the connection user's row filters read), sealed with
+  the lattice key. Creations in tessellations no rule watches cost nothing. Each
+  partition captures and delivers its own documents' events.
+- *Authorization at send time.* Before each send the rule, connection,
+  destination grant and the connection user's current permissions, row filters
+  and field masks are checked again. A document the user can no longer read, or
+  one that no longer matches the filter, is skipped; a paused rule or connection
+  waits; a revoked grant or a field the user may not read stops the delivery with
+  a reason. Outside partition 0, sending waits until partition 0's latest
+  configuration and grants have arrived.
+- *At most once per attempt.* A send is recorded before the provider is
+  called. If the hex stops or the provider does not answer in time, the
+  delivery becomes `outcome_unknown` and is never sent again automatically, since
+  the provider may have accepted it. Failed sends are retried with backoff (or
+  the provider's `Retry-After`, up to 24 hours) and, after 10 attempts, become
+  `dead_letter`.
+- *Bounded backlog.* When a partition holds `integrations.max_backlog` unfinished
+  deliveries, capture stops and counts the events it misses, shown in the
+  delivery status, until an administrator resumes it.
+- *Restores.* A hex restored from a backup or a point in time holds all
+  delivery, on every hex of its partition, until an administrator says what
+  happens to the restored work: `resume` sends it, `mark_unknown` turns sends that
+  may have happened before the backup into `outcome_unknown`.
+- *History.* Finished deliveries (`delivered`, `skipped`, `discarded`) keep their
+  state and attempts but not their fields, and are deleted after
+  `integrations.retention_days`.
+
+Delivery is managed per partition (a hex answers for another partition by
+passing the request on):
+
+| Request | What it does |
+|---|---|
+| `GET /integrations/delivery/{partition}` | Status (hold, missed events, backlog, what is captured, installed adapters) and up to 100 deliveries without their fields; `?finished=true` lists history; `after` takes the previous page's `next` |
+| `GET /integrations/delivery/{partition}/{id}/attempts` | The delivery's attempts, 100 per page |
+| `POST /integrations/delivery/{partition}/{id}/pause` | Stop a waiting delivery |
+| `POST /integrations/delivery/{partition}/{id}/replay` | Send a paused, `outcome_unknown` or `dead_letter` delivery again; replaying an `outcome_unknown` one may duplicate a message the provider already accepted |
+| `POST /integrations/delivery/{partition}/{id}/discard` | Give up on an unfinished delivery |
+| `POST /integrations/delivery/{partition}/reconcile` | Administrators: `{"action":"release_hold","restored":"resume"}` (or `"mark_unknown"`), or `{"action":"resume_capture"}`, each with `"confirm":true` |
+
+Every pause, replay, discard and reconcile is written to the audit log. A
+partition is not removed while it still has unfinished deliveries.
+
+```toml
+[integrations]
+max_backlog = 100000   # unfinished deliveries per partition before capture stops
+retention_days = 30    # how long finished deliveries are kept
+concurrency = 4        # sends in flight per hex (one at a time per connection)
+```
 
 Plugins extend HexDB without changing it. Each is a folder with a `plugin.toml` manifest, listed in the registry (`plugins.registry`, default `plugins.json` next to the config file):
 
@@ -2696,7 +2739,7 @@ A lattice can span cloud regions, and should: HexDB's first job is never to lose
 - **Where the Overseer goes.** Put the hex you'd rather lead in the region nearest your application, and give it the most memory (`memory.ram_mb`), which elections prefer. Any hex can take over.
 - **Slices across regions.** With slicing (the default), the Overseer keeps every slice and each slice is on another hex too, so losing any one region loses nothing. With `slice_copies = 2`, any two hexes can be lost.
 - **Seeing it.** Each hex reports its region (`identity.region`, or Fly.io's `FLY_REGION`), shown next to it on the dashboard's lattice card and in `/status` (`network.lattice.hexes[].region`); `network.lattice.regions` lists the regions the lattice spans.
-- **On Fly.io.** Machines of one app in several regions share the private network (`<app>.internal` resolves to all of them), so one app holds the whole lattice: `fly machine clone <id> --region ord` adds a hex in Chicago with its own volume, and it copies its data from the others. The Docker entrypoint sets `network.advertise_host` to `<machine>.vm.<app>.internal` unless the operator overrides it, and peer discovery/API replication use that private address. Give stopping hexes time (`kill_timeout = "60s"`). Hosted customer WireGuard connectivity remains unverified with real peers.
+- **On Fly.io.** Machines of one app in several regions share the private network (`<app>.internal` resolves to all of them), so one app holds the whole lattice: `fly machine clone <id> --region ord` adds a hex in Chicago with its own volume, and it copies its data from the others. The Docker entrypoint sets `network.advertise_host` to `<machine>.vm.<app>.internal` unless the operator overrides it, and discovery and replication use that private address. Give stopping hexes time (`kill_timeout = "60s"`).
 
 ### Durability options
 
