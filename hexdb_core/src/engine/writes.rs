@@ -1515,7 +1515,7 @@ impl HexDBEngine {
                         &document.id,
                         operation,
                     );
-                    let record = integrations::IntegrationOutboxRecord {
+                    let mut record = integrations::IntegrationOutboxRecord {
                         event_id: event_id.clone(),
                         partition,
                         history_id: history.clone(),
@@ -1523,18 +1523,22 @@ impl HexDBEngine {
                         source_tessellation: item.key.tessellation.clone(),
                         source_id: document.id.to_string(),
                         operation: operation.to_string(),
-                        committed_document: document.data_json(),
+                        committed_document: crate::sealed::unsealed(document).data_json(),
                         slice: slicing::slice_of(&item.key.tessellation, document.id),
                         created: jiff::Timestamp::now().as_millisecond(),
                     };
                     let hash = blake3::derive_key("HexDB 2026 integration outbox id v1", event_id.as_bytes());
                     let outbox_id = Ulid::from(u128::from_be_bytes(hash[..16].try_into().expect("16 bytes")));
+                    let record_json = serde_json::to_value(&record)?;
+                    crate::sealed::wipe(std::mem::take(&mut record.committed_document));
                     let outbox_doc = Document {
                         id: outbox_id,
                         tessellation: integrations::OUTBOX_TESSELLATION.to_string(),
-                        data: crate::document::infer_fields_from_json(&serde_json::to_value(&record)?),
+                        data: crate::document::infer_fields_from_json(&record_json),
                         ttl: None,
                     };
+                    crate::sealed::wipe(record_json);
+                    let outbox_doc = self.sealer.seal_document(&outbox_doc, &self.doc_sealed_paths(&outbox_doc));
                     let key = DocKey::new(integrations::OUTBOX_TESSELLATION, outbox_id);
                     let bytes = serde_json::to_vec(&outbox_doc)?;
                     items.push(BatchItem {

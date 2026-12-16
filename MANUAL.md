@@ -1892,8 +1892,9 @@ Other kinds of function receive the values their declared parameters name; for e
 
 The `/integrations` API stores connections, notification rules and import jobs.
 The delivery implementation and provider workers are incomplete. Do not use
-this prototype with production data: its outbox copies committed document data,
-including masked fields, without the source tessellation's sealing policy.
+this prototype with production data. Earlier prototype builds stored outbox
+snapshots without field sealing; existing on-disk records are not automatically
+rewritten.
 
 Administrators create and modify connections at `/integrations/connections`,
 rules at `/integrations/rules`, and import jobs at `/integrations/imports`.
@@ -1914,10 +1915,11 @@ and field masks are checked by the adapter contract; a revoked grant prevents
 subsequent authorization.
 
 The experimental delivery API is not connected to a production dispatcher.
-`GET /integrations/delivery` returns outbox records containing committed
-document snapshots to callers with the `integrations` permission, without
-applying the source document's row filters or field masks. Restore, failover,
-slice movement, retry scheduling and delivery guarantees are not verified.
+`GET /integrations/delivery` returns outbox metadata without source document
+snapshots or identifiers. New outbox snapshots are sealed in memory and on
+write. Restore, failover, slice movement, retry scheduling and delivery
+guarantees are not verified. The prototype has no outbox retention policy:
+snapshots remain after their source documents are deleted or expire.
 
 Plugins extend HexDB without changing it. Each is a folder with a `plugin.toml` manifest, listed in the registry (`plugins.registry`, default `plugins.json` next to the config file):
 

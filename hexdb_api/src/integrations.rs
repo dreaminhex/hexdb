@@ -138,6 +138,15 @@ pub async fn delivery(State(engine): Engine, Auth(principal): Auth) -> ApiResult
     require_manage(&principal)?;
     let intents = engine.list_integration_delivery_intents().await?;
     let outbox = engine.list_integration_outbox().await?;
+    let outbox: Vec<_> = outbox.iter().map(|record| json!({
+        "event_id": record.event_id,
+        "partition": record.partition,
+        "history_id": record.history_id,
+        "commit_seq": record.commit_seq,
+        "operation": record.operation,
+        "slice": record.slice,
+        "created": record.created,
+    })).collect();
     Ok(Json(json!({"intents": intents, "outbox": outbox})).into_response())
 }
 

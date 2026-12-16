@@ -33,14 +33,14 @@ impl HexDBEngine {
     /// The sealed fields of one document: its tessellation's, or for a trash
     /// entry, those of the tessellation it was deleted from, under `document.`.
     pub(crate) fn doc_sealed_paths(&self, doc: &crate::Document) -> Vec<String> {
+        if doc.tessellation == crate::integrations::OUTBOX_TESSELLATION {
+            return vec!["committed_document".into()];
+        }
         trash_paths(doc, |tess| self.sealed_paths(tess)).unwrap_or_else(|| self.sealed_paths(&doc.tessellation))
     }
 
     /// Seal the documents a commit writes.
     pub(crate) fn seal_items(&self, items: &mut [BatchItem]) {
-        if self.seal_policy.read().unwrap().is_empty() {
-            return;
-        }
         for item in items {
             if let WalOp::Put(doc) = &mut item.op {
                 let paths = self.doc_sealed_paths(doc);
@@ -118,14 +118,15 @@ impl HexDBEngine {
         if affected.is_empty() && !trash {
             return;
         }
-        let paths_of = |doc: &crate::Document| trash_paths(doc, |t| policy.paths(t)).unwrap_or_else(|| policy.paths(&doc.tessellation));
+        let paths_of = |doc: &crate::Document| self.doc_sealed_paths(doc);
 
         let mut resealed = 0usize;
         {
             let mut state = self.state.lock().await;
             for key in state.hex.keys() {
                 let in_trash = trash && key.tessellation == TRASH_TESSELLATION;
-                if !affected.contains(&key.tessellation) && !in_trash {
+                let in_outbox = trash && key.tessellation == crate::integrations::OUTBOX_TESSELLATION;
+                if !affected.contains(&key.tessellation) && !in_trash && !in_outbox {
                     continue;
                 }
                 let Some(meta) = state.hex.meta(&key).cloned() else { continue };
@@ -147,9 +148,13 @@ impl HexDBEngine {
         for tess in &affected {
             self.doc_cache.drop_tessellation(tess);
         }
+        if trash {
+            self.doc_cache.drop_tessellation(crate::integrations::OUTBOX_TESSELLATION);
+        }
         self.changes.reseal(|doc| {
             let in_trash = trash && doc.tessellation == TRASH_TESSELLATION;
-            if !affected.contains(&doc.tessellation) && !in_trash {
+            let in_outbox = trash && doc.tessellation == crate::integrations::OUTBOX_TESSELLATION;
+            if !affected.contains(&doc.tessellation) && !in_trash && !in_outbox {
                 return None;
             }
             let doc = crate::sealed::unsealed(doc);
@@ -166,6 +171,9 @@ impl HexDBEngine {
     /// True if a document read from this tessellation may be kept in the
     /// parsed-document cache (not when it has sealed fields: parsed, they're open).
     pub(crate) fn cacheable(&self, key: &DocKey) -> bool {
+        if key.tessellation == crate::integrations::OUTBOX_TESSELLATION {
+            return false;
+        }
         if key.tessellation == TRASH_TESSELLATION {
             return self.seal_policy.read().unwrap().is_empty();
         }
@@ -217,6 +225,9 @@ mod tests {
         engine.create_tessellation(users::ROLES_TESSELLATION, "system").unwrap();
         let first = engine.insert_documents("orders", vec![json!({ "card": CARD, "name": "Ada" })], None, None).await.unwrap().value[0].id;
         assert!(in_memory(&engine, first).await.contains(CARD), "not masked yet");
+        let outbox_change = engine.changes.since(0, 100).unwrap().into_iter()
+            .find(|change| change.tessellation == crate::integrations::OUTBOX_TESSELLATION).unwrap();
+        assert!(!serde_json::to_string(&*outbox_change).unwrap().contains(CARD), "outbox snapshots are sealed even before a mask exists");
 
         // A role masks the card: what the hex already holds is resealed.
         users::create_role(&engine, clerk(json!({ "card": { "show_last": 4 } }))).await.unwrap();
@@ -228,6 +239,10 @@ mod tests {
             let text = serde_json::to_string(&*change).unwrap();
             assert!(!text.contains(CARD) && !text.contains(OTHER), "the change feed keeps them sealed: {}", text);
         }
+        let outbox = engine.list_integration_outbox().await.unwrap();
+        assert_eq!(outbox.len(), 2);
+        assert_eq!(outbox[0].committed_document["card"], CARD);
+        assert_eq!(outbox[1].committed_document["card"], OTHER);
 
         // Reads, filters and sorts see the real values.
         let doc = engine.get_document("orders", &second.to_string()).await.unwrap().unwrap();
@@ -257,6 +272,9 @@ mod tests {
         let doc = engine.get_document("orders", &first.to_string()).await.unwrap().unwrap();
         assert_eq!(doc.data_json()["card"], CARD);
         assert!(!in_memory(&engine, first).await.contains(CARD));
+        let outbox = engine.list_integration_outbox().await.unwrap();
+        assert_eq!(outbox[0].committed_document["card"], CARD);
+        assert_eq!(outbox[1].committed_document["card"], OTHER);
 
         // Without the mask, sealed values still read, and are written back plain.
         users::update_role(&engine, "clerk", users::RoleInput { restrictions: Some(Default::default()), ..clerk(json!({})) }).await.unwrap();

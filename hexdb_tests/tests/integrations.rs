@@ -60,6 +60,16 @@ fn connection_management_is_isolated_redacted_and_survives_restart() -> Result<(
     assert_eq!(server.request_as(Some(&default_operator), Method::GET, "/integrations", None, &[])?.status, 403);
     assert_eq!(server.request_as(Some(&operator), Method::GET, "/integrations", None, &[])?.status, 200);
 
+    let document_id = server.insert("private-records", &json!({"secret":"private-outbox-value"}))?;
+    let delivery = server.request_as(Some(&operator), Method::GET, "/integrations/delivery", None, &[])?;
+    assert_eq!(delivery.status, 200, "{}", delivery.body);
+    let outbox = delivery.body["outbox"].as_array().unwrap();
+    assert!(!outbox.is_empty());
+    assert!(!delivery.body.to_string().contains("private-outbox-value"));
+    assert!(!delivery.body.to_string().contains("private-records"));
+    assert!(!delivery.body.to_string().contains(&document_id));
+    assert!(outbox.iter().all(|record| record.get("committed_document").is_none()));
+
     let mut paused = connections[0].clone();
     paused["enabled"] = json!(false);
     let result = server.request_as(Some(&operator), Method::PUT, "/integrations/connections/connection-0", Some(&paused), &[])?;

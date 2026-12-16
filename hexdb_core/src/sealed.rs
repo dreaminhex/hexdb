@@ -284,13 +284,6 @@ pub fn register_wipe_paths(policy: &SealPolicy) {
 /// Overwrite the opened values of sealed fields in a document being freed:
 /// the strings at its tessellation's sealed paths (envelopes are left alone).
 pub fn wipe_dropped(doc: &mut Document) {
-    if !ANY_SEALED.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    let Some(policy) = WIPE_POLICY.read().unwrap_or_else(|e| e.into_inner()).clone() else { return };
-    if policy.everywhere.is_empty() && !policy.tessellations.contains_key(&doc.tessellation) {
-        return;
-    }
     fn wipe_field(value: &mut crate::document::FieldValue) {
         use crate::document::FieldValue;
         match value {
@@ -300,6 +293,19 @@ pub fn wipe_dropped(doc: &mut Document) {
             FieldValue::Object(map) if !map.contains_key(MARK) => map.values_mut().for_each(wipe_field),
             _ => {}
         }
+    }
+    if doc.tessellation == crate::integrations::OUTBOX_TESSELLATION {
+        if let Some(value) = doc.data.get_mut("committed_document") {
+            wipe_field(value);
+        }
+        return;
+    }
+    if !ANY_SEALED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let Some(policy) = WIPE_POLICY.read().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    if policy.everywhere.is_empty() && !policy.tessellations.contains_key(&doc.tessellation) {
+        return;
     }
     for path in policy.paths(&doc.tessellation) {
         let mut parts = path.split('.');

@@ -284,6 +284,12 @@ pub struct IntegrationOutboxRecord {
     pub created: i64,
 }
 
+impl Drop for IntegrationOutboxRecord {
+    fn drop(&mut self) {
+        crate::sealed::wipe(std::mem::take(&mut self.committed_document));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryState {
@@ -572,6 +578,22 @@ impl HexDBEngine {
 
     pub async fn list_integration_outbox(&self) -> Result<Vec<IntegrationOutboxRecord>> {
         let mut list: Vec<IntegrationOutboxRecord> = self.list_integration_records(OUTBOX_TESSELLATION).await?;
+        fn contains_envelope(value: &Value) -> bool {
+            if crate::sealed::is_envelope(value) {
+                return true;
+            }
+            match value {
+                Value::Array(values) => values.iter().any(contains_envelope),
+                Value::Object(values) => values.values().any(contains_envelope),
+                _ => false,
+            }
+        }
+        for record in &mut list {
+            crate::sealed::unseal_json(&record.source_tessellation, &record.source_id, &mut record.committed_document);
+            if contains_envelope(&record.committed_document) {
+                bail!(invalid("Stored integration outbox snapshot could not be opened."));
+            }
+        }
         list.sort_by_key(|record| (record.partition, record.commit_seq));
         Ok(list)
     }
@@ -1188,6 +1210,24 @@ mod tests {
         assert_eq!(cursor.seq, outbox[0].commit_seq);
         assert_eq!(engine.process_integration_outbox(0).await.unwrap(), 0);
 
+        engine.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outbox_opens_legacy_source_fields_and_rejects_unopenable_snapshots() {
+        let (engine, dir, _) = setup().await;
+        let id = Ulid::generate().to_string();
+        let record = |event_id: &str, tess: &str| IntegrationOutboxRecord {
+            event_id: event_id.into(), partition: 0, history_id: engine.history_id(), commit_seq: 1,
+            source_tessellation: "crm".into(), source_id: id.clone(), operation: "document.created".into(),
+            committed_document: json!({"secret": engine.sealer.seal(tess, &id, "secret", &json!("sensitive"))}),
+            slice: 0, created: 0,
+        };
+        engine.capture_integration_event(record("legacy", "crm")).await.unwrap();
+        assert_eq!(engine.list_integration_outbox().await.unwrap()[0].committed_document["secret"], "sensitive");
+        engine.capture_integration_event(record("invalid", "other")).await.unwrap();
+        assert!(engine.list_integration_outbox().await.is_err());
         engine.shutdown().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
