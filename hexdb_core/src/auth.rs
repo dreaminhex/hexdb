@@ -1150,7 +1150,10 @@ mod tests {
         let auditor = principal(&[("auditor", &[])]);
         assert!(auditor.has(Action::Audit) && !auditor.has(Action::Logs));
         let admin = principal(&[("admin", &[])]);
-        assert_eq!(admin.global_permissions().len(), 9);
+        assert_eq!(
+            admin.global_permissions(),
+            vec![Action::Status, Action::Logs, Action::Audit, Action::Plugins, Action::Maintenance, Action::Admin, Action::Ai, Action::Chat, Action::Share, Action::Integrations]
+        );
     }
 
     #[test]

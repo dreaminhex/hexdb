@@ -1,60 +1,10 @@
-# HexDB 3.2.3 | Durable integration delivery
+# HexDB 3.2.3 | Draft — release blocked
 
-Source notes for the HexDB Podcast
+The tagged build failed its CI gate and was not released. Durable integration
+delivery is still in development: the prototype is not connected to a
+production dispatcher, and its outbox exposes unsealed document snapshots.
+Do not present its delivery, recovery or permission guarantees as complete.
 
-## Why delivery state is stored in HexDB
-
-HexDB 3.2.3 adds the durable delivery boundary that provider adapters need.
-Provider calls remain asynchronous, but every event/rule/destination intent
-is recorded in HexDB before provider I/O.
-
-The integration outbox is partition-owned and lives in the same WAL commit as
-the source write. An outbox record is stable across retries and worker changes,
-and identifies the event, source tessellation and document, partition, history,
-commit sequence and slice.
-
-## Delivery behavior
-
-For each matching rule, HexDB creates one logical intent. The intent stores:
-
-- event and rule identity;
-- rule and connection revisions;
-- destination reference;
-- pending, retry, delivered, paused, unknown-outcome or dead-letter state;
-- attempt count and next attempt time;
-- last error code and last attempt time.
-
-Retries are bounded. Provider retry timing is honored for retryable outcomes.
-After repeated retryable or unknown outcomes, an intent becomes dead-lettered.
-An outcome-unknown state is not reported as success and does not silently
-resend a timeout that may have reached the provider.
-
-An operator can pause or replay an intent. Replay resets it to pending and
-creates a new audited replay path; attempt history remains available.
-
-## Cursor and recovery guarantees
-
-The partition delivery cursor advances only after delivery intents are durable.
-Reprocessing the same event/rule/destination converges to one stable intent.
-A restored lattice or clone sets a reconciliation hold and does not silently
-resume outbound dispatch.
-
-The adapter contract rechecks current permissions before dispatch or replay.
-Attempt records and audit events contain outcomes and actor identity, not
-provider payloads or credentials.
-
-## Private connectivity
-
-Hosted HexDB lattices on Fly.io continue to advertise machine-private API and
-discovery addresses. The hosting control plane creates the lattice's isolated
-private network, provisions up to five WireGuard peers, and maintains the
-Stripe private-connectivity add-on. Unit coverage checks the private-address
-advertisement and private-network configuration.
-
-## Verification
-
-- Core integration delivery, authorization and outbox tests.
-- Integration management end-to-end restart/redaction test.
-- Private discovery address unit coverage.
-- Private-network and Stripe pricing unit coverage in the hosting app.
-- Targeted Clippy and build checks on the Rust surfaces.
+Fly customer-to-lattice WireGuard connectivity has not been tested with real
+peers, and the Stripe catalog entry has not been verified live. Prepare final
+podcast notes only after these checks and the release gate pass.

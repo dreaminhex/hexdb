@@ -1890,10 +1890,10 @@ Other kinds of function receive the values their declared parameters name; for e
 
 ### Integration connections (in development)
 
-The `/integrations` API stores connections, notification rules and import jobs;
-the provider workers and adapters are later 3.2 stages. Committed user writes
-also create partition-owned integration outbox records in the same WAL commit.
-Do not rely on the API yet to run delivery or imports.
+The `/integrations` API stores connections, notification rules and import jobs.
+The delivery implementation and provider workers are incomplete. Do not use
+this prototype with production data: its outbox copies committed document data,
+including masked fields, without the source tessellation's sealing policy.
 
 Administrators create and modify connections at `/integrations/connections`,
 rules at `/integrations/rules`, and import jobs at `/integrations/imports`.
@@ -1913,17 +1913,11 @@ tessellation and a cron schedule. Current principal permissions, row filters
 and field masks are checked by the adapter contract; a revoked grant prevents
 subsequent authorization.
 
-Durable delivery records remain in the integration delivery tessellations
-across restart and worker handoff. An intent has `pending`, `retry`,
-`delivered`, `outcome_unknown`, `paused` or `dead_letter` state. `retry`
-records provider timing and a bounded attempt history; `outcome_unknown`
-means a timeout may have reached the provider, and requires reconciliation or
-an explicit replay instead of an automatic resend. Pause and replay actions
-change durable intent state. `GET /integrations/delivery` lists intents and
-outbox records; attempt history is at
-`GET /integrations/delivery/{id}/attempts`. These routes require the
-`integrations` permission and audit state changes and replay actors without
-storing credentials or delivery payloads.
+The experimental delivery API is not connected to a production dispatcher.
+`GET /integrations/delivery` returns outbox records containing committed
+document snapshots to callers with the `integrations` permission, without
+applying the source document's row filters or field masks. Restore, failover,
+slice movement, retry scheduling and delivery guarantees are not verified.
 
 Plugins extend HexDB without changing it. Each is a folder with a `plugin.toml` manifest, listed in the registry (`plugins.registry`, default `plugins.json` next to the config file):
 
@@ -2700,7 +2694,7 @@ A lattice can span cloud regions, and should: HexDB's first job is never to lose
 - **Where the Overseer goes.** Put the hex you'd rather lead in the region nearest your application, and give it the most memory (`memory.ram_mb`), which elections prefer. Any hex can take over.
 - **Slices across regions.** With slicing (the default), the Overseer keeps every slice and each slice is on another hex too, so losing any one region loses nothing. With `slice_copies = 2`, any two hexes can be lost.
 - **Seeing it.** Each hex reports its region (`identity.region`, or Fly.io's `FLY_REGION`), shown next to it on the dashboard's lattice card and in `/status` (`network.lattice.hexes[].region`); `network.lattice.regions` lists the regions the lattice spans.
-- **On Fly.io.** Machines of one app in several regions share the private network (`<app>.internal` resolves to all of them), so one app holds the whole lattice: `fly machine clone <id> --region ord` adds a hex in Chicago with its own volume, and it copies its data from the others. The Docker entrypoint sets `network.advertise_host` to `<machine>.vm.<app>.internal` unless the operator overrides it, and peer discovery/API replication use that private address. Give stopping hexes time (`kill_timeout = "60s"`). HexDB Enterprise hosting can isolate a lattice on its own Fly network and add up to five WireGuard peers for private operator access.
+- **On Fly.io.** Machines of one app in several regions share the private network (`<app>.internal` resolves to all of them), so one app holds the whole lattice: `fly machine clone <id> --region ord` adds a hex in Chicago with its own volume, and it copies its data from the others. The Docker entrypoint sets `network.advertise_host` to `<machine>.vm.<app>.internal` unless the operator overrides it, and peer discovery/API replication use that private address. Give stopping hexes time (`kill_timeout = "60s"`). Hosted customer WireGuard connectivity remains unverified with real peers.
 
 ### Durability options
 
