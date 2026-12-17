@@ -44,6 +44,8 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+
+pub mod slack;
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
@@ -259,6 +261,9 @@ pub struct NotificationRule {
     pub filter: Value,
     pub fields: Vec<String>,
     pub destination: String,
+    /// Add a link to the document in the admin UI, which needs a normal sign-in to open.
+    #[serde(default)]
+    pub link: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -330,6 +335,11 @@ pub struct AdapterInput {
     pub rule_id: String,
     pub rule_revision: u64,
     pub operation: String,
+    /// The rule's name, shown as the message's heading.
+    pub title: String,
+    /// The document in the admin UI, when the rule asks for a link and the lattice has a
+    /// public address. Opening it needs a normal sign-in.
+    pub link: Option<String>,
     pub fields: Value,
     pub destination_ref: String,
 }
@@ -361,6 +371,7 @@ pub enum AdapterOutcome {
 fn valid_adapter_outcome(outcome: &AdapterOutcome) -> bool {
     let valid_code = |code: &str| {
         matches!(code, "timeout" | "interrupted" | "network_error" | "invalid_response" | "unavailable" | "provider_rejected")
+            || slack::is_error_code(code)
             || (code.len() == 3 && code.bytes().all(|c| c.is_ascii_digit()) && code.parse::<u16>().is_ok_and(|n| (100..=599).contains(&n)))
     };
     match outcome {
@@ -555,7 +566,24 @@ impl DeliveryIntent {
             "next_attempt_ms": (!self.state.finished() && self.next_attempt_ms != i64::MAX).then_some(self.next_attempt_ms),
             "last_error_code": self.last_error_code, "last_attempt_ms": self.last_attempt_ms,
             "receipt": self.receipt, "created": self.created, "updated": self.updated,
+            "recovery": self.recovery(),
         })
+    }
+
+    /// What an operator can do about this delivery, if anything.
+    pub fn recovery(&self) -> Option<&'static str> {
+        let code = self.last_error_code.as_deref().unwrap_or_default();
+        match self.state {
+            DeliveryState::OutcomeUnknown => Some(
+                "The provider may have posted this message. Check the destination: replay only if it's missing (a replay can post it twice), otherwise discard.",
+            ),
+            DeliveryState::DeadLetter => Some(slack::recovery(code).unwrap_or(
+                "Delivery stopped after repeated failures. Fix the cause shown in the attempts, then replay, or discard.",
+            )),
+            DeliveryState::Paused => Some("Paused by an operator. Replay to send it, or discard."),
+            DeliveryState::Retry if code == "429" => Some("The provider is rate limiting this connection; it is retried when the provider allows."),
+            _ => None,
+        }
     }
 
     fn doc_id(&self) -> Result<Ulid> {
@@ -643,7 +671,7 @@ struct CaptureEntry {
 
 /// Whether a delivery may go ahead now.
 enum Decision {
-    Send(AdapterInput),
+    Send(Box<AdapterInput>),
     /// The event doesn't match the rule.
     NoMatch,
     /// Not now: the rule or connection is paused.
@@ -737,8 +765,14 @@ impl HexDBEngine {
             connection.checkpoint_namespace = format!("integration:{}", Ulid::generate());
             connection.credential_ref = None;
         }
+        if old.as_ref().is_some_and(|old| old.connection.provider != connection.provider) && connection.credential.is_none() {
+            bail!(invalid("Changing a connection's provider needs a new credential."));
+        }
         if let Some(secret) = connection.credential.take() {
             let secret = Zeroizing::new(secret);
+            if connection.provider == "slack" {
+                slack::check_webhook(&secret, &self.config.integrations).map_err(invalid)?;
+            }
             let aad = format!("hexdb-integration-credential:{}", connection.checkpoint_namespace);
             sealed_credential = Some(STANDARD.encode(self.lattice_keys.seal(secret.as_bytes(), aad.as_bytes())));
             connection.credential_ref = Some(self.lattice_keys.fingerprint(secret.as_bytes()));
@@ -1207,20 +1241,32 @@ impl HexDBEngine {
         if !rule.enabled || !connection.enabled {
             return Ok(Decision::Wait);
         }
+        // A field the connection user may only see masked, or not at all, is never sent.
+        if scope.for_document(doc).check_fields(rule.fields.iter().map(String::as_str)).is_err() {
+            return Ok(Decision::Refused("field_protected"));
+        }
         let masked = scope.mask(doc.clone());
         let json = masked.data_json();
         let fields = project(&json, &rule.fields);
         crate::sealed::wipe(json);
-        Ok(Decision::Send(AdapterInput {
+        Ok(Decision::Send(Box::new(AdapterInput {
             event_id: event_id.to_string(),
             connection_id: connection.id.clone(),
             connection_revision: connection.revision,
             rule_id: rule.id.clone(),
             rule_revision: rule.revision,
             operation: rule.event.clone(),
+            title: rule.name.clone(),
+            link: rule.link.then(|| self.integration_document_link(&doc.tessellation, &doc.id)).flatten(),
             fields,
             destination_ref: rule.destination.clone(),
-        }))
+        })))
+    }
+
+    /// The admin UI's view of a document, at the lattice's public address.
+    fn integration_document_link(&self, tessellation: &str, id: &Ulid) -> Option<String> {
+        let query: String = reqwest::Url::parse_with_params("http://x/", [("tessellation", tessellation), ("id", &id.to_string())]).ok()?.query()?.to_string();
+        Some(format!("{}?{}", crate::alerts::ui_link(self, "documents")?, query))
     }
 
     /// Evaluate a committed creation against a rule with current grants and return only
@@ -1232,7 +1278,7 @@ impl HexDBEngine {
             return Ok(None);
         }
         match self.authorize_rule(&rule, event_id, doc, &CapturedFields::All).await? {
-            Decision::Send(input) => Ok(Some(input)),
+            Decision::Send(input) => Ok(Some(*input)),
             Decision::NoMatch => Ok(None),
             Decision::Wait => bail!(EngineError::Forbidden("Integration rule or connection is paused.".into())),
             Decision::Refused(code) => bail!(EngineError::Forbidden(format!("Integration delivery is refused ({code})."))),
@@ -1530,7 +1576,7 @@ impl HexDBEngine {
             "event": intent.event_id, "rule": intent.rule_id, "rule_revision": intent.rule_revision,
             "connection": intent.connection_id, "destination": intent.destination, "attempt": intent.attempts + 1,
         })).await;
-        Ok(Begin::Send { token, input: Box::new(input), credential, adapter })
+        Ok(Begin::Send { token, input, credential, adapter })
     }
 
     async fn complete_delivery_send(&self, id: Ulid, token: &str, outcome: AdapterOutcome) -> Result<DeliveryIntent> {
@@ -2017,6 +2063,8 @@ mod tests {
         Document { id: Ulid::generate(), tessellation: tessellation.into(), data: infer_fields_from_json(&data), ttl: None }
     }
 
+    const SLACK_WEBHOOK: &str = "https://hooks.slack.com/services/T0/B0/webhook-secret";
+
     fn connection(id: &str, provider: &str, principal: &str, credential: &str) -> IntegrationConnection {
         IntegrationConnection {
             id: id.into(), provider: provider.into(), account_id: format!("account-{id}"), name: id.into(),
@@ -2029,6 +2077,8 @@ mod tests {
 
     async fn setup() -> (HexDBEngine, std::path::PathBuf, String) {
         let (engine, dir) = crate::engine::test_engine().await;
+        // No real provider is called from a test: each registers the simulated one it needs.
+        engine.integration_adapters.write().unwrap().clear();
         engine.create_tessellation(users::USERS_TESSELLATION, "system").unwrap();
         engine.create_tessellation(users::ROLES_TESSELLATION, "system").unwrap();
         users::create_role(&engine, RoleInput {
@@ -2049,8 +2099,8 @@ mod tests {
         let (engine, dir, _principal) = setup().await;
         let admin = admin();
         let secrets = [
-            "https://hooks.slack.invalid/services/first",
-            "https://hooks.slack.invalid/services/second",
+            "https://hooks.slack.com/services/T0/B1/first",
+            "https://hooks.slack.com/services/T0/B2/second",
             "hubspot-secret-first", "hubspot-secret-second",
         ];
         let mut saved = Vec::new();
@@ -2064,6 +2114,15 @@ mod tests {
             config.destination_tessellations = vec![tessellation];
             saved.push(engine.save_integration_connection(config, &admin, true).await.unwrap());
         }
+        // A Slack credential must be a Slack webhook; the refusal doesn't repeat it.
+        let mut not_a_webhook = connection("c9", "slack", &saved[0].principal_user_id, "https://evil.example/services/T/B/leak");
+        not_a_webhook.destination_tessellations = vec!["crm0".into()];
+        let error = engine.save_integration_connection(not_a_webhook, &admin, true).await.err().unwrap().to_string();
+        assert!(error.contains("allowed host") && !error.contains("leak") && !error.contains("evil"), "{error}");
+        // Nor can a connection keep its credential while changing provider.
+        let mut switched = saved[2].clone();
+        switched.provider = "slack".into();
+        assert!(engine.save_integration_connection(switched, &admin, false).await.is_err());
         let namespaces: BTreeSet<_> = saved.iter().map(|c| &c.checkpoint_namespace).collect();
         assert_eq!(namespaces.len(), 4);
         assert_eq!(saved.iter().map(|c| &c.principal_user_id).collect::<BTreeSet<_>>().len(), 4);
@@ -2082,7 +2141,7 @@ mod tests {
         }
         let before = saved[1].credential_ref.clone();
         let mut changed = saved[0].clone();
-        changed.credential = Some("https://hooks.slack.invalid/services/rotated".into());
+        changed.credential = Some("https://hooks.slack.com/services/T0/B1/rotated".into());
         changed.enabled = false;
         let changed = engine.save_integration_connection(changed, &admin, false).await.unwrap();
         assert_eq!(changed.revision, 2);
@@ -2110,22 +2169,29 @@ mod tests {
     async fn adapter_enforces_current_row_field_destination_and_write_grants() {
         let (engine, dir, principal) = setup().await;
         let admin = admin();
-        engine.save_integration_connection(connection("slack", "slack", &principal, "webhook-secret"), &admin, true).await.unwrap();
+        engine.save_integration_connection(connection("slack", "slack", &principal, SLACK_WEBHOOK), &admin, true).await.unwrap();
         engine.save_integration_connection(connection("hubspot", "hubspot", &principal, "access-secret"), &admin, true).await.unwrap();
         let rule = NotificationRule {
             id: "rule".into(), name: "rule".into(), connection_id: "slack".into(), event: "document.created".into(),
             tessellations: vec!["crm".into()], filter: json!({"status":"lead"}), fields: vec!["company".into(), "secret".into()],
-            destination: "channel-slack".into(), enabled: true, revision: 0, created: 0, updated: 0,
+            destination: "channel-slack".into(), link: false, enabled: true, revision: 0, created: 0, updated: 0,
         };
         let mut denied = rule.clone();
         denied.destination = "other-channel".into();
         assert!(engine.save_notification_rule(denied, &admin, true).await.is_err());
-        engine.save_notification_rule(rule, &admin, true).await.unwrap();
+        engine.save_notification_rule(rule.clone(), &admin, true).await.unwrap();
         let matching = doc("crm", json!({"region":"east","status":"lead","company":"A","secret":"private","extra":"do-not-send"}));
+        // A field the principal sees only masked is never sent, not even masked: the rule is refused.
+        let refused = engine.prepare_integration_notification("rule", "event-1", IntegrationEventKind::Created, &matching).await.err().unwrap().to_string();
+        assert!(refused.contains("field_protected") && !refused.contains("private"), "{refused}");
+        let mut rule = rule;
+        rule.fields = vec!["company".into()];
+        rule.link = true;
+        engine.save_notification_rule(rule, &admin, false).await.unwrap();
         let input = engine.prepare_integration_notification("rule", "event-1", IntegrationEventKind::Created, &matching).await.unwrap().unwrap();
-        assert_eq!(input.fields["company"], "A");
-        assert_ne!(input.fields["secret"], "private");
-        assert!(input.fields.get("extra").is_none());
+        assert_eq!(input.fields, json!({"company": "A"}));
+        // No public address is configured, so there's no link to give.
+        assert_eq!((input.title.as_str(), input.link.as_deref()), ("rule", None));
         assert!(engine.prepare_integration_notification("rule", "event-1", IntegrationEventKind::Updated, &matching).await.unwrap().is_none());
         assert!(engine.prepare_integration_notification("rule", "event-1", IntegrationEventKind::Created, &doc("crm", json!({"region":"east","status":"other"}))).await.unwrap().is_none());
         // A row the principal can't read isn't for its rules.
@@ -2165,7 +2231,7 @@ mod tests {
     impl DeliveryAdapter for FakeAdapter {
         fn deliver<'a>(&'a self, input: &'a AdapterInput, credential: &'a Secret) -> Pin<Box<dyn Future<Output = AdapterOutcome> + Send + 'a>> {
             Box::pin(async move {
-                assert_eq!(credential.expose(), "webhook-secret");
+                assert_eq!(credential.expose(), SLACK_WEBHOOK);
                 self.sent.lock().unwrap().push(input.fields.clone());
                 if self.hang {
                     std::future::pending::<()>().await;
@@ -2183,17 +2249,17 @@ mod tests {
         NotificationRule {
             id: "rule".into(), name: "rule".into(), connection_id: "slack".into(), event: "document.created".into(),
             tessellations: vec!["crm".into()], filter, fields: fields.iter().map(|f| f.to_string()).collect(),
-            destination: "channel-slack".into(), enabled: true, revision: 0, created: 0, updated: 0,
+            destination: "channel-slack".into(), link: false, enabled: true, revision: 0, created: 0, updated: 0,
         }
     }
 
-    /// A Slack connection and a rule for new leads in `crm`, sending `company` and the masked `secret`.
+    /// A Slack connection and a rule for new leads in `crm`, sending `company`.
     async fn watch_leads(engine: &HexDBEngine, principal: &str) {
         engine.create_tessellation("crm", "user").unwrap();
-        let mut slack = connection("slack", "slack", principal, "webhook-secret");
+        let mut slack = connection("slack", "slack", principal, SLACK_WEBHOOK);
         slack.destination_tessellations.clear();
         engine.save_integration_connection(slack, &admin(), true).await.unwrap();
-        engine.save_notification_rule(rule(json!({"status": "lead"}), &["company", "secret"]), &admin(), true).await.unwrap();
+        engine.save_notification_rule(rule(json!({"status": "lead"}), &["company"]), &admin(), true).await.unwrap();
     }
 
     async fn outbox(engine: &HexDBEngine) -> Vec<OutboxRecord> {
@@ -2241,19 +2307,19 @@ mod tests {
         assert!(!engine.tessellation_exists(OUTBOX_TESSELLATION));
 
         watch_leads(&engine, &principal).await;
-        let created = engine.insert_json("crm", json!({"region": "east", "status": "lead", "company": "A", "secret": "s3cr3t", "phone": "555-0100"}), None).await.unwrap();
+        let created = engine.insert_json("crm", json!({"region": "east", "status": "lead", "company": "Acme-Corp", "secret": "s3cr3t", "phone": "555-0100"}), None).await.unwrap();
         let records = outbox(&engine).await;
         assert_eq!(records.len(), 1);
         let record = &records[0];
         assert_eq!(record.source_id, created.id.to_string());
         assert_eq!(record.rules, vec![CapturedRule { rule_id: "rule".into(), revision: 1 }]);
         // The rule's filter and fields, and the principal's row filter; nothing else.
-        assert_eq!(record.snapshot, json!({"region": "east", "status": "lead", "company": "A", "secret": "s3cr3t"}));
+        assert_eq!(record.snapshot, json!({"region": "east", "status": "lead", "company": "Acme-Corp"}));
         // Sealed at rest and in the change feed.
         let stored = stored_bytes(&engine, OUTBOX_TESSELLATION).await;
-        assert!(stored.contains("snapshot") && !stored.contains("s3cr3t"));
+        assert!(stored.contains("snapshot") && !stored.contains("Acme-Corp"));
         let feed = engine.changes.since(0, 1000).unwrap();
-        assert!(feed.iter().filter(|c| c.tessellation == OUTBOX_TESSELLATION).all(|c| !serde_json::to_string(&**c).unwrap().contains("s3cr3t")));
+        assert!(feed.iter().filter(|c| c.tessellation == OUTBOX_TESSELLATION).all(|c| !serde_json::to_string(&**c).unwrap().contains("Acme-Corp")));
         // The same commit: one sequence range, source then record.
         let source = feed.iter().find(|c| c.id == Some(created.id)).unwrap();
         let captured = feed.iter().find(|c| c.tessellation == OUTBOX_TESSELLATION).unwrap();
@@ -2349,6 +2415,22 @@ mod tests {
         engine.register_integration_adapter("slack", fake.clone());
         assert_eq!(dispatch(&engine, &intent).await, None);
         assert_eq!(fake.sent.lock().unwrap().len(), 1, "only an operator's replay sends it again");
+        let hint = active(&engine).await.pop().unwrap().summary()["recovery"].as_str().unwrap_or_default().to_string();
+        assert!(hint.contains("replay only if it's missing"), "{hint}");
+
+        // A field masked since capture isn't sent on a replay either: refused, with the reason.
+        let restrict = |mask: Value| RoleInput {
+            name: Some("integration-test".into()), description: None,
+            permissions: Some(vec!["read".into(), "write".into()]),
+            restrictions: Some(serde_json::from_value(json!({ "crm": { "filter": {"region":"east"}, "mask": mask } })).unwrap()),
+        };
+        users::update_role(&engine, "integration-test", restrict(json!({"secret": {}, "company": {}}))).await.unwrap();
+        engine.replay_integration_delivery(&intent.id, &admin()).await.unwrap();
+        assert_eq!(dispatch(&engine, &intent).await, None);
+        let refused = active(&engine).await.pop().unwrap();
+        assert_eq!((refused.state, refused.last_error_code.as_deref()), (DeliveryState::DeadLetter, Some("field_protected")));
+        assert_eq!(fake.sent.lock().unwrap().len(), 1, "nothing masked reaches the provider");
+        users::update_role(&engine, "integration-test", restrict(json!({"secret": {}}))).await.unwrap();
 
         // A send in flight when its worker stopped: interrupted once its lease runs out.
         engine.replay_integration_delivery(&intent.id, &admin()).await.unwrap();
@@ -2667,7 +2749,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_stored_configuration_does_not_expose_values() {
         let (engine, dir, principal) = setup().await;
-        let saved = engine.save_integration_connection(connection("bad", "slack", &principal, "secret"), &admin(), true).await.unwrap();
+        let saved = engine.save_integration_connection(connection("bad", "slack", &principal, "https://hooks.slack.com/services/T0/B0/secret"), &admin(), true).await.unwrap();
         let mut stored = serde_json::to_value(engine.stored_connection(&saved.id).await.unwrap().unwrap()).unwrap();
         stored["connection"]["revision"] = json!("sensitive-value");
         engine.put_system_document(CONNECTIONS_TESSELLATION, doc_id("connection", &saved.id), stored, None).await.unwrap();

@@ -288,6 +288,15 @@ export function DocumentsPage() {
   const [editing, setEditing] = useState<ApiDocument | null | undefined>(undefined)
   const [deletingMatches, setDeletingMatches] = useState(false)
 
+  // A link to one document (from an integration message, for example) opens it, once
+  // the tessellation is known; the request is the signed-in user's, with their permissions.
+  const linkedId = useQueryParam("id")
+  useEffect(() => {
+    if (!linkedId || !tessellation || tessellation !== selected) return
+    setQueryParam("id", null)
+    api.document(tessellation, linkedId).then(setEditing, (e) => toast.error(`Couldn't open the document: ${errorMessage(e)}`))
+  }, [linkedId, tessellation, selected])
+
   // Reset the query when switching tessellations.
   useEffect(() => {
     setFilterText("")

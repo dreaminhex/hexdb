@@ -622,6 +622,9 @@ impl HexDBEngine {
         let live_settings = crate::settings::LiveSettings::from_config(&config);
         let prepare_timeout = std::time::Duration::from_millis(config.partitioning.prepare_timeout_ms.max(100));
         let integration_concurrency = config.integrations.concurrency.clamp(1, 64);
+        // Providers' adapters; tests replace them with simulated ones.
+        let slack: Arc<dyn crate::integrations::DeliveryAdapter> = Arc::new(crate::integrations::slack::SlackAdapter::new(&config.integrations));
+        let integration_adapters = HashMap::from([("slack".to_string(), slack)]);
         let engine = HexDBEngine {
             id: identity.id,
             name: identity.name,
@@ -660,7 +663,7 @@ impl HexDBEngine {
             integration_rescan: Default::default(),
             integration_schedule: Default::default(),
             integration_sending: Default::default(),
-            integration_adapters: Default::default(),
+            integration_adapters: std::sync::RwLock::new(integration_adapters),
             integration_fresh: Default::default(),
             integration_sends: tokio::sync::Semaphore::new(integration_concurrency),
             upsert_lock: Mutex::new(()),

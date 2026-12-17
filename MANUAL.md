@@ -1891,9 +1891,8 @@ Other kinds of function receive the values their declared parameters name; for e
 ### Integration connections (in development)
 
 The `/integrations` API stores connections, notification rules and import jobs,
-and delivers rule notifications durably. The Slack and HubSpot adapters are not
-finished yet, so no message reaches a provider: deliveries wait as `pending`
-until an adapter for the connection's provider is installed.
+and delivers rule notifications durably. Slack notifications work; the HubSpot
+import is not finished yet.
 
 Administrators create and modify connections at `/integrations/connections`,
 rules at `/integrations/rules`, and import jobs at `/integrations/imports`.
@@ -1906,9 +1905,41 @@ or credentials. The built-in `operator` role does not include that permission.
 
 Credentials are write-only: provide `credential` when creating a connection
 or rotating its secret; omit it on other updates. Reads return a fingerprint,
-not the credential or webhook URL. Rules select `document.created` events in
-named tessellations, a filter, the fields to send and an approved destination.
-Import jobs specify fields, a destination tessellation and a cron schedule.
+not the credential or webhook URL. Changing a connection's provider needs a new
+credential. Rules select `document.created` events in named tessellations, a
+filter, the fields to send and an approved destination. Import jobs specify
+fields, a destination tessellation and a cron schedule.
+
+**Slack.** A Slack connection's credential is an incoming webhook URL
+(`https://hooks.slack.com/services/...`), which Slack binds to one channel.
+Create one in a Slack app's Incoming Webhooks settings. A URL on another host is
+refused when it's saved. Each delivery posts one message: the rule's name, then
+each of the rule's `fields` on its own line, and, when the rule sets
+`"link": true` and the lattice has a public address (`email.link_url`,
+`oauth.resource` or `network.public_url`), a link that opens the document on the
+admin UI's Documents page after a normal sign-in. Field values are escaped, so
+they can't mention `@channel` or a user or add links, and link previews are off.
+Long values are shortened to 500 characters and the message to 3,000.
+
+A rule field that the connection user can see only masked, or not at all, is
+never sent, not even masked: the delivery stops as `dead_letter` with
+`field_protected`. This is checked again before every send, including a replay.
+
+What Slack answers decides what happens next, and each delivery's `recovery`
+says what an operator can do:
+
+| Slack's answer | Delivery | What to do |
+|---|---|---|
+| Message accepted | `delivered` | Nothing |
+| 429, rate limited | `retry`, after Slack's `Retry-After` | Nothing; it's sent when Slack allows |
+| 503, or no connection made | `retry`, with backoff | Nothing; nothing was sent |
+| `channel_is_archived` | `dead_letter` | Unarchive the channel or rotate the credential to another channel's webhook, then replay |
+| `channel_not_found`, `no_service`, `invalid_token` | `dead_letter` | The channel or app was removed: create a new webhook, rotate the credential, then replay |
+| Another 4xx | `dead_letter` | Check the rule, then replay or discard |
+| Another 5xx, a timeout, or a dropped connection after sending | `outcome_unknown` | Slack may have posted it: look in the channel, replay only if it's missing (a replay can post it twice), otherwise discard |
+
+The webhook URL and field values never appear in attempts, the audit log or
+HexDB's logs; attempts keep only the outcome and its code.
 
 **How delivery works.**
 
@@ -1934,6 +1965,9 @@ Import jobs specify fields, a destination tessellation and a cron schedule.
 - *Bounded backlog.* When a partition holds `integrations.max_backlog` unfinished
   deliveries, capture stops and counts the events it misses, shown in the
   delivery status, until an administrator resumes it.
+- *What sends nothing.* Updates and deletes, a creation that doesn't match the
+  rule's filter, a rolled-back write, documents that existed before the rule was
+  saved, and reconciling after a restore.
 - *Restores.* A hex restored from a backup or a point in time holds all
   delivery, on every hex of its partition, until an administrator says what
   happens to the restored work: `resume` sends it, `mark_unknown` turns sends that
@@ -1962,6 +1996,8 @@ partition is not removed while it still has unfinished deliveries.
 max_backlog = 100000   # unfinished deliveries per partition before capture stops
 retention_days = 30    # how long finished deliveries are kept
 concurrency = 4        # sends in flight per hex (one at a time per connection)
+slack_hosts = ["hooks.slack.com"]  # hosts a Slack webhook may be on
+private_networks = false  # true lets webhooks use http and private addresses (a relay on your network)
 ```
 
 Plugins extend HexDB without changing it. Each is a folder with a `plugin.toml` manifest, listed in the registry (`plugins.registry`, default `plugins.json` next to the config file):

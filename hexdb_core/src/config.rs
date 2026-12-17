@@ -285,6 +285,13 @@ pub struct IntegrationsConfig {
     /// Connections a partition sends to at once (each connection's messages go one at a time).
     #[serde(default = "default_integration_concurrency")]
     pub concurrency: usize,
+    /// Hosts a Slack connection's incoming webhook may be on.
+    #[serde(default = "default_slack_hosts")]
+    pub slack_hosts: Vec<String>,
+    /// Let integration webhooks reach private addresses and plain http, for a receiver
+    /// on the same network (a relay, or a test). Off: https and public addresses only.
+    #[serde(default)]
+    pub private_networks: bool,
 }
 
 impl Default for IntegrationsConfig {
@@ -293,8 +300,14 @@ impl Default for IntegrationsConfig {
             max_backlog: default_integration_backlog(),
             retention_days: default_integration_retention_days(),
             concurrency: default_integration_concurrency(),
+            slack_hosts: default_slack_hosts(),
+            private_networks: false,
         }
     }
+}
+
+fn default_slack_hosts() -> Vec<String> {
+    vec!["hooks.slack.com".into()]
 }
 
 fn default_integration_backlog() -> usize {

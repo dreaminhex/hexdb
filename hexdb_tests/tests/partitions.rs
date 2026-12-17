@@ -4,7 +4,7 @@
 //! partition owns.
 
 use anyhow::{bail, Result};
-use hexdb_tests::{TestOptions, TestServer, TEST_ADMIN_PASSWORD, TEST_ENCRYPTION_KEY};
+use hexdb_tests::{SimulatedSlack, TestOptions, TestServer, TEST_ADMIN_PASSWORD, TEST_ENCRYPTION_KEY};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -30,7 +30,8 @@ fn lattice_hex(ports: &[u16], i: usize, ram_mb: u64) -> TestOptions {
         peers: ports.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| format!("127.0.0.1:{}", p)).collect(),
         ram_mb: Some(ram_mb),
         discovery_interval_seconds: Some(1),
-        extra_toml: "\n[partitioning]\nenabled = true\n".into(),
+        // Integration messages go to a simulated Slack on this machine.
+        extra_toml: "\n[partitioning]\nenabled = true\n\n[integrations]\nslack_hosts = [\"127.0.0.1\"]\nprivate_networks = true\n".into(),
         ..Default::default()
     }
 }
@@ -484,7 +485,8 @@ join_as = \"p2\"
 
     // Integration delivery: with no rule nothing is captured; a rule saved on partition 0
     // reaches partition 1 through the system stream, and each partition captures and keeps
-    // its own events, exactly once each.
+    // its own events, exactly once each, posting one message per event.
+    let slack = SimulatedSlack::start()?;
     for (server, partition) in [(&a, 0), (&b, 1)] {
         let delivery = server.request(Method::GET, &format!("/integrations/delivery/{partition}"), None, &[])?;
         assert_eq!(delivery.status, 200, "{}", delivery.body);
@@ -494,7 +496,7 @@ join_as = \"p2\"
     let notifier_id = a.request_as(Some(&notifier), Method::GET, "/auth/me", None, &[])?.body["user_id"].as_str().unwrap_or_default().to_string();
     let connection = json!({
         "id": "slack", "name": "Slack", "provider": "slack", "account_id": "workspace",
-        "owner": notifier_id, "principal_user_id": notifier_id, "credential": "https://hooks.slack.invalid/services/partitions",
+        "owner": notifier_id, "principal_user_id": notifier_id, "credential": slack.webhook("partitions"),
         "allowed_destinations": ["sales"], "enabled": true
     });
     let res = a.request(Method::POST, "/integrations/connections", Some(&connection), &[])?;
@@ -514,21 +516,25 @@ join_as = \"p2\"
             assert_eq!(res.status, 201, "{}", res.body);
         }
     }
+    wait_until(Duration::from_secs(30), "a message from each partition", || Ok(slack.count() == 2))?;
     let mut events = Vec::new();
     for partition in [0u32, 1] {
         // Asked of either hex: a partition's deliveries are answered by that partition.
         for server in [&a, &b] {
             let mut deliveries = Vec::new();
             wait_until(Duration::from_secs(30), "the partition's delivery", || {
-                let body = server.request(Method::GET, &format!("/integrations/delivery/{partition}"), None, &[])?.body;
+                let body = server.request(Method::GET, &format!("/integrations/delivery/{partition}?finished=true"), None, &[])?.body;
                 deliveries = body["deliveries"].as_array().cloned().unwrap_or_default();
-                Ok(body["status"]["outbox"] == 0 && !deliveries.is_empty())
+                Ok(body["status"]["outbox"] == 0 && body["status"]["active"] == 0 && !deliveries.is_empty())
             })?;
             assert_eq!(deliveries.len(), 1, "{:?}", deliveries);
-            assert_eq!((deliveries[0]["partition"].as_u64(), deliveries[0]["state"].as_str()), (Some(u64::from(partition)), Some("pending")), "{:?}", deliveries);
+            assert_eq!((deliveries[0]["partition"].as_u64(), deliveries[0]["state"].as_str()), (Some(u64::from(partition)), Some("delivered")), "{:?}", deliveries);
             events.push(deliveries[0]["event_id"].as_str().unwrap_or_default().to_string());
         }
     }
+    let mut posted: Vec<String> = slack.messages();
+    posted.sort();
+    assert!(posted[0].contains("*n*: 100") && posted[1].contains("*n*: 200"), "{posted:?}");
     assert_eq!(events[0], events[1]);
     assert_eq!(events[2], events[3]);
     assert_ne!(events[0], events[2], "one event per partition's write");
