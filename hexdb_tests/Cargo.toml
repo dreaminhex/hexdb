@@ -13,12 +13,12 @@ serde_json = "1.0.140"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }
 tempfile = "3"
 rcgen = "0.14"
+jiff = { version = "1.0.2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1.37", features = ["full"] }
 ulid = "3.0.0"
 base64 = "0.23.1"
-jiff = { version = "1.0.2", default-features = false, features = ["std"] }
 sha2 = "0.11"
 hex = "0.4.3"
 # Signs JWTs for the OAuth tests' local provider.

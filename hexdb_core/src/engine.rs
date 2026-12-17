@@ -308,6 +308,8 @@ pub struct HexDBEngine {
     pub(crate) integration_missed: AtomicU64,
     pub(crate) integration_captured: tokio::sync::Notify,
     pub(crate) integration_dispatch: tokio::sync::Notify,
+    /// Wakes the import worker (a run asked for now).
+    pub(crate) integration_imports: tokio::sync::Notify,
     pub(crate) integration_rescan: std::sync::atomic::AtomicBool,
     pub(crate) integration_schedule: std::sync::Mutex<HashMap<Ulid, i64>>,
     pub(crate) integration_sending: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -437,8 +439,15 @@ mod review_regressions;
 /// engine and the directory (delete it when done).
 #[cfg(test)]
 pub(crate) async fn test_engine() -> (HexDBEngine, PathBuf) {
+    test_engine_with(|_| {}).await
+}
+
+/// A test engine with some of its configuration changed.
+#[cfg(test)]
+pub(crate) async fn test_engine_with(change: impl FnOnce(&mut HexConfig)) -> (HexDBEngine, PathBuf) {
     let dir = std::env::temp_dir().join(format!("hexdb-engine-test-{}", Ulid::generate()));
     let mut config = HexConfig::default();
+    change(&mut config);
     config.storage.path = dir.join("data").to_string_lossy().into_owned();
     config.storage.encryption_key = "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into();
     let keys = Arc::new(crate::crypt::KeyRing::new(&[7u8; 32], &[]));
@@ -660,6 +669,7 @@ impl HexDBEngine {
             integration_missed: AtomicU64::new(0),
             integration_captured: tokio::sync::Notify::new(),
             integration_dispatch: tokio::sync::Notify::new(),
+            integration_imports: tokio::sync::Notify::new(),
             integration_rescan: Default::default(),
             integration_schedule: Default::default(),
             integration_sending: Default::default(),

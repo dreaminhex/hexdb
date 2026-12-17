@@ -45,6 +45,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod hubspot;
+pub mod imports;
 pub mod slack;
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -52,6 +54,8 @@ use zeroize::Zeroizing;
 pub const CONNECTIONS_TESSELLATION: &str = "_integrations_connections";
 pub const RULES_TESSELLATION: &str = "_integrations_rules";
 pub const IMPORT_JOBS_TESSELLATION: &str = "_integrations_import_jobs";
+/// The field of an imported document that says where it came from (see `imports`).
+pub const IMPORT_FIELD: &str = "import";
 /// Captured events not yet turned into intents (partition-local).
 pub const OUTBOX_TESSELLATION: &str = "_integration_outbox";
 /// Unfinished deliveries (partition-local).
@@ -298,7 +302,14 @@ pub struct ImportJob {
     pub id: String,
     pub name: String,
     pub source_connection_id: String,
+    /// The provider's properties to import (for HubSpot, contact property names).
     pub fields: Vec<String>,
+    /// A document field for a property, where it isn't the property's own name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rename: BTreeMap<String, String>,
+    /// Hours between full reconciliations (archives, merges, missed changes); 0 never.
+    #[serde(default = "default_reconcile_hours")]
+    pub reconcile_hours: u32,
     pub destination_tessellation: String,
     /// A five-field cron expression or supported cron alias.
     pub schedule: String,
@@ -312,12 +323,31 @@ pub struct ImportJob {
     pub updated: i64,
 }
 
+fn default_reconcile_hours() -> u32 {
+    24
+}
+
 impl ImportJob {
+    /// The document field a property is imported into.
+    pub fn target<'a>(&'a self, property: &'a str) -> &'a str {
+        self.rename.get(property).map_or(property, String::as_str)
+    }
+
     fn validate(&self) -> Result<()> {
         if !identifier(&self.id) || !identifier(&self.source_connection_id) || !identifier(&self.destination_tessellation) || self.name.is_empty() || self.name.len() > 128 {
             bail!(invalid("Import job identifiers or name are invalid."));
         }
         validate_fields(&self.fields)?;
+        if self.fields.iter().any(|f| f.contains('.')) || self.rename.keys().any(|p| !self.fields.contains(p)) {
+            bail!(invalid("Import fields are property names, and rename only names imported properties."));
+        }
+        let mut targets = BTreeSet::new();
+        if self.fields.iter().map(|p| self.target(p)).any(|t| !identifier(t) || t.contains('.') || t == IMPORT_FIELD || t.starts_with('_') || !targets.insert(t)) {
+            bail!(invalid("Each imported property needs its own document field, not 'import' or one starting with '_'."));
+        }
+        if self.reconcile_hours > 24 * 365 {
+            bail!(invalid("Reconcile at least once a year, or set reconcile_hours to 0."));
+        }
         if self.schedule.len() > 128 || crate::functions::Cron::parse(&self.schedule).is_err() {
             bail!(invalid("Import schedule must be a valid cron expression."));
         }
@@ -890,6 +920,7 @@ impl HexDBEngine {
         actor.require_admin()?;
         self.ensure_writable()?;
         job.validate()?;
+        imports::check_job(&job)?;
         let _lock = self.integrations_lock.lock().await;
         let connection = self.stored_connection(&job.source_connection_id).await?
             .ok_or_else(|| EngineError::NotFound("Integration connection not found.".into()))?.connection;
@@ -924,6 +955,7 @@ impl HexDBEngine {
             return Ok(false);
         }
         self.delete_system_document(IMPORT_JOBS_TESSELLATION, doc_id("import", id)).await?;
+        self.forget_import(id).await?;
         Ok(true)
     }
 
@@ -958,7 +990,9 @@ impl HexDBEngine {
             bail!(invalid("The old import document does not match the new document."));
         }
         let data = doc.data_json();
-        if project(&data, &job.fields) != data {
+        // The approved fields, and the import's own provenance.
+        let granted: BTreeSet<&str> = job.fields.iter().map(|p| job.target(p)).chain([IMPORT_FIELD]).collect();
+        if data.as_object().is_none_or(|fields| fields.keys().any(|k| !granted.contains(k.as_str()))) {
             bail!(EngineError::Forbidden("Import contains a field not granted to the job.".into()));
         }
         let principal = users::principal_for(self, &connection.principal_user_id, "integration").await?;
@@ -1064,6 +1098,12 @@ impl HexDBEngine {
             let seq = first + i as u64;
             let operation = "document.created";
             let full = crate::sealed::unsealed(document).data_json();
+            // A backfilled or reconciled import is a copy of what exists elsewhere, not a
+            // new record: only a live import counts (and only HexDB's own, signed).
+            if imports::ImportMeta::verify(self, &item.key.tessellation, document.id, &full).is_some_and(|meta| meta.origin != "live") {
+                crate::sealed::wipe(full);
+                continue;
+            }
             let snapshot = entry.fields.project(&full);
             crate::sealed::wipe(full);
             let record = OutboxRecord {
@@ -2076,7 +2116,11 @@ mod tests {
     }
 
     async fn setup() -> (HexDBEngine, std::path::PathBuf, String) {
-        let (engine, dir) = crate::engine::test_engine().await;
+        setup_with(|_| {}).await
+    }
+
+    async fn setup_with(change: impl FnOnce(&mut crate::HexConfig)) -> (HexDBEngine, std::path::PathBuf, String) {
+        let (engine, dir) = crate::engine::test_engine_with(change).await;
         // No real provider is called from a test: each registers the simulated one it needs.
         engine.integration_adapters.write().unwrap().clear();
         engine.create_tessellation(users::USERS_TESSELLATION, "system").unwrap();
@@ -2200,7 +2244,7 @@ mod tests {
         assert!(engine.prepare_integration_notification("rule", "event-3", IntegrationEventKind::Created, &doc("other", json!({}))).await.is_err());
         let job = ImportJob {
             id: "job".into(), name: "job".into(), source_connection_id: "hubspot".into(),
-            fields: vec!["region".into(), "company".into(), "secret".into()],
+            fields: vec!["region".into(), "company".into(), "secret".into()], rename: Default::default(), reconcile_hours: 24,
             destination_tessellation: "crm".into(), schedule: "@daily".into(), enabled: true,
             revision: 0, created: 0, updated: 0,
         };
@@ -2762,4 +2806,299 @@ mod tests {
         engine.shutdown().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
+    // -----------------------------------------------------------------------
+    // HubSpot contact imports, against a simulated HubSpot
+    // -----------------------------------------------------------------------
+
+    /// A simulated HubSpot account: contacts, archived contacts, two to a page, and
+    /// scripted failures (status, Retry-After seconds) answered before the next pages.
+    #[derive(Default)]
+    struct FakeHub {
+        contacts: Vec<Value>,
+        archived: Vec<Value>,
+        failures: std::collections::VecDeque<(u16, Option<u64>)>,
+        /// Requests answered normally before the failures start.
+        fail_after: usize,
+        requests: Vec<String>,
+        token: String,
+    }
+
+    fn hub_contact(id: &str, modified: i64, properties: Value) -> Value {
+        let at = jiff::Timestamp::from_millisecond(modified).unwrap().to_string();
+        let mut properties = properties;
+        properties["lastmodifieddate"] = json!(at);
+        json!({ "id": id, "properties": properties, "updatedAt": at, "archived": false })
+    }
+
+    fn hub_page(items: &[Value], after: usize) -> Value {
+        let end = (after + 2).min(items.len());
+        let mut body = json!({ "results": items[after.min(end)..end] });
+        if end < items.len() {
+            body["paging"] = json!({ "next": { "after": end.to_string() } });
+        }
+        body
+    }
+
+    async fn fake_hub(hub: Arc<std::sync::Mutex<FakeHub>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let hub = hub.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let (head, body) = loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        buffer.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buffer).to_string();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let length = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                            if buffer.len() >= end + 4 + length {
+                                break (text[..end].to_string(), text[end + 4..end + 4 + length].to_string());
+                            }
+                        }
+                    };
+                    let line = head.lines().next().unwrap_or_default().to_string();
+                    let authorized = head.lines().any(|l| l.eq_ignore_ascii_case(&format!("authorization: bearer {}", hub.lock().unwrap().token)));
+                    let (status, retry, reply) = {
+                        let mut hub = hub.lock().unwrap();
+                        hub.requests.push(line.clone());
+                        let target = line.split(' ').nth(1).unwrap_or_default().to_string();
+                        let url = reqwest::Url::parse(&format!("http://x{target}")).unwrap();
+                        let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+                        let failing = hub.requests.len() > hub.fail_after;
+                        if let Some((status, retry)) = failing.then(|| hub.failures.pop_front()).flatten() {
+                            (status, retry, json!({ "status": "error", "message": "token hub-token-secret is wrong" }))
+                        } else if !authorized {
+                            (401, None, json!({ "status": "error" }))
+                        } else if url.path() == "/crm/v3/objects/contacts" {
+                            let after = query.get("after").and_then(|a| a.parse().ok()).unwrap_or(0);
+                            let items = if query.get("archived").map(String::as_str) == Some("true") { hub.archived.clone() } else { hub.contacts.clone() };
+                            (200, None, hub_page(&items, after))
+                        } else if url.path() == "/crm/v3/objects/contacts/search" {
+                            let request: Value = serde_json::from_str(&body).unwrap();
+                            let since: i64 = request["filterGroups"][0]["filters"][0]["value"].as_str().unwrap().parse().unwrap();
+                            let after = request["after"].as_str().and_then(|a| a.parse().ok()).unwrap_or(0);
+                            let modified = |c: &Value| c["updatedAt"].as_str().unwrap().parse::<jiff::Timestamp>().unwrap().as_millisecond();
+                            let mut items: Vec<Value> = hub.contacts.iter().filter(|c| modified(c) >= since).cloned().collect();
+                            items.sort_by_key(modified);
+                            (200, None, hub_page(&items, after))
+                        } else {
+                            (404, None, json!({}))
+                        }
+                    };
+                    let reply = reply.to_string();
+                    let retry = retry.map(|s| format!("retry-after: {s}\r\n")).unwrap_or_default();
+                    let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{retry}\r\n{reply}", reply.len()).as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// An engine importing from a simulated HubSpot into `crm` (the test role's rows are
+    /// region east, and its `secret` is masked), with a job for region, company and email.
+    async fn import_setup() -> (HexDBEngine, std::path::PathBuf, String, Arc<std::sync::Mutex<FakeHub>>) {
+        let hub = Arc::new(std::sync::Mutex::new(FakeHub { token: "hub-token-secret".into(), ..Default::default() }));
+        let base = fake_hub(hub.clone()).await;
+        let (engine, dir, principal) = setup_with(|config| {
+            config.integrations.hubspot_api = base;
+            config.integrations.private_networks = true;
+        }).await;
+        engine.create_tessellation("crm", "user").unwrap();
+        engine.save_integration_connection(connection("hub", "hubspot", &principal, "hub-token-secret"), &admin(), true).await.unwrap();
+        let job = ImportJob {
+            id: "contacts".into(), name: "Contacts".into(), source_connection_id: "hub".into(),
+            fields: vec!["region".into(), "company".into(), "email".into()],
+            rename: BTreeMap::from([("email".into(), "contact_email".into())]), reconcile_hours: 0,
+            destination_tessellation: "crm".into(), schedule: "@daily".into(), enabled: true, revision: 0, created: 0, updated: 0,
+        };
+        engine.save_import_job(job, &admin(), true).await.unwrap();
+        (engine, dir, principal, hub)
+    }
+
+    /// Run the job until its run ends.
+    async fn run_import(engine: &HexDBEngine) {
+        for _ in 0..100 {
+            if !engine.run_import_turn("contacts").await.unwrap() {
+                return;
+            }
+        }
+        panic!("the import didn't finish");
+    }
+
+    async fn crm(engine: &HexDBEngine) -> Vec<Value> {
+        engine.list_documents("crm", None, 1000).await.unwrap().documents.iter().map(|d| d.data_json()).collect()
+    }
+
+    fn contact_doc(account: &str, id: &str) -> Ulid {
+        imports::imported_id("hubspot", account, "contacts", id)
+    }
+
+    #[tokio::test]
+    async fn contacts_import_once_per_identity_and_only_live_creations_notify() {
+        let (engine, dir, principal, hub) = import_setup().await;
+        // A rule watching every new crm document, to see what an import notifies.
+        let mut slack = connection("slack", "slack", &principal, SLACK_WEBHOOK);
+        slack.destination_tessellations.clear();
+        engine.save_integration_connection(slack, &admin(), true).await.unwrap();
+        engine.save_notification_rule(rule(json!({}), &["company"]), &admin(), true).await.unwrap();
+        {
+            let mut hub = hub.lock().unwrap();
+            hub.contacts = vec![
+                hub_contact("101", 1_000, json!({ "region": "east", "company": "A", "email": "a@x", "phone": "not-imported" })),
+                hub_contact("102", 2_000, json!({ "region": "east", "company": "B", "email": "b@x" })),
+                hub_contact("103", 3_000, json!({ "region": "west", "company": "C", "email": "c@x" })),
+            ];
+        }
+        run_import(&engine).await;
+        let docs = crm(&engine).await;
+        assert_eq!(docs.len(), 2, "{docs:?}");
+        let a = engine.read_latest(&DocKey::new("crm", contact_doc("account-hub", "101"))).await.unwrap().0.unwrap().data_json();
+        assert_eq!((a["company"].as_str(), a["contact_email"].as_str(), a.get("phone"), a.get("email")), (Some("A"), Some("a@x"), None, None));
+        assert_eq!((a["import"]["origin"].as_str(), a["import"]["state"].as_str(), a["import"]["id"].as_str()), (Some("backfill"), Some("active"), Some("101")));
+        // The row the integration user can't write is rejected by code, nothing else.
+        let status = engine.import_status("contacts", &admin()).await.unwrap();
+        assert_eq!(status["last_counts"]["created"], 2);
+        assert_eq!((status["rejected"][0]["source_id"].as_str(), status["rejected"][0]["code"].as_str()), (Some("103"), Some("not_permitted")), "{status}");
+        assert!(!status.to_string().contains("c@x") && !status.to_string().contains("hub-token-secret"));
+        // A backfill notifies nobody.
+        assert!(outbox(&engine).await.is_empty(), "a backfill is quiet");
+
+        // Live: 101's email changes and 104 is new. Same document for 101; 104 notifies.
+        {
+            let mut hub = hub.lock().unwrap();
+            hub.contacts[0] = hub_contact("101", now_ms(), json!({ "region": "east", "company": "A", "email": "new@x" }));
+            hub.contacts.push(hub_contact("104", now_ms(), json!({ "region": "east", "company": "D", "email": "d@x" })));
+        }
+        engine.request_import_run("contacts", false, &admin()).await.unwrap();
+        run_import(&engine).await;
+        assert_eq!(crm(&engine).await.len(), 3);
+        let a = engine.read_latest(&DocKey::new("crm", contact_doc("account-hub", "101"))).await.unwrap().0.unwrap().data_json();
+        assert_eq!((a["contact_email"].as_str(), a["import"]["origin"].as_str()), (Some("new@x"), Some("live")));
+        let records = outbox(&engine).await;
+        assert_eq!(records.len(), 1, "an update isn't a creation; the new contact is");
+        assert_eq!(records[0].source_id, contact_doc("account-hub", "104").to_string());
+
+        // A replay (the same window read again) writes nothing.
+        let before = engine.changes.since(0, 100_000).unwrap().len();
+        engine.request_import_run("contacts", false, &admin()).await.unwrap();
+        run_import(&engine).await;
+        let status = engine.import_status("contacts", &admin()).await.unwrap();
+        assert_eq!((status["last_counts"]["created"].as_u64(), status["last_counts"]["updated"].as_u64()), (Some(0), Some(0)), "{status}");
+        assert_eq!(outbox(&engine).await.len(), 1);
+        let writes = engine.changes.since(0, 100_000).unwrap().into_iter().skip(before).filter(|c| c.tessellation == "crm").count();
+        assert_eq!(writes, 0, "a replay adds no versions");
+
+        // An older version is stale; equal times with different values settle on the same
+        // one whichever arrives first.
+        let job = engine.get_import_job("contacts").await.unwrap().unwrap();
+        let stale = hubspot::Contact { id: "102".into(), modified: 1_500, properties: json!({ "region": "east", "company": "old" }).as_object().unwrap().clone(), archived: false, archived_at: None, merged: Vec::new() };
+        let caller = Arc::new(users::principal_for(&engine, &principal, "t").await.unwrap());
+        let upsert = |c: hubspot::Contact| {
+            let (engine, job, caller) = (&engine, &job, caller.clone());
+            async move { crate::access::as_caller(caller, engine.upsert_contact(job, "account-hub", &c, "live", "r")).await.unwrap() }
+        };
+        assert!(matches!(upsert(stale).await, imports::Upsert::Stale));
+        let tie = |company: &str| hubspot::Contact { id: "102".into(), modified: 9_000, properties: json!({ "region": "east", "company": company, "email": "b@x" }).as_object().unwrap().clone(), archived: false, archived_at: None, merged: Vec::new() };
+        upsert(tie("X")).await;
+        upsert(tie("Y")).await;
+        let first = engine.read_latest(&DocKey::new("crm", contact_doc("account-hub", "102"))).await.unwrap().0.unwrap().data_json()["company"].clone();
+        upsert(tie("X")).await;
+        let again = engine.read_latest(&DocKey::new("crm", contact_doc("account-hub", "102"))).await.unwrap().0.unwrap().data_json()["company"].clone();
+        assert_eq!(first, again, "equal timestamps converge");
+
+        // Equal contact IDs in two accounts are two documents.
+        assert_ne!(contact_doc("account-hub", "101"), contact_doc("account-other", "101"));
+
+        // A document someone else wrote at an import's ID, claiming a newer version without
+        // the lattice's signature, is overwritten; its claim to be a backfill doesn't hide
+        // its creation from rules.
+        let forged_id = contact_doc("account-hub", "105");
+        let forged = json!({ "region": "east", "company": "forged", "import": { "provider": "hubspot", "account": "account-hub", "object": "contacts", "id": "105", "modified": i64::MAX, "hash": "f", "origin": "backfill", "run": "r", "state": "active", "sig": "00" } });
+        engine.transaction(&[crate::engine::TxOperation { kind: crate::engine::TxOpKind::Insert, tessellation: "crm".into(), id: Some(forged_id), data: Some(forged), ttl: None, if_version: None, if_match: None, filter: None, filter_source: None }], None).await.unwrap();
+        assert_eq!(outbox(&engine).await.len(), 2, "an unsigned import claim is a creation like any other");
+        hub.lock().unwrap().contacts.push(hub_contact("105", now_ms(), json!({ "region": "east", "company": "real", "email": "e@x" })));
+        engine.request_import_run("contacts", false, &admin()).await.unwrap();
+        run_import(&engine).await;
+        assert_eq!(engine.read_latest(&DocKey::new("crm", forged_id)).await.unwrap().0.unwrap().data_json()["company"], "real");
+        assert!(hub.lock().unwrap().requests.iter().all(|r| !r.contains("hub-token-secret")));
+        engine.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_import_resumes_from_its_checkpoint_and_says_why_it_stopped() {
+        let (engine, dir, _principal, hub) = import_setup().await;
+        {
+            let mut hub = hub.lock().unwrap();
+            hub.contacts = (1..=5).map(|i| hub_contact(&format!("{i}"), i * 1000, json!({ "region": "east", "company": format!("C{i}"), "email": format!("{i}@x") }))).collect();
+            // The first page reads, then HubSpot fails: that page stays written and checkpointed.
+            hub.failures = [(500, None)].into();
+            hub.fail_after = 1;
+        }
+        assert!(!engine.run_import_turn("contacts").await.unwrap());
+        let state = engine.import_state("contacts").await.unwrap().unwrap();
+        assert_eq!((state.last_error.as_deref(), state.cursor.as_deref(), state.run.is_some()), (Some("unavailable"), Some("2"), true));
+        assert_eq!(crm(&engine).await.len(), 2);
+        // The next turn (another worker, after a restart) goes on from page 2.
+        let asked = hub.lock().unwrap().requests.len();
+        run_import(&engine).await;
+        assert!(hub.lock().unwrap().requests[asked].contains("after=2"), "it resumed from the checkpoint");
+        let state = engine.import_state("contacts").await.unwrap().unwrap();
+        assert!(state.run.is_none() && state.backfill_done);
+        assert_eq!(crm(&engine).await.len(), 5, "nothing twice");
+        hub.lock().unwrap().fail_after = 0;
+
+        // A throttled live run: the checkpoint stays and it comes back after Retry-After.
+        hub.lock().unwrap().failures = [(429, Some(7))].into();
+        engine.request_import_run("contacts", false, &admin()).await.unwrap();
+        let before = now_ms();
+        assert!(!engine.run_import_turn("contacts").await.unwrap());
+        let state = engine.import_state("contacts").await.unwrap().unwrap();
+        assert_eq!(state.last_error.as_deref(), Some("throttled"));
+        assert!(state.next_run >= before + 7_000 && state.run.is_some());
+
+        // An expired token: stopped with the recovery to rotate it, and resumed after.
+        hub.lock().unwrap().token = "rotated-token".into();
+        assert!(!engine.run_import_turn("contacts").await.unwrap());
+        let status = engine.import_status("contacts", &admin()).await.unwrap();
+        assert_eq!(status["last_error"], "credential_rejected");
+        assert!(status["recovery"].as_str().unwrap().contains("Rotate"), "{status}");
+        assert!(!status.to_string().contains("hub-token-secret"), "HubSpot's error body isn't kept");
+        let mut rotated = engine.get_integration_connection("hub").await.unwrap().unwrap();
+        rotated.credential = Some("rotated-token".into());
+        engine.save_integration_connection(rotated, &admin(), false).await.unwrap();
+        run_import(&engine).await;
+        assert!(engine.import_status("contacts", &admin()).await.unwrap()["last_error"].is_null());
+
+        // A reconciliation marks archived and merged contacts and keeps their values; one
+        // that's simply absent keeps its last known record.
+        {
+            let mut hub = hub.lock().unwrap();
+            let mut archived = hub.contacts.remove(1);
+            archived["archived"] = json!(true);
+            archived["archivedAt"] = json!("2026-12-01T00:00:00Z");
+            hub.archived = vec![archived];
+            hub.contacts[0]["properties"]["hs_merged_object_ids"] = json!("3");
+            hub.contacts.remove(1); // 3, merged into 1
+            hub.contacts.remove(1); // 4, gone without a trace
+        }
+        engine.request_import_run("contacts", true, &admin()).await.unwrap();
+        run_import(&engine).await;
+        let read = |id: &str| { let engine = &engine; let id = id.to_string(); async move { engine.read_latest(&DocKey::new("crm", contact_doc("account-hub", &id))).await.unwrap().0.unwrap().data_json() } };
+        let two = read("2").await;
+        assert_eq!((two["import"]["state"].as_str(), two["company"].as_str()), (Some("archived"), Some("C2")));
+        let three = read("3").await;
+        assert_eq!((three["import"]["state"].as_str(), three["import"]["merged_into"].as_str()), (Some("merged"), Some("1")));
+        assert_eq!(read("4").await["import"]["state"], "active", "no evidence, no change");
+        assert_eq!(crm(&engine).await.len(), 5);
+        engine.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }

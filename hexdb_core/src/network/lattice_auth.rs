@@ -246,6 +246,25 @@ impl LatticeKeys {
         blake3::keyed_hash(&key, data).to_hex()[..16].to_string()
     }
 
+    /// A tag over a record HexDB wrote itself (an imported document's provenance), so a
+    /// copy anyone else wrote can be told apart. Made with the current key.
+    pub fn sign_record(&self, data: &[u8]) -> String {
+        Self::record_tag(&self.sets[0], data)
+    }
+
+    /// Whether a record's tag was made by any of these keys (so it survives a rotation).
+    pub fn verify_record(&self, data: &[u8], tag: &str) -> bool {
+        self.sets.iter().any(|set| {
+            let expected = Self::record_tag(set, data);
+            expected.len() == tag.len() && expected.bytes().zip(tag.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+        })
+    }
+
+    fn record_tag(set: &KeySet, data: &[u8]) -> String {
+        let key = blake3::derive_key("HexDB 2026 imported record v1", &set.transfer);
+        blake3::keyed_hash(&key, data).to_hex().to_string()
+    }
+
     /// Decrypt data sealed by a hex holding any of these keys.
     pub fn open(&self, sealed: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
         use aes_gcm::aead::{Aead, KeyInit, Payload};

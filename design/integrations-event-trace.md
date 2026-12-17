@@ -235,3 +235,26 @@ Regression coverage: the `integrations` unit tests in
 and send boundaries), `hexdb_tests/tests/integrations.rs`, the two-partition
 delivery check in `hexdb_tests/tests/partitions.rs`, and the restore hold in
 `hexdb_tests/tests/point_in_time.rs`.
+
+## Decision update, 2026-12-17: HubSpot imports run in the server (#93)
+
+The plan named the source-plugin interface for the HubSpot importer. It runs in
+`hexdb_core` instead, like the Slack adapter, because:
+
+- the connection's token stays sealed in the server; a plugin process would
+  receive it;
+- writes go through the transaction path as the integration user, so its row
+  filters and field masks apply and each contact lands in the partition that owns
+  it;
+- the checkpoint is a system document on partition 0, replicated in its group,
+  so another Overseer resumes from the last page.
+
+Imported documents carry a signed `import` field (provider, account, object,
+source ID, source modification time, value hash, run, origin, state). The
+signature uses the lattice keys and is checked against every key set, so it
+survives rotation; an unsigned claim is neither trusted for version checks nor
+able to hide a creation from notification rules. Only `live` creations are
+captured for rules. Archived and merged contacts are marked, not deleted; an
+absent contact keeps its last known record. OAuth for multi-account remains for
+a later step.
+

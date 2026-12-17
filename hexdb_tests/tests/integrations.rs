@@ -1,7 +1,7 @@
 //! Integration configuration is isolated, authorized and write-only for secrets.
 
 use anyhow::Result;
-use hexdb_tests::{SimulatedSlack as Slack, SlackReply as Reply, TestOptions, TestServer};
+use hexdb_tests::{SimulatedHubSpot, SimulatedSlack as Slack, SlackReply as Reply, TestOptions, TestServer};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -289,5 +289,134 @@ fn a_real_slack_channel_gets_the_message_when_configured() -> Result<()> {
     })?;
     println!("evidence: state={} attempts={} last_error_code={}", finished["state"], finished["attempts"], finished["last_error_code"]);
     assert_eq!(finished["state"], "delivered");
+    Ok(())
+}
+
+/// An import job's status once its run has ended.
+fn import_settled(server: &TestServer, after_run: Option<&Value>) -> Result<Value> {
+    let mut status = Value::Null;
+    wait_until("the import run to end", || {
+        status = server.request(Method::GET, "/integrations/imports/contacts/status", None, &[])?.body;
+        Ok(status["running"] == false && status["last_run"].is_string() && after_run.is_none_or(|before| &status["last_run"] != before))
+    })?;
+    Ok(status)
+}
+
+fn count(server: &TestServer, tessellation: &str) -> Result<u64> {
+    Ok(server.request(Method::GET, &format!("/{tessellation}/count"), None, &[])?.body["count"].as_u64().unwrap_or(0))
+}
+
+/// The 3.2 demonstration, against a simulated HubSpot and Slack: preview, a quiet backfill,
+/// then one notification for a new matching contact while a changed email updates the
+/// same document.
+#[test]
+fn hubspot_contacts_backfill_quietly_and_new_contacts_notify_once() -> Result<()> {
+    let slack = Slack::start()?;
+    let hub = SimulatedHubSpot::start("pat-test-token")?;
+    let server = TestServer::start_with(TestOptions {
+        extra_toml: format!("\n[integrations]\nslack_hosts = [\"127.0.0.1\"]\nprivate_networks = true\nhubspot_api = \"{}\"\n", hub.base),
+        network_toml: "public_url = \"https://db.example\"".into(),
+        ..Default::default()
+    })?;
+    let user_id = |login: &str, roles: Value| -> Result<String> {
+        let key = server.user_with_roles(login, roles)?;
+        Ok(server.request_as(Some(&key), Method::GET, "/auth/me", None, &[])?.body["user_id"].as_str().unwrap_or_default().to_string())
+    };
+    let importer = user_id("hubspot-importer", json!([{"name":"writer","tessellations":["crm_contacts"]}]))?;
+    let notifier = user_id("slack-notifier", json!([{"name":"reader","tessellations":["crm_contacts"]}]))?;
+    for (i, lifecycle) in ["customer", "lead", "customer"].iter().enumerate() {
+        hub.put(&format!("20{i}"), json!({ "email": format!("c{i}@x"), "company": format!("Co {i}"), "lifecyclestage": lifecycle, "phone": "not-imported" }));
+    }
+    let connection = json!({
+        "id":"hub", "name":"HubSpot", "provider":"hubspot", "account_id":"portal-1", "owner":importer, "principal_user_id":importer,
+        "credential":"pat-test-token", "destination_tessellations":["crm_contacts"], "enabled":true
+    });
+    assert_eq!(server.request(Method::POST, "/integrations/connections", Some(&connection), &[])?.status, 200);
+    let job = json!({
+        "id":"contacts", "name":"Contacts", "source_connection_id":"hub", "fields":["email","company","lifecyclestage"],
+        "destination_tessellation":"crm_contacts", "schedule":"@daily", "reconcile_hours":0, "enabled":true
+    });
+    let saved = server.request(Method::POST, "/integrations/imports", Some(&job), &[])?;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+
+    // The preview shows exactly what would be imported, and writes nothing.
+    let preview = server.request(Method::POST, "/integrations/imports/contacts/preview", None, &[])?;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert_eq!(preview.body["documents"][0]["fields"], json!({"company":"Co 0","email":"c0@x","lifecyclestage":"customer"}), "{}", preview.body);
+    assert!(!preview.body.to_string().contains("not-imported"));
+
+    // The backfill copies every contact and notifies nobody (the rule exists already).
+    let slack_connection = json!({
+        "id":"slack", "name":"Slack", "provider":"slack", "account_id":"workspace", "owner":notifier, "principal_user_id":notifier,
+        "credential":slack.webhook("sales-secret"), "allowed_destinations":["sales"], "enabled":true
+    });
+    assert_eq!(server.request(Method::POST, "/integrations/connections", Some(&slack_connection), &[])?.status, 200);
+    let rule = json!({
+        "id":"new-customers", "name":"New customer", "connection_id":"slack", "event":"document.created",
+        "tessellations":["crm_contacts"], "filter":{"lifecyclestage":"customer"}, "fields":["company"],
+        "destination":"sales", "link":true, "enabled":true
+    });
+    assert_eq!(server.request(Method::POST, "/integrations/rules", Some(&rule), &[])?.status, 200);
+    server.request(Method::POST, "/integrations/imports/contacts/run", None, &[])?;
+    let status = import_settled(&server, None)?;
+    assert_eq!((status["backfill_done"].as_bool(), status["last_counts"]["created"].as_u64()), (Some(true), Some(3)), "{status}");
+    assert_eq!(count(&server, "crm_contacts")?, 3);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(slack.count(), 0, "a backfill is quiet");
+
+    // A new customer, and a changed email: one notification, the same document updated.
+    hub.put("203", json!({ "email": "new@x", "company": "Newco", "lifecyclestage": "customer" }));
+    hub.put("200", json!({ "email": "changed@x", "company": "Co 0", "lifecyclestage": "customer" }));
+    let before = status["last_run"].clone();
+    server.request(Method::POST, "/integrations/imports/contacts/run", None, &[])?;
+    let status = import_settled(&server, Some(&before))?;
+    assert_eq!((status["last_counts"]["created"].as_u64(), status["last_counts"]["updated"].as_u64()), (Some(1), Some(1)), "{status}");
+    assert!(status["lag_ms"].as_u64().is_some() && status["last_success"].as_i64().is_some(), "{status}");
+    assert_eq!(count(&server, "crm_contacts")?, 4);
+    let changed = server.request(Method::POST, "/crm_contacts/_query", Some(&json!({ "filter": { "email": "changed@x" } })), &[])?.body;
+    assert_eq!(changed["documents"].as_array().map(Vec::len), Some(1), "{changed}");
+    assert_eq!(changed["documents"][0]["import"]["id"], "200");
+    wait_until("the notification", || Ok(slack.count() == 1))?;
+    let text = slack.message(0)["text"].as_str().unwrap_or_default().to_string();
+    assert!(text.starts_with("*New customer*\n*company*: Newco\n<https://db.example/ui/documents?tessellation=crm_contacts&id="), "{text}");
+
+    // Run again: nothing new, nothing sent.
+    let before = status["last_run"].clone();
+    server.request(Method::POST, "/integrations/imports/contacts/run", None, &[])?;
+    let status = import_settled(&server, Some(&before))?;
+    assert_eq!((status["last_counts"]["created"].as_u64(), status["last_counts"]["updated"].as_u64()), (Some(0), Some(0)), "{status}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((count(&server, "crm_contacts")?, slack.count()), (4, 1));
+    let audit = server.request(Method::GET, "/audit", None, &[])?.body.to_string();
+    assert!(audit.contains("integration.import.run") && !audit.contains("pat-test-token"));
+    assert!(hub.requests().iter().all(|r| r.contains("/crm/v3/objects/contacts")), "the pinned API version");
+    Ok(())
+}
+
+/// Imports from a real HubSpot account. Opt-in: set HEXDB_TEST_HUBSPOT_TOKEN to a private
+/// app token with only crm.objects.contacts.read, for a test account. The evidence
+/// printed is counts and codes, never contacts or the token.
+#[test]
+fn a_real_hubspot_account_imports_when_configured() -> Result<()> {
+    let Ok(token) = std::env::var("HEXDB_TEST_HUBSPOT_TOKEN") else { return Ok(()) };
+    let server = TestServer::start()?;
+    let key = server.user_with_roles("hubspot-smoke", json!([{"name":"writer","tessellations":["hubspot_smoke"]}]))?;
+    let id = server.request_as(Some(&key), Method::GET, "/auth/me", None, &[])?.body["user_id"].as_str().unwrap_or_default().to_string();
+    let connection = json!({
+        "id":"hub", "name":"HubSpot smoke test", "provider":"hubspot", "account_id":"test-account", "owner":id, "principal_user_id":id,
+        "credential":token, "destination_tessellations":["hubspot_smoke"], "enabled":true
+    });
+    anyhow::ensure!(server.request(Method::POST, "/integrations/connections", Some(&connection), &[])?.status == 200, "the connection was refused");
+    let job = json!({
+        "id":"contacts", "name":"Contacts", "source_connection_id":"hub", "fields":["email","firstname"],
+        "destination_tessellation":"hubspot_smoke", "schedule":"@daily", "reconcile_hours":0, "enabled":true
+    });
+    assert_eq!(server.request(Method::POST, "/integrations/imports", Some(&job), &[])?.status, 200);
+    let preview = server.request(Method::POST, "/integrations/imports/contacts/preview", None, &[])?;
+    println!("evidence: preview status={} documents={}", preview.status, preview.body["documents"].as_array().map_or(0, Vec::len));
+    server.request(Method::POST, "/integrations/imports/contacts/run", None, &[])?;
+    let status = import_settled(&server, None)?;
+    println!("evidence: counts={} last_error={} rejected={}", status["last_counts"], status["last_error"], status["rejected"].as_array().map_or(0, Vec::len));
+    assert!(status["last_error"].is_null());
     Ok(())
 }

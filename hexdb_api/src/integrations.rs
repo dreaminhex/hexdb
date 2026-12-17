@@ -136,6 +136,33 @@ pub async fn delete_import(Path(id): Path<String>, State(engine): Engine, Auth(p
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
+/// The first contacts as the job would import them, masked as the caller may read them.
+pub async fn preview_import(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    require_manage(&principal)?;
+    Ok(Json(engine.preview_import(&id, &principal).await?).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RunImport {
+    #[serde(default)]
+    reconcile: bool,
+}
+
+/// Run an import now (with `reconcile`, a full reconciliation).
+pub async fn run_import(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth, body: Option<Json<RunImport>>) -> ApiResult {
+    require_manage(&principal)?;
+    let reconcile = body.map(|Json(b)| b.reconcile).unwrap_or(false);
+    engine.request_import_run(&id, reconcile, &principal).await?;
+    Ok(Json(engine.import_status(&id, &principal).await?).into_response())
+}
+
+/// An import's checkpoint, last run, lag and rejected records.
+pub async fn import_status(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    require_manage(&principal)?;
+    Ok(Json(engine.import_status(&id, &principal).await?).into_response())
+}
+
 /// The delivery endpoints name the partition whose deliveries they act on: those are
 /// kept by its own hexes, and requests for them are forwarded there.
 fn partition_here(engine: &hexdb_core::HexDBEngine, partition: u32) -> Result<(), ApiError> {

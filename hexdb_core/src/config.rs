@@ -292,6 +292,9 @@ pub struct IntegrationsConfig {
     /// on the same network (a relay, or a test). Off: https and public addresses only.
     #[serde(default)]
     pub private_networks: bool,
+    /// HubSpot's API, for imports. Change it only for a relay or a test.
+    #[serde(default = "default_hubspot_api")]
+    pub hubspot_api: String,
 }
 
 impl Default for IntegrationsConfig {
@@ -302,8 +305,13 @@ impl Default for IntegrationsConfig {
             concurrency: default_integration_concurrency(),
             slack_hosts: default_slack_hosts(),
             private_networks: false,
+            hubspot_api: default_hubspot_api(),
         }
     }
+}
+
+fn default_hubspot_api() -> String {
+    "https://api.hubapi.com".into()
 }
 
 fn default_slack_hosts() -> Vec<String> {

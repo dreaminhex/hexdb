@@ -122,6 +122,10 @@ fn routed_partition(engine: &HexDBEngine, method: &Method, path: &str) -> Option
     if first == "integrations" && segments.get(1) == Some(&"delivery") {
         return segments.get(2).and_then(|p| p.parse::<u32>().ok());
     }
+    // Imports run on partition 0's Overseer, which keeps their checkpoints: their status too.
+    if first == "integrations" && segments.get(1) == Some(&"imports") && segments.len() == 4 {
+        return Some(0);
+    }
     // A submission's requests (reads too: its content streams from there) run in the
     // partition of its slice, which is its file's; the rules are partition 0's; the list
     // is every partition's (`fan_out_read`).

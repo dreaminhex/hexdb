@@ -1891,8 +1891,8 @@ Other kinds of function receive the values their declared parameters name; for e
 ### Integration connections (in development)
 
 The `/integrations` API stores connections, notification rules and import jobs,
-and delivers rule notifications durably. Slack notifications work; the HubSpot
-import is not finished yet.
+delivers rule notifications to Slack durably, and imports HubSpot contacts on a
+schedule.
 
 Administrators create and modify connections at `/integrations/connections`,
 rules at `/integrations/rules`, and import jobs at `/integrations/imports`.
@@ -1940,6 +1940,75 @@ says what an operator can do:
 
 The webhook URL and field values never appear in attempts, the audit log or
 HexDB's logs; attempts keep only the outcome and its code.
+
+**HubSpot contact imports.** An import job copies the approved properties of a
+HubSpot account's contacts into one tessellation, on its `schedule` (a cron
+expression), one way. Set up:
+
+1. In HubSpot, create a private app (Development > Private apps, or a service
+   key) with only the `crm.objects.contacts.read` scope, and copy its access token.
+2. Create a HexDB user for the import, with write access to the destination
+   tessellation only (not an administrator). Its row filters and field masks
+   apply to every write.
+3. Create a connection: `"provider": "hubspot"`, `account_id` naming the HubSpot
+   account, the user as `principal_user_id`, the token as `credential`, and the
+   destination in `destination_tessellations`.
+4. Create the job at `/integrations/imports`:
+
+```json
+{ "id": "contacts", "name": "Contacts", "source_connection_id": "hubspot",
+  "fields": ["email", "company", "lifecyclestage"], "rename": { "email": "contact_email" },
+  "destination_tessellation": "crm_contacts", "schedule": "0 * * * *",
+  "reconcile_hours": 24, "enabled": true }
+```
+
+`fields` are HubSpot property names; each is written to the document field of the
+same name, or the one `rename` gives. `POST /integrations/imports/{id}/preview`
+shows the first five contacts as they would be imported (masked as the caller may
+read them) and writes nothing.
+
+How it runs, on partition 0's Overseer (another Overseer resumes it after a
+failover):
+
+- *Identity.* Each contact's document ID comes from the HubSpot account, the
+  object type and the contact's ID, so a replayed page, a changed email or another
+  worker updates the same document, and the same contact ID in two accounts is two
+  documents. Each document has an `import` field saying where it came from (the
+  account, the contact's ID, when HubSpot last changed it), which run and origin
+  wrote it, and its state. HexDB signs it with the lattice keys; a document whose
+  `import` field isn't HexDB's own is overwritten with HubSpot's values.
+- *Runs.* The first run is a backfill of every contact. Later runs read contacts
+  changed since the last one (going back five minutes for HubSpot's search index).
+  Every `reconcile_hours` (0: never) a run reads every contact again, then the
+  archived ones. `POST /integrations/imports/{id}/run` starts a run now;
+  `{"reconcile": true}` makes it a reconciliation.
+- *Versions.* A contact is written only if HubSpot changed it after the document's
+  version: an older one is skipped as stale, the same one changes nothing, so
+  reading a page again adds no versions. Two different values with the same
+  timestamp settle on the same one everywhere.
+- *Notifications.* Backfilled and reconciled documents don't count as new for
+  notification rules, and an update never does: only a contact created in HubSpot
+  after the backfill notifies.
+- *Checkpoints.* The run's place is saved with the lattice after each page's
+  writes are durable. A run interrupted by a restart, a throttled API (it waits as
+  long as HubSpot's `Retry-After` says) or a rejected token continues from the
+  last page once it can.
+- *Rejected records.* A contact the import user can't write (outside its rows, a
+  field it may not change) is recorded by HubSpot ID and reason, without its
+  values, and the run moves on. The next reconciliation tries it again.
+- *Archives and merges.* An archived contact keeps its document, with
+  `import.state` set to `archived`. A contact merged into another is marked
+  `merged`, with `merged_into`. A contact that's absent from a scan without either
+  is left as it was: HubSpot gives no evidence that it's gone, so the last known
+  record stays.
+
+`GET /integrations/imports/{id}/status` shows the run in progress, the last run's
+counts (created, updated, unchanged, stale, rejected, archived, merged), the last
+success, the sync lag (`lag_ms`: how far behind HubSpot the copy may be), the
+last error with what to do about it (`credential_rejected`: rotate the token;
+`missing_scope`: add the scope; `throttled`: it waits), and up to 100 rejected
+records. The import reads HubSpot's CRM API version 3
+(`/crm/v3/objects/contacts`), with the same outgoing-address checks as webhooks.
 
 **How delivery works.**
 
@@ -1997,7 +2066,8 @@ max_backlog = 100000   # unfinished deliveries per partition before capture stop
 retention_days = 30    # how long finished deliveries are kept
 concurrency = 4        # sends in flight per hex (one at a time per connection)
 slack_hosts = ["hooks.slack.com"]  # hosts a Slack webhook may be on
-private_networks = false  # true lets webhooks use http and private addresses (a relay on your network)
+hubspot_api = "https://api.hubapi.com"  # HubSpot's API (change only for a relay)
+private_networks = false  # true lets webhooks and the HubSpot API use http and private addresses (a relay)
 ```
 
 Plugins extend HexDB without changing it. Each is a folder with a `plugin.toml` manifest, listed in the registry (`plugins.registry`, default `plugins.json` next to the config file):
