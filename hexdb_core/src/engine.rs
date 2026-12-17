@@ -310,6 +310,8 @@ pub struct HexDBEngine {
     pub(crate) integration_dispatch: tokio::sync::Notify,
     /// Wakes the import worker (a run asked for now).
     pub(crate) integration_imports: tokio::sync::Notify,
+    /// Unfinished deliveries' states, for the status (rebuilt with the schedule).
+    pub(crate) integration_states: std::sync::Mutex<HashMap<Ulid, crate::integrations::DeliveryState>>,
     pub(crate) integration_rescan: std::sync::atomic::AtomicBool,
     pub(crate) integration_schedule: std::sync::Mutex<HashMap<Ulid, i64>>,
     pub(crate) integration_sending: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -670,6 +672,7 @@ impl HexDBEngine {
             integration_captured: tokio::sync::Notify::new(),
             integration_dispatch: tokio::sync::Notify::new(),
             integration_imports: tokio::sync::Notify::new(),
+            integration_states: Default::default(),
             integration_rescan: Default::default(),
             integration_schedule: Default::default(),
             integration_sending: Default::default(),

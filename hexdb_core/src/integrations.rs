@@ -47,6 +47,7 @@ use std::time::Duration;
 
 pub mod hubspot;
 pub mod imports;
+mod manage;
 pub mod slack;
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -722,6 +723,9 @@ pub struct DeliveryStatus {
     pub capturing: Vec<CaptureSummary>,
     pub activated_seq: u64,
     pub adapters: Vec<String>,
+    /// Unfinished deliveries by state (pending, retry, sending, paused, outcome_unknown,
+    /// dead_letter), as this Overseer last counted them.
+    pub by_state: BTreeMap<String, usize>,
 }
 
 #[derive(Serialize)]
@@ -827,6 +831,11 @@ impl HexDBEngine {
         if principal.is_admin() {
             bail!(EngineError::Forbidden("An integration principal must not be an administrator.".into()));
         }
+        Self::open_integration_credential(self, stored)
+    }
+
+    /// A stored connection's credential, paused or not: for an operator's connection test.
+    fn open_integration_credential(&self, stored: StoredConnection) -> Result<crate::lattice_config::Secret> {
         let sealed = stored.sealed_credential.ok_or_else(|| invalid("Integration credential is missing."))?;
         let bytes = STANDARD.decode(sealed).map_err(|_| invalid("Integration credential is unreadable."))?;
         let aad = format!("hexdb-integration-credential:{}", stored.connection.checkpoint_namespace);
@@ -1151,7 +1160,7 @@ impl HexDBEngine {
         }
         let rules: HashMap<String, NotificationRule> = self.list_notification_rules().await?.into_iter().map(|r| (r.id.clone(), r)).collect();
         let now = now_ms();
-        let (mut puts, mut deletes, mut scheduled) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut puts, mut deletes, mut scheduled, mut states) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for doc in &page.documents {
             // Bounded commits however many rules watch a tessellation.
             if puts.len() >= 5 * PAGE {
@@ -1177,11 +1186,13 @@ impl HexDBEngine {
                 if matches!(intent.state, DeliveryState::Pending) {
                     scheduled.push((id, intent.next_attempt_ms));
                 }
+                states.push((id, intent.state));
                 puts.push(stored_document(DELIVERY_INTENTS_TESSELLATION, id, &intent)?);
             }
         }
         let taken = deletes.len();
         self.commit_system(puts, deletes).await?;
+        self.integration_states.lock().unwrap().extend(states);
         if !scheduled.is_empty() {
             self.integration_schedule.lock().unwrap().extend(scheduled);
             self.integration_dispatch.notify_one();
@@ -1478,7 +1489,7 @@ impl HexDBEngine {
 
     /// Rebuild the worker's schedule of sendable intents from storage.
     async fn rescan_integration_schedule(&self) -> Result<()> {
-        let mut schedule = HashMap::new();
+        let (mut schedule, mut states) = (HashMap::new(), HashMap::new());
         if self.tessellation_exists(DELIVERY_INTENTS_TESSELLATION) {
             let mut after = None;
             loop {
@@ -1488,6 +1499,7 @@ impl HexDBEngine {
                     if matches!(intent.state, DeliveryState::Pending | DeliveryState::Retry | DeliveryState::Sending) {
                         schedule.insert(doc.id, intent.next_attempt_ms);
                     }
+                    states.insert(doc.id, intent.state);
                 }
                 match page.next {
                     Some(next) => after = Some(next),
@@ -1496,6 +1508,7 @@ impl HexDBEngine {
             }
         }
         *self.integration_schedule.lock().unwrap() = schedule;
+        *self.integration_states.lock().unwrap() = states;
         Ok(())
     }
 
@@ -1752,6 +1765,11 @@ impl HexDBEngine {
             puts.push(stored_document(DELIVERY_INTENTS_TESSELLATION, id, intent)?);
         }
         self.commit_system(puts, deletes).await?;
+        if intent.state.finished() {
+            self.integration_states.lock().unwrap().remove(&id);
+        } else {
+            self.integration_states.lock().unwrap().insert(id, intent.state);
+        }
         if matches!(intent.state, DeliveryState::Pending | DeliveryState::Retry | DeliveryState::Sending) {
             self.reschedule(id, intent.next_attempt_ms);
         } else {
@@ -1855,6 +1873,14 @@ impl HexDBEngine {
             capturing,
             activated_seq,
             adapters,
+            by_state: {
+                let mut counts = BTreeMap::new();
+                for state in self.integration_states.lock().unwrap().values() {
+                    let name = serde_json::to_value(state).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                    *counts.entry(name).or_insert(0) += 1;
+                }
+                counts
+            },
         })
     }
 

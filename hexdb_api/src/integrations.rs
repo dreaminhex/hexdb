@@ -136,6 +136,31 @@ pub async fn delete_import(Path(id): Path<String>, State(engine): Engine, Auth(p
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
+/// Call the provider once with the connection's credential (works while paused).
+pub async fn test_connection(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    require_manage(&principal)?;
+    Ok(Json(engine.test_integration_connection(&id, &principal).await?).into_response())
+}
+
+/// What the connection's user may do where the connection reads and writes.
+pub async fn connection_grants(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    require_manage(&principal)?;
+    Ok(Json(engine.integration_connection_grants(&id, &principal).await?).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewRule {
+    document_id: String,
+}
+
+/// The exact Slack message a document would produce under the rule now.
+pub async fn preview_rule(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth, body: Result<Json<PreviewRule>, JsonRejection>) -> ApiResult {
+    require_manage(&principal)?;
+    let request = input(body)?;
+    Ok(Json(engine.preview_integration_rule(&id, &request.document_id, &principal).await?).into_response())
+}
+
 /// The first contacts as the job would import them, masked as the caller may read them.
 pub async fn preview_import(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     require_manage(&principal)?;

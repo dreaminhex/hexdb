@@ -2058,7 +2058,41 @@ passing the request on):
 | `POST /integrations/delivery/{partition}/reconcile` | Administrators: `{"action":"release_hold","restored":"resume"}` (or `"mark_unknown"`), or `{"action":"resume_capture"}`, each with `"confirm":true` |
 
 Every pause, replay, discard and reconcile is written to the audit log. A
-partition is not removed while it still has unfinished deliveries.
+partition is not removed while it still has unfinished deliveries. The status
+includes `by_state`, the number of unfinished deliveries in each state.
+
+Connections and rules can also be checked before anything is sent:
+
+| Request | What it does |
+|---|---|
+| `POST /integrations/connections/{id}/test` | Slack: posts a test message to the webhook. HubSpot: reads one contact. Answers `{"ok", "code", "recovery"}` and is audited; works on a paused connection |
+| `GET /integrations/connections/{id}/grants` | The connection user, whether it is usable, its allowed destinations, and for each tessellation it reads or writes: read and write permission, whether a row filter applies, whether any field is hidden or masked |
+| `POST /integrations/rules/{id}/preview` | With `{"document_id"}`: the exact Slack message that document would send now, decided as the connection user, or why none (`no_match`, `paused`, `refused` with a code). Nothing is sent. The caller must be able to read the document and every field the rule sends |
+
+None of these responses include a credential or webhook URL.
+
+#### Admin > Integrations
+
+Users with the `integrations` permission see Integrations under System in the
+admin UI. It has four tabs:
+
+- *Deliveries.* Choose a partition and see the counts by state (queued,
+  retrying, sending, paused, outcome unknown, dead letters), any restore hold
+  or capture stop with its reconcile actions (administrators), and each
+  delivery with what to do about it. Pause, replay and discard work as above.
+  Replaying an `outcome_unknown` delivery asks for confirmation, because the
+  message may be posted twice.
+- *Connections.* Test a connection, view its effective grants, and pause or
+  resume it. Pausing stops new calls to the provider: queued deliveries and
+  imports wait, and a send already in flight finishes and records its outcome.
+  Administrators create connections, edit them, reconnect them with a new
+  credential, and delete them. The credential field is write-only.
+- *Slack rules.* Preview the message for a document ID. Administrators create,
+  pause, resume, edit and delete rules.
+- *HubSpot imports.* For each job: last success, lag, next run, the counts from
+  the last run, the last error with what to do, and rejected contacts. Preview
+  the first contacts, run the job now, or start a reconciliation.
+  Administrators create and delete jobs.
 
 ```toml
 [integrations]

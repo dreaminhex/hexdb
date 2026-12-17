@@ -139,6 +139,25 @@ fn connection_management_is_isolated_redacted_and_survives_restart() -> Result<(
     assert_eq!(server.request(Method::GET, "/integrations/delivery/1", None, &[])?.status, 421, "another partition's deliveries");
     assert_eq!(server.request_as(Some(&reader), Method::GET, "/integrations/delivery/0", None, &[])?.status, 403);
     assert_eq!(server.request_as(Some(&operator), Method::POST, &format!("/integrations/delivery/0/{id}/attempt"), Some(&json!({"outcome":"delivered"})), &[])?.status, 404);
+    assert_eq!(page.body["status"]["by_state"], json!({}), "nothing unfinished: {}", page.body);
+
+    // The admin view: the exact outbound message, decided as the connection user, sent
+    // nowhere. Someone who can't read the document can't preview it.
+    let preview_path = "/integrations/rules/new-leads/preview";
+    let preview = server.request(Method::POST, preview_path, Some(&json!({"document_id":document_id})), &[])?;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert_eq!((preview.body["decision"].as_str(), preview.body["message"]["text"].as_str()), (Some("send"), Some(text.as_str())), "{}", preview.body);
+    assert_eq!(slack.count(), 1, "a preview sends nothing");
+    assert_eq!(server.request_as(Some(&operator), Method::POST, preview_path, Some(&json!({"document_id":document_id})), &[])?.status, 404);
+    assert_eq!(server.request_as(Some(&reader), Method::POST, preview_path, Some(&json!({"document_id":document_id})), &[])?.status, 403);
+    // The connection user, the destinations and its grants, without the credential.
+    let grants = server.request_as(Some(&operator), Method::GET, "/integrations/connections/connection-0/grants", None, &[])?;
+    assert_eq!(grants.status, 200, "{}", grants.body);
+    assert_eq!((grants.body["principal"]["login"].as_str(), grants.body["available"].as_bool()), (Some("source-0"), Some(true)), "{}", grants.body);
+    let crm0 = grants.body["tessellations"].as_array().unwrap().iter().find(|t| t["tessellation"] == "crm0").cloned().unwrap_or_default();
+    assert_eq!((crm0["read"].as_bool(), crm0["write"].as_bool()), (Some(true), Some(true)), "{}", grants.body);
+    assert!(!grants.body.to_string().contains("channel-0-secret"));
+    assert_eq!(server.request_as(Some(&reader), Method::GET, "/integrations/connections/connection-0/grants", None, &[])?.status, 403);
 
     // An update, a rolled-back insert and a non-match post nothing.
     let res = server.request(Method::PATCH, &format!("/crm0/{document_id}"), Some(&json!({"company":"Changed Co"})), &[])?;
@@ -208,7 +227,18 @@ fn connection_management_is_isolated_redacted_and_survives_restart() -> Result<(
     assert_eq!(server.request(Method::POST, "/integrations/delivery/0/reconcile", Some(&release), &[])?.status, 409);
     assert_eq!(server.request(Method::POST, "/integrations/delivery/0/reconcile", Some(&json!({"action":"resume_capture","confirm":true})), &[])?.status, 409);
     assert_eq!(slack.count(), sent);
+
+    // Testing a connection posts one test message and audits it; a reader may not.
+    assert_eq!(server.request_as(Some(&reader), Method::POST, "/integrations/connections/connection-0/test", None, &[])?.status, 403);
+    let tested = server.request_as(Some(&operator), Method::POST, "/integrations/connections/connection-0/test", None, &[])?;
+    assert_eq!((tested.status.as_u16(), tested.body["ok"].as_bool()), (200, Some(true)), "{}", tested.body);
+    assert_eq!(slack.count(), sent + 1);
+    slack.then(&[Reply::Archived]);
+    let failed = server.request_as(Some(&operator), Method::POST, "/integrations/connections/connection-0/test", None, &[])?;
+    assert_eq!((failed.body["ok"].as_bool(), failed.body["code"].as_str()), (Some(false), Some("channel_is_archived")), "{}", failed.body);
+    assert!(!format!("{}{}", tested.body, failed.body).contains("channel-0-secret"));
     let audit = server.request(Method::GET, "/audit", None, &[])?.body.to_string();
+    assert!(audit.contains("integration.connection.test"));
     assert!(audit.contains("integration.delivery.replay") && audit.contains("integration.delivery.state"));
     assert!(audit.contains(r#""may_duplicate":true"#) || audit.contains(r#"\"may_duplicate\":true"#), "the audit records a replay that may duplicate");
     for hidden in ["Lead", "Interrupted Co", "channel-0-secret"] {
