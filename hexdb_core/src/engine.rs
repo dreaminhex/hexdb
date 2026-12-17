@@ -299,6 +299,27 @@ pub struct HexDBEngine {
     inflight: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Serializes user-management writes (e.g. so two users can't claim one login).
     pub(crate) users_lock: Mutex<()>,
+    /// Serializes integration configuration changes and their reference checks.
+    pub(crate) integrations_lock: Mutex<()>,
+    /// Integration delivery (see `crate::integrations`): what commits capture, the worker's
+    /// wake-ups and schedule, the adapters, and sends under way.
+    pub(crate) integration_capture: std::sync::RwLock<Arc<crate::integrations::CaptureIndex>>,
+    pub(crate) integration_refresh_pending: std::sync::atomic::AtomicBool,
+    pub(crate) integration_missed: AtomicU64,
+    pub(crate) integration_captured: tokio::sync::Notify,
+    pub(crate) integration_dispatch: tokio::sync::Notify,
+    /// Wakes the import worker (a run asked for now).
+    pub(crate) integration_imports: tokio::sync::Notify,
+    /// Unfinished deliveries' states, for the status (rebuilt with the schedule).
+    pub(crate) integration_states: std::sync::Mutex<HashMap<Ulid, crate::integrations::DeliveryState>>,
+    pub(crate) integration_rescan: std::sync::atomic::AtomicBool,
+    pub(crate) integration_schedule: std::sync::Mutex<HashMap<Ulid, i64>>,
+    pub(crate) integration_sending: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Connection -> when it may send again (the provider asked it to wait).
+    pub(crate) integration_paced: std::sync::Mutex<HashMap<String, i64>>,
+    pub(crate) integration_adapters: std::sync::RwLock<HashMap<String, Arc<dyn crate::integrations::DeliveryAdapter>>>,
+    pub(crate) integration_fresh: std::sync::Mutex<Option<std::time::Instant>>,
+    pub(crate) integration_sends: tokio::sync::Semaphore,
     /// Schema migrations in progress (or finished), per tessellation.
     pub(crate) schema_jobs: std::sync::Mutex<HashMap<String, schemas::MigrationStatus>>,
     /// Running stream sources and destinations (see `crate::streams`).
@@ -422,8 +443,15 @@ mod review_regressions;
 /// engine and the directory (delete it when done).
 #[cfg(test)]
 pub(crate) async fn test_engine() -> (HexDBEngine, PathBuf) {
+    test_engine_with(|_| {}).await
+}
+
+/// A test engine with some of its configuration changed.
+#[cfg(test)]
+pub(crate) async fn test_engine_with(change: impl FnOnce(&mut HexConfig)) -> (HexDBEngine, PathBuf) {
     let dir = std::env::temp_dir().join(format!("hexdb-engine-test-{}", Ulid::generate()));
     let mut config = HexConfig::default();
+    change(&mut config);
     config.storage.path = dir.join("data").to_string_lossy().into_owned();
     config.storage.encryption_key = "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into();
     let keys = Arc::new(crate::crypt::KeyRing::new(&[7u8; 32], &[]));
@@ -606,6 +634,10 @@ impl HexDBEngine {
         let lattice_keys = crate::network::lattice_auth::LatticeKeys::with_previous(&config.lattice_keys()?);
         let live_settings = crate::settings::LiveSettings::from_config(&config);
         let prepare_timeout = std::time::Duration::from_millis(config.partitioning.prepare_timeout_ms.max(100));
+        let integration_concurrency = config.integrations.concurrency.clamp(1, 64);
+        // Providers' adapters; tests replace them with simulated ones.
+        let slack: Arc<dyn crate::integrations::DeliveryAdapter> = Arc::new(crate::integrations::slack::SlackAdapter::new(&config.integrations));
+        let integration_adapters = HashMap::from([("slack".to_string(), slack)]);
         let engine = HexDBEngine {
             id: identity.id,
             name: identity.name,
@@ -635,6 +667,21 @@ impl HexDBEngine {
             flush_threshold: ram_budget / 4,
             inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
             users_lock: Mutex::new(()),
+            integrations_lock: Mutex::new(()),
+            integration_capture: Default::default(),
+            integration_refresh_pending: Default::default(),
+            integration_missed: AtomicU64::new(0),
+            integration_captured: tokio::sync::Notify::new(),
+            integration_dispatch: tokio::sync::Notify::new(),
+            integration_imports: tokio::sync::Notify::new(),
+            integration_states: Default::default(),
+            integration_rescan: Default::default(),
+            integration_schedule: Default::default(),
+            integration_sending: Default::default(),
+            integration_paced: Default::default(),
+            integration_adapters: std::sync::RwLock::new(integration_adapters),
+            integration_fresh: Default::default(),
+            integration_sends: tokio::sync::Semaphore::new(integration_concurrency),
             upsert_lock: Mutex::new(()),
             query_stats: Default::default(),
             stream_tasks: Default::default(),
@@ -703,6 +750,7 @@ impl HexDBEngine {
         // The configuration first: vector indexes need the embedding model.
         engine.refresh_lattice_config().await;
         engine.refresh_partition_map().await;
+        engine.refresh_integration_capture().await;
         engine.rebuild_indexes().await?;
         engine.load_metrics_history();
         engine.refresh_disk_usage().await;

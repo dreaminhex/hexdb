@@ -288,6 +288,24 @@ pub(crate) fn valid_name(name: &str) -> bool {
 }
 
 impl HexDBEngine {
+    /// Whether this data was restored or cloned and hasn't recorded its delivery hold yet
+    /// (see `crate::integrations`): the first start records it, then clears this mark.
+    pub fn is_outbound_dispatch_held(&self) -> bool {
+        self.catalog.lock().unwrap().outbound_dispatch_held
+    }
+
+    /// Clear the restored copy's mark once its delivery hold is in its data.
+    pub(crate) fn clear_outbound_dispatch_hold(&self) -> Result<()> {
+        let mut catalog = self.catalog.lock().unwrap();
+        if catalog.outbound_dispatch_held {
+            let mut updated = catalog.clone();
+            updated.outbound_dispatch_held = false;
+            self.save_catalog(&updated)?;
+            *catalog = updated;
+        }
+        Ok(())
+    }
+
     /// The folder backups are written to.
     pub fn backup_dir(&self) -> PathBuf {
         self.config.backup_dir()
@@ -398,6 +416,7 @@ impl HexDBEngine {
         // The copying runs on the blocking pool; compaction stays held off.
         let (_compaction, tables) = self.sst.hold_tables().await;
         catalog.history_id = ulid::Ulid::generate().to_string();
+        catalog.outbound_dispatch_held = true;
         let job = CopyJob {
             catalog,
             keys: self.keys.clone(),

@@ -8,9 +8,9 @@ For security updates, install the [latest published patch](https://github.com/dr
 
 | Release line | Security support |
 | --- | --- |
-| 3.1.x | All security fixes |
-| 3.0.x | Critical fixes only until 3.2.0 is released |
-| 2.x and earlier | No longer supported |
+| 3.2.x | All security fixes |
+| 3.1.x | Critical fixes only until 3.3.0 is released |
+| 3.0.x and earlier | No longer supported |
 
 This covers the server, `hexdb` CLI, admin UI, full and slim container images, Helm chart, installers, packages and drivers (JavaScript, Python, .NET, Entity Framework Core, ODBC and JDBC). We support the latest version of HexDB for VS Code.
 
@@ -117,6 +117,7 @@ These are selected security and data integrity changes. See [release notes](http
 
 | Version | What changed |
 | --- | --- |
+| [3.2.0](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.2.0_release_notes.md) | Integrations run as a named non-administrator connection user whose current permissions, row filters and field masks are checked before every send. A masked or hidden field is never sent. Credentials are sealed and write-only. Slack webhooks must be on an allowed host, outbound calls use the egress checks without redirects, and restored lattices hold delivery until an administrator reconciles it. |
 | 3.1.7 | Extended the release check from fixable Critical findings to all High and Critical findings. All publication channels now wait for the same four image scans. |
 | [3.1.6](https://github.com/dreaminhex/hexdb/pull/102) | Limited ODBC parameter reads and partition map inputs, simplified Node.js connection URI parsing, escaped identifiers in VS Code and the Google Drive plugin, and added null checks in the Windows sandbox. |
 | [3.1.5](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.1.5_release_notes.md) | All 16 findings in Artifact Hub's 3.1.4 report traced to Node.js 24. The full image moves to Node.js 26 LTS (26.15.0 or later on 26.x). Test custom JavaScript and TypeScript functions and plugins before rollout. |

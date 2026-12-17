@@ -59,6 +59,10 @@ pub struct HexConfig {
     #[serde(default)]
     pub geoip: GeoipConfig,
 
+    /// Integration delivery limits (see `crate::integrations`).
+    #[serde(default)]
+    pub integrations: IntegrationsConfig,
+
     /// The config file this configuration was loaded from, if any.
     #[serde(skip)]
     pub source: Option<PathBuf>,
@@ -267,6 +271,65 @@ impl TlsConfig {
 }
 
 /// Partitioned writes (`[partitioning]`; see `crate::partitioning`). Off by default.
+/// Limits for integration delivery, per partition (see `crate::integrations`).
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationsConfig {
+    /// Captured events plus unfinished deliveries a partition keeps. At the limit it stops
+    /// capturing and reports the gap until an administrator resumes capture.
+    #[serde(default = "default_integration_backlog")]
+    pub max_backlog: usize,
+    /// Days finished deliveries and their attempts are kept.
+    #[serde(default = "default_integration_retention_days")]
+    pub retention_days: u32,
+    /// Connections a partition sends to at once (each connection's messages go one at a time).
+    #[serde(default = "default_integration_concurrency")]
+    pub concurrency: usize,
+    /// Hosts a Slack connection's incoming webhook may be on.
+    #[serde(default = "default_slack_hosts")]
+    pub slack_hosts: Vec<String>,
+    /// Let integration webhooks reach private addresses and plain http, for a receiver
+    /// on the same network (a relay, or a test). Off: https and public addresses only.
+    #[serde(default)]
+    pub private_networks: bool,
+    /// HubSpot's API, for imports. Change it only for a relay or a test.
+    #[serde(default = "default_hubspot_api")]
+    pub hubspot_api: String,
+}
+
+impl Default for IntegrationsConfig {
+    fn default() -> Self {
+        IntegrationsConfig {
+            max_backlog: default_integration_backlog(),
+            retention_days: default_integration_retention_days(),
+            concurrency: default_integration_concurrency(),
+            slack_hosts: default_slack_hosts(),
+            private_networks: false,
+            hubspot_api: default_hubspot_api(),
+        }
+    }
+}
+
+fn default_hubspot_api() -> String {
+    "https://api.hubapi.com".into()
+}
+
+fn default_slack_hosts() -> Vec<String> {
+    vec!["hooks.slack.com".into()]
+}
+
+fn default_integration_backlog() -> usize {
+    100_000
+}
+
+fn default_integration_retention_days() -> u32 {
+    30
+}
+
+fn default_integration_concurrency() -> usize {
+    4
+}
+
 /// In 2.6 a lattice is one partition either way; turned on, forwarded requests carry
 /// the partition map's epoch once every hex runs 2.6 or later.
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -915,6 +978,7 @@ impl Default for HexConfig {
             functions: Default::default(),
             updates: UpdatesConfig::default(),
             geoip: GeoipConfig::default(),
+            integrations: IntegrationsConfig::default(),
             source: None,
         }
     }

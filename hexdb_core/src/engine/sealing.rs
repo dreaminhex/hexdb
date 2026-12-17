@@ -33,16 +33,21 @@ impl HexDBEngine {
     /// The sealed fields of one document: its tessellation's, or for a trash
     /// entry, those of the tessellation it was deleted from, under `document.`.
     pub(crate) fn doc_sealed_paths(&self, doc: &crate::Document) -> Vec<String> {
+        // Captured integration fields are sealed whole, whatever the roles mask.
+        if let Some(field) = crate::integrations::sealed_field(&doc.tessellation) {
+            return vec![field.into()];
+        }
         trash_paths(doc, |tess| self.sealed_paths(tess)).unwrap_or_else(|| self.sealed_paths(&doc.tessellation))
     }
 
     /// Seal the documents a commit writes.
     pub(crate) fn seal_items(&self, items: &mut [BatchItem]) {
-        if self.seal_policy.read().unwrap().is_empty() {
-            return;
-        }
+        let no_policy = self.seal_policy.read().unwrap().is_empty();
         for item in items {
             if let WalOp::Put(doc) = &mut item.op {
+                if no_policy && crate::integrations::sealed_field(&doc.tessellation).is_none() {
+                    continue;
+                }
                 let paths = self.doc_sealed_paths(doc);
                 if !paths.is_empty() {
                     *doc = self.sealer.seal_document(doc, &paths);
@@ -163,9 +168,21 @@ impl HexDBEngine {
         info!("🔒 Sealed fields: {} field(s) in {} tessellation(s); {} document(s) in memory resealed.", sealed, affected.len(), resealed);
     }
 
+    /// A document's newest version as the hex holds it (sealed values stay sealed).
+    #[cfg(test)]
+    pub(crate) async fn held_bytes(&self, key: &DocKey) -> Option<Vec<u8>> {
+        match self.state.lock().await.hex.read(key) {
+            Some(crate::hex::Lookup::Live { bytes, .. }) => Some(bytes.to_vec()),
+            _ => None,
+        }
+    }
+
     /// True if a document read from this tessellation may be kept in the
     /// parsed-document cache (not when it has sealed fields: parsed, they're open).
     pub(crate) fn cacheable(&self, key: &DocKey) -> bool {
+        if crate::integrations::sealed_field(&key.tessellation).is_some() {
+            return false;
+        }
         if key.tessellation == TRASH_TESSELLATION {
             return self.seal_policy.read().unwrap().is_empty();
         }

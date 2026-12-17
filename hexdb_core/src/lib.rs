@@ -61,6 +61,7 @@ pub mod streams;
 pub mod egress;
 pub mod functions;
 pub mod triggers;
+pub mod integrations;
 pub mod sql;
 pub mod slicing;
 pub mod partitioning;

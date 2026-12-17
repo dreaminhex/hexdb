@@ -31,7 +31,7 @@ const RESERVED_NAMES: &[&str] = &[
 /// stored under such a name earlier stays usable (`HexDBEngine::create_tessellation`).
 /// A route's tessellation would be reachable through SQL, GraphQL and
 /// transactions but hidden behind the route over REST.
-pub const NEW_ROUTE_NAMES: &[&str] = &["queues", "shares", "mcp", "quarantine", "users", "roles", "updates", "a2a", "ready", "security", "retire", "queries", "approvals"];
+pub const NEW_ROUTE_NAMES: &[&str] = &["queues", "shares", "mcp", "quarantine", "users", "roles", "updates", "a2a", "ready", "security", "retire", "queries", "approvals", "integrations"];
 
 /// True if `name` is an API route's first path segment, so a tessellation can't be created under it.
 pub fn is_route_name(name: &str) -> bool {
@@ -110,6 +110,10 @@ pub struct Catalog {
     /// key leaves every token, and lookups by value, as they were.
     #[serde(default)]
     pub token_key: String,
+    /// Set on restored or cloned data until its first start records the integration
+    /// delivery hold in the data (see `crate::integrations`).
+    #[serde(default)]
+    pub outbound_dispatch_held: bool,
 }
 
 impl Catalog {
@@ -203,6 +207,12 @@ mod tests {
         for bad in ["", "../etc", "a/b", "a.b", "has space", "WAL", "health", "_system", &"x".repeat(65)] {
             assert!(validate_tessellation_name(bad).is_err(), "{:?} should be rejected", bad);
         }
+    }
+
+    #[test]
+    fn older_catalogs_do_not_hold_dispatch() {
+        let catalog: Catalog = serde_json::from_str(r#"{"history_id":"old"}"#).unwrap();
+        assert!(!catalog.outbound_dispatch_held);
     }
 
     #[test]

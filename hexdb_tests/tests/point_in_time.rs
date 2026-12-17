@@ -55,7 +55,19 @@ fn restored(config: &StoreConfig, prefix: &str, until: Option<i64>) -> Result<Te
     let keys = hexdb_core::crypt::KeyRing::new(&hexdb_core::crypt::decode_encryption_key(TEST_ENCRYPTION_KEY)?, &[]);
     let report = tokio::runtime::Runtime::new()?.block_on(hexdb_core::restore::restore(config.clone(), prefix, until, &server.data_dir(), &keys))?;
     assert!(report.segments > 0, "{:?}", report);
+    assert!(report.catalog_from.is_some(), "the post-base catalog journal must be applied: {:?}", report);
+    let catalog = hexdb_core::catalog::Catalog::load(&server.data_dir(), &keys)?.unwrap();
+    assert!(catalog.outbound_dispatch_held, "a point-in-time restore holds integration delivery");
+    // Started, the hex turns that into a replicated hold an administrator releases; a
+    // restart keeps it.
     server.launch()?;
+    for _ in 0..2 {
+        let delivery = server.request(Method::GET, "/integrations/delivery/0", None, &[])?;
+        assert_eq!(delivery.status, 200, "{}", delivery.body);
+        assert!(delivery.body["status"]["control"]["hold"]["reason"].is_string(), "{}", delivery.body);
+        server.restart()?;
+    }
+    assert!(!hexdb_core::catalog::Catalog::load(&server.data_dir(), &keys)?.unwrap().outbound_dispatch_held, "the hold moved to the replicated control record");
     Ok(server)
 }
 
@@ -81,6 +93,7 @@ fn ships_and_restores_to_a_moment() -> Result<()> {
 
     // A base first (shipping just started), then a first batch with a file.
     let through = wait_shipped(&server, 0)?;
+    assert!(server.request(Method::POST, "/tessellations", Some(&json!({ "name": "after_base" })), &[])?.status.is_success());
     for n in 0..5 {
         server.insert("orders", &json!({ "n": n }))?;
     }

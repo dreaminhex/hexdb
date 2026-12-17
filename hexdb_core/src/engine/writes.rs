@@ -1367,6 +1367,17 @@ impl HexDBEngine {
         // From here on, masked fields are sealed: in the WAL, the hex and the change feed.
         self.seal_items(&mut items);
         let roles_changed = items.iter().any(|i| i.key.tessellation == crate::users::ROLES_TESSELLATION);
+        // What integrations capture follows their rules, connections, principals and control.
+        let integrations_changed = items.iter().any(|i| {
+            matches!(
+                i.key.tessellation.as_str(),
+                crate::integrations::RULES_TESSELLATION
+                    | crate::integrations::CONNECTIONS_TESSELLATION
+                    | crate::integrations::DELIVERY_CONTROL_TESSELLATION
+                    | crate::users::USERS_TESSELLATION
+                    | crate::users::ROLES_TESSELLATION
+            )
+        });
         let user_writes = items.iter().filter(|i| i.key.tessellation != IDEMPOTENCY_TESSELLATION).count() as u64;
         let touched: Vec<String> = if replicated {
             Vec::new()
@@ -1489,8 +1500,24 @@ impl HexDBEngine {
                     items.push(item);
                 }
             }
-            let (deltas, created) = self.count_deltas(&state, &prepared).await;
+            let (mut deltas, created) = self.count_deltas(&state, &prepared).await;
             let origin = crate::access::current_trigger();
+            // Integration events are captured in the commit that creates their documents
+            // (see `crate::integrations`). A replicated batch already holds its records, and a
+            // slice move's copies aren't new documents.
+            if matches!(mode, CommitMode::Local | CommitMode::Prepared) && !created.is_empty() {
+                let start = items.len();
+                self.capture_integration_events(&mut items, &created, first, origin.as_deref())?;
+                if items.len() > start {
+                    for item in &items[start..] {
+                        prepared.push(prepare(item)?);
+                    }
+                    let (more, _) = self.count_deltas(&state, &prepared[start..]).await;
+                    for (tess, delta) in more {
+                        deltas.entry(tess).or_default().delta += delta.delta;
+                    }
+                }
+            }
             let count = items.len() as u64;
             let now = UtcTime::now();
             let changes: Vec<Change> = items
@@ -1560,6 +1587,9 @@ impl HexDBEngine {
             // Done by the next commit if this request goes away before the refresh below.
             self.seal_refresh_pending.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        if integrations_changed {
+            self.integration_refresh_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         // Publish once durable, in a task of its own: the commit is accepted (it's
         // in the hex and queued to the WAL), so its sequence numbers must reach the
         // feed even if this request is dropped meanwhile (a timeout, a client gone),
@@ -1582,6 +1612,9 @@ impl HexDBEngine {
         self.writes_total.fetch_add(user_writes, std::sync::atomic::Ordering::Relaxed);
         if self.seal_refresh_pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.refresh_seal_policy().await;
+        }
+        if self.integration_refresh_pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.refresh_integration_capture().await;
         }
         if !replicated {
             let touched: Vec<&str> = touched.iter().map(String::as_str).collect();

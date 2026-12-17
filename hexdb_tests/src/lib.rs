@@ -14,11 +14,13 @@ use reqwest::blocking::{Client, Response};
 use reqwest::{header::HeaderMap, Method, StatusCode};
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     fs,
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -588,6 +590,13 @@ admin_email = "admin@example.com"
         key.body["key"].as_str().map(String::from).ok_or_else(|| anyhow!("no key: {}", key.body))
     }
 
+    /// A user's ID (its reference in connections), by login, from the user list.
+    pub fn principal_ref(&self, login: &str) -> Result<String> {
+        let users = self.request(Method::GET, "/users", None, &[])?.body;
+        let list = users.as_array().or_else(|| users["users"].as_array()).cloned().unwrap_or_default();
+        list.iter().find(|u| u["login"] == login).and_then(|u| u["id"].as_str()).map(String::from).ok_or_else(|| anyhow!("no user {}", login))
+    }
+
     fn health_ok(&self) -> bool {
         self.anon
             .get(self.url("/health"))
@@ -910,5 +919,203 @@ pub fn untag(value: &Value) -> Value {
         Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), untag(v))).collect()),
         Value::Array(items) => Value::Array(items.iter().map(untag).collect()),
         other => other.clone(),
+    }
+}
+
+/// What the simulated Slack does with the next message.
+#[derive(Clone, Copy)]
+pub enum SlackReply {
+    Ok,
+    Archived,
+    /// 429 with Retry-After in seconds.
+    Throttled(u64),
+    /// Read the message, then drop the connection without answering.
+    Close,
+}
+
+/// A simulated Slack incoming webhook: answers each message with the next scripted
+/// reply (`Ok` once the script runs out) and keeps every message body it read.
+pub struct SimulatedSlack {
+    pub base: String,
+    received: Arc<Mutex<Vec<String>>>,
+    script: Arc<Mutex<VecDeque<SlackReply>>>,
+    /// Messages accepted per second before a 429 (Slack allows about one), and the
+    /// current window: its start and how many it accepted.
+    limit: Arc<Mutex<Option<(u32, Instant, u32)>>>,
+    posted: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SimulatedSlack {
+    pub fn start() -> Result<SimulatedSlack> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let (received, script) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(VecDeque::new())));
+        let limit = Arc::new(Mutex::new(None::<(u32, Instant, u32)>));
+        let posted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sink, replies, window, accepted) = (received.clone(), script.clone(), limit.clone(), posted.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                sink.lock().unwrap().push(String::from_utf8_lossy(&body).to_string());
+                let mut reply = replies.lock().unwrap().pop_front().unwrap_or(SlackReply::Ok);
+                if let (SlackReply::Ok, Some((per_second, start, accepted))) = (reply, window.lock().unwrap().as_mut()) {
+                    if start.elapsed() >= Duration::from_secs(1) {
+                        (*start, *accepted) = (Instant::now(), 0);
+                    }
+                    if *accepted >= *per_second {
+                        reply = SlackReply::Throttled(1);
+                    } else {
+                        *accepted += 1;
+                    }
+                }
+                let (status, headers, text) = match reply {
+                    SlackReply::Ok => {
+                        accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ("200 OK", String::new(), "ok")
+                    }
+                    SlackReply::Archived => ("410 Gone", String::new(), "channel_is_archived"),
+                    SlackReply::Throttled(seconds) => ("429 Too Many Requests", format!("retry-after: {seconds}\r\n"), "rate_limited"),
+                    SlackReply::Close => continue,
+                };
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{text}", text.len()).as_bytes());
+            }
+        });
+        Ok(SimulatedSlack { base, received, script, limit, posted })
+    }
+
+    pub fn webhook(&self, name: &str) -> String {
+        format!("{}/services/T0/B0/{name}", self.base)
+    }
+
+    /// Accept at most `per_second` messages a second and answer the rest 429 with
+    /// Retry-After: 1, as Slack rate limits a webhook; `None` lifts the limit.
+    pub fn limit(&self, per_second: Option<u32>) {
+        *self.limit.lock().unwrap() = per_second.map(|n| (n, Instant::now(), 0));
+    }
+
+    /// Messages answered 200 (throttled and refused ones are received but not posted).
+    pub fn posted(&self) -> usize {
+        self.posted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn then(&self, replies: &[SlackReply]) {
+        self.script.lock().unwrap().extend(replies.iter().copied());
+    }
+
+    pub fn count(&self) -> usize {
+        self.received.lock().unwrap().len()
+    }
+
+    pub fn messages(&self) -> Vec<String> {
+        self.received.lock().unwrap().clone()
+    }
+
+    pub fn message(&self, i: usize) -> Value {
+        serde_json::from_str(&self.received.lock().unwrap()[i]).unwrap_or(Value::Null)
+    }
+}
+
+/// A simulated HubSpot account for import tests: contacts served by HubSpot's CRM v3
+/// list and search endpoints, two to a page, to the right bearer token only.
+pub struct SimulatedHubSpot {
+    pub base: String,
+    contacts: Arc<Mutex<Vec<Value>>>,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl SimulatedHubSpot {
+    pub fn start(token: &str) -> Result<SimulatedHubSpot> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let (contacts, requests) = (Arc::new(Mutex::new(Vec::<Value>::new())), Arc::new(Mutex::new(Vec::new())));
+        let (served, seen, token) = (contacts.clone(), requests.clone(), format!("bearer {}", token.to_ascii_lowercase()));
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                let (mut length, mut line, mut authorized) = (0, String::new(), false);
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                    let lower = header.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    authorized |= lower.strip_prefix("authorization:").is_some_and(|v| v.trim() == token);
+                }
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                seen.lock().unwrap().push(line.trim().to_string());
+                let target = line.split(' ').nth(1).unwrap_or_default().to_string();
+                let url = reqwest::Url::parse(&format!("http://x{target}")).unwrap();
+                let query: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+                let modified = |c: &Value| c["updatedAt"].as_str().and_then(|t| t.parse::<jiff::Timestamp>().ok()).map_or(0, |t| t.as_millisecond());
+                let (status, reply) = if !authorized {
+                    ("401 Unauthorized", serde_json::json!({ "status": "error" }))
+                } else if url.path() == "/crm/v3/objects/contacts" {
+                    let items: Vec<Value> = if query.get("archived").map(String::as_str) == Some("true") { Vec::new() } else { served.lock().unwrap().clone() };
+                    ("200 OK", Self::page(&items, query.get("after").and_then(|a| a.parse().ok()).unwrap_or(0)))
+                } else if url.path() == "/crm/v3/objects/contacts/search" {
+                    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let since: i64 = request["filterGroups"][0]["filters"][0]["value"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let mut items: Vec<Value> = served.lock().unwrap().iter().filter(|c| modified(c) >= since).cloned().collect();
+                    items.sort_by_key(modified);
+                    ("200 OK", Self::page(&items, request["after"].as_str().and_then(|a| a.parse().ok()).unwrap_or(0)))
+                } else {
+                    ("404 Not Found", serde_json::json!({}))
+                };
+                let reply = reply.to_string();
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).as_bytes());
+            }
+        });
+        Ok(SimulatedHubSpot { base, contacts, requests })
+    }
+
+    fn page(items: &[Value], after: usize) -> Value {
+        let end = (after + 2).min(items.len());
+        let mut body = serde_json::json!({ "results": items[after.min(end)..end] });
+        if end < items.len() {
+            body["paging"] = serde_json::json!({ "next": { "after": end.to_string() } });
+        }
+        body
+    }
+
+    /// Add or change a contact, modified now.
+    pub fn put(&self, id: &str, properties: Value) {
+        let now = jiff::Timestamp::now().to_string();
+        let mut properties = properties;
+        properties["lastmodifieddate"] = Value::String(now.clone());
+        let contact = serde_json::json!({ "id": id, "properties": properties, "updatedAt": now, "archived": false });
+        let mut contacts = self.contacts.lock().unwrap();
+        match contacts.iter_mut().find(|c| c["id"] == id) {
+            Some(existing) => *existing = contact,
+            None => contacts.push(contact),
+        }
+    }
+
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
     }
 }

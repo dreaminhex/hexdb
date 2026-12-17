@@ -188,6 +188,9 @@ pub(crate) enum MoveCall {
     Progress { id: Ulid },
     /// B: stop copying and delete the copy (a page at a time; answers whether it's done).
     Discard { slice: u32 },
+    /// A partition being removed: how much integration delivery work it has left (captured
+    /// events and unfinished deliveries stay in the partition that captured them).
+    DeliveryWork,
 }
 
 /// How B's copy is going (`MoveCall::Progress`).
@@ -465,6 +468,7 @@ impl HexDBEngine {
                 }
                 Ok(json!({ "done": self.delete_slice_page(slice).await? }))
             }
+            MoveCall::DeliveryWork => Ok(json!({ "left": self.integration_work_left().await? })),
         }
     }
 
@@ -886,9 +890,19 @@ impl HexDBEngine {
         let map = self.partition_map();
         // A drained partition with nothing left (and nothing releasing) leaves the map.
         if let Some(gone) = settings.draining.iter().copied().find(|d| map.partitions.iter().find(|p| p.id == *d).is_none_or(|p| p.slices == 0)) {
-            if map.partitions.iter().any(|p| p.id == gone) {
+            if let Some(partition) = map.partitions.iter().find(|p| p.id == gone) {
                 if busy != 0 {
                     return Ok(());
+                }
+                // Its integration deliveries finish first: they can't move with the slices.
+                if !partition.hexes.is_empty() {
+                    let left = LatticeParticipants(self).moves(gone, MoveCall::DeliveryWork).await
+                        .map_err(|e| anyhow::anyhow!("Partition {} can't say whether its integration deliveries are finished: {:#}", gone, e))?;
+                    let left = left["left"].as_u64().unwrap_or(u64::MAX);
+                    if left > 0 {
+                        tracing::info!("🚚 Partition {} waits to leave until its {} integration event(s) and deliveries are finished or discarded.", gone, left);
+                        return Ok(());
+                    }
                 }
                 let mut left: Vec<crate::partitioning::Partition> = map.partitions.iter().filter(|p| p.id != gone).cloned().collect();
                 // Back to one partition: the implicit map (every hex; labelled ones wait).

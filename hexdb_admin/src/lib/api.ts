@@ -104,7 +104,7 @@ async function streamChat(question: string, history: { role: "user" | "assistant
 export const UNAUTHORIZED_EVENT = "hexdb:unauthorized"
 
 /** Something a role allows. read/write/manage apply to the granted tessellations; the rest apply everywhere. */
-export type Action = "read" | "write" | "manage" | "upload" | "delete" | "restore" | "status" | "logs" | "audit" | "plugins" | "maintenance" | "admin" | "ai" | "chat" | "share" | "detokenize"
+export type Action = "read" | "write" | "manage" | "upload" | "delete" | "restore" | "status" | "logs" | "audit" | "plugins" | "maintenance" | "admin" | "ai" | "chat" | "share" | "detokenize" | "integrations"
 
 /** A sharing link, as its maker sees it. */
 /** A malware scan's verdict, kept on every scanned file (`scan`). */
@@ -1466,7 +1466,193 @@ function clientInfo(): Record<string, unknown> {
   }
 }
 
+/** An integration connection, as the management API shows it: never its credential. */
+export interface IntegrationConnection {
+  id: string
+  provider: "slack" | "hubspot"
+  account_id: string
+  name: string
+  owner: string
+  principal_user_id: string
+  /** Write-only: set to create or rotate, omitted otherwise. */
+  credential?: string
+  /** A fingerprint of the credential, to tell rotations apart. */
+  credential_ref?: string | null
+  destination_tessellations: string[]
+  allowed_destinations: string[]
+  enabled: boolean
+  revision?: number
+  checkpoint_namespace?: string
+  created?: number
+  updated?: number
+}
+
+export interface NotificationRule {
+  id: string
+  name: string
+  connection_id: string
+  event: "document.created"
+  tessellations: string[]
+  filter: unknown
+  fields: string[]
+  destination: string
+  link: boolean
+  enabled: boolean
+  revision?: number
+  created?: number
+  updated?: number
+}
+
+export interface ImportJob {
+  id: string
+  name: string
+  source_connection_id: string
+  fields: string[]
+  rename?: Record<string, string>
+  reconcile_hours: number
+  destination_tessellation: string
+  schedule: string
+  enabled: boolean
+  revision?: number
+  created?: number
+  updated?: number
+}
+
+export type DeliveryState = "pending" | "retry" | "sending" | "paused" | "outcome_unknown" | "dead_letter" | "delivered" | "skipped" | "discarded"
+
+/** A delivery without its captured fields. */
+export interface DeliverySummary {
+  id: string
+  event_id: string
+  partition: number
+  source_tessellation: string
+  operation: string
+  event_created: number
+  rule_id: string
+  rule_revision: number
+  connection_id: string
+  connection_revision: number
+  destination: string
+  state: DeliveryState
+  attempts: number
+  next_attempt_ms: number | null
+  last_error_code: string | null
+  last_attempt_ms: number | null
+  receipt: string | null
+  created: number
+  updated: number
+  /** What an operator can do about it. */
+  recovery: string | null
+}
+
+export interface DeliveryStatus {
+  partition: number
+  control: {
+    hold: { reason: string; since: number } | null
+    overflow: { since: number; missed: number } | null
+    updated: number
+  }
+  outbox: number
+  active: number
+  finished: number
+  max_backlog: number
+  capturing: { tessellation: string; rules: { rule_id: string; revision: number }[] }[]
+  activated_seq: number
+  adapters: string[]
+  by_state: Partial<Record<DeliveryState, number>>
+}
+
+export interface DeliveryAttempt {
+  id: string
+  attempt: number
+  outcome: { outcome: "delivered" | "retry" | "outcome_unknown" | "dead_letter" | string; error_code?: string; retry_after_ms?: number; receipt?: string | null }
+  rule_revision: number
+  at: number
+  actor: string
+}
+
+export interface ImportCounts {
+  created: number
+  updated: number
+  unchanged: number
+  stale: number
+  rejected: number
+  archived: number
+  merged: number
+}
+
+export interface ImportStatus {
+  job_id: string
+  phase: "backfill" | "live" | "reconcile" | "reconcile_archived" | null
+  running: boolean
+  backfill_done: boolean
+  counts: ImportCounts
+  last_run: string | null
+  last_counts: ImportCounts
+  last_success: number | null
+  last_reconciled: number | null
+  lag_ms: number | null
+  last_error: string | null
+  last_error_at: number | null
+  recovery: string | null
+  incomplete: boolean
+  next_run: number
+  rejected: { source_id: string; code: string; run: string; at: number }[]
+}
+
+export interface ConnectionTest {
+  ok: boolean
+  code: string | null
+  recovery: string | null
+}
+
+export interface ConnectionGrants {
+  principal: { id: string; login: string } | null
+  available: boolean
+  allowed_destinations?: string[]
+  tessellations: { tessellation: string; read: boolean; write: boolean; row_filter: boolean; protected_fields: boolean; import_destination: boolean }[]
+}
+
+export interface RulePreview {
+  decision: "send" | "no_match" | "paused" | "refused"
+  message?: { text: string; unfurl_links: boolean; unfurl_media: boolean }
+  reason?: string
+  code?: string
+}
+
+export interface ImportPreview {
+  documents: { id: string; source_id: string; modified: number; fields: Record<string, unknown> }[]
+  api_version: string
+}
+
 export const api = {
+  integrationConnections: () => request<{ connections: IntegrationConnection[] }>("GET", "/integrations/connections").then((r) => r.connections),
+  createIntegrationConnection: (c: IntegrationConnection) => request<IntegrationConnection>("POST", "/integrations/connections", c),
+  updateIntegrationConnection: (c: IntegrationConnection) => request<IntegrationConnection>("PUT", `/integrations/connections/${enc(c.id)}`, c),
+  deleteIntegrationConnection: (id: string) => request<void>("DELETE", `/integrations/connections/${enc(id)}`),
+  testIntegrationConnection: (id: string) => request<ConnectionTest>("POST", `/integrations/connections/${enc(id)}/test`),
+  integrationConnectionGrants: (id: string) => request<ConnectionGrants>("GET", `/integrations/connections/${enc(id)}/grants`),
+  notificationRules: () => request<{ rules: NotificationRule[] }>("GET", "/integrations/rules").then((r) => r.rules),
+  createNotificationRule: (r: NotificationRule) => request<NotificationRule>("POST", "/integrations/rules", r),
+  updateNotificationRule: (r: NotificationRule) => request<NotificationRule>("PUT", `/integrations/rules/${enc(r.id)}`, r),
+  deleteNotificationRule: (id: string) => request<void>("DELETE", `/integrations/rules/${enc(id)}`),
+  previewNotificationRule: (id: string, documentId: string) => request<RulePreview>("POST", `/integrations/rules/${enc(id)}/preview`, { document_id: documentId }),
+  importJobs: () => request<{ imports: ImportJob[] }>("GET", "/integrations/imports").then((r) => r.imports),
+  createImportJob: (j: ImportJob) => request<ImportJob>("POST", "/integrations/imports", j),
+  updateImportJob: (j: ImportJob) => request<ImportJob>("PUT", `/integrations/imports/${enc(j.id)}`, j),
+  deleteImportJob: (id: string) => request<void>("DELETE", `/integrations/imports/${enc(id)}`),
+  previewImport: (id: string) => request<ImportPreview>("POST", `/integrations/imports/${enc(id)}/preview`),
+  runImport: (id: string, reconcile = false) => request<ImportStatus>("POST", `/integrations/imports/${enc(id)}/run`, { reconcile }),
+  importStatus: (id: string) => request<ImportStatus>("GET", `/integrations/imports/${enc(id)}/status`),
+  deliveries: (partition: number, finished = false, after?: string) =>
+    request<{ status: DeliveryStatus; deliveries: DeliverySummary[]; next: string | null }>(
+      "GET",
+      `/integrations/delivery/${partition}?finished=${finished}${after ? `&after=${enc(after)}` : ""}`,
+    ),
+  deliveryAttempts: (partition: number, id: string) => request<{ attempts: DeliveryAttempt[]; next: string | null }>("GET", `/integrations/delivery/${partition}/${enc(id)}/attempts`),
+  deliveryAction: (partition: number, id: string, action: "pause" | "replay" | "discard") => request<DeliverySummary>("POST", `/integrations/delivery/${partition}/${enc(id)}/${action}`),
+  reconcileDelivery: (partition: number, body: { action: "release_hold"; restored: "resume" | "mark_unknown"; confirm: true } | { action: "resume_capture"; confirm: true }) =>
+    request<unknown>("POST", `/integrations/delivery/${partition}/reconcile`, body),
   me: () => request<Me>("GET", "/auth/me"),
   chatStatus: () => request<ChatStatus>("GET", "/ai/chat"),
   quota: () => request<QuotaView>("GET", "/auth/quota"),

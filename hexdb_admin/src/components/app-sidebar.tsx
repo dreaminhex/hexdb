@@ -23,6 +23,7 @@ import {
   IconArrowsSplit,
   IconLogout,
   IconPlug,
+  IconPlugConnected,
   IconReport,
   IconSettings,
   IconAdjustments,
@@ -102,6 +103,7 @@ const SECTIONS: { label?: string; items: NavItem[] }[] = [
     label: "System",
     items: [
       { title: "Plugins", route: "/plugins", icon: IconPlug, requires: "plugins" },
+      { title: "Integrations", route: "/integrations", icon: IconPlugConnected, requires: "integrations" },
       { title: "Updates", route: "/updates", icon: IconCircleArrowUp, requires: "admin" },
       { title: "Partitions", route: "/partitions", icon: IconHexagons, requires: "admin" },
     ],

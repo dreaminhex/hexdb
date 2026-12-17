@@ -68,6 +68,59 @@ pub fn spawn_system_follower(engine: Arc<HexDBEngine>, shutdown_rx: watch::Recei
 
 const CATALOG_EVERY: Duration = Duration::from_secs(10);
 
+/// A signed request to another hex's lattice API, its answer verified.
+async fn signed_get<T: for<'de> Deserialize<'de>>(engine: &HexDBEngine, client: &reqwest::Client, url: &str) -> Result<std::result::Result<T, reqwest::StatusCode>> {
+    let keys = &engine.lattice_keys;
+    let mut tried = 0;
+    loop {
+        let signature = keys.sign_request_with(tried, "GET", &path_and_query(url), b"");
+        let response = client.get(url).header(LATTICE_SIGNATURE_HEADER, &signature).header(crate::kms::MANAGED_KEY_HEADER, engine.config.storage.key.key_id.as_str()).send().await.with_context(|| format!("GET {}", url))?;
+        let status = response.status();
+        tried += 1;
+        if status == reqwest::StatusCode::UNAUTHORIZED && tried < keys.len() {
+            continue;
+        }
+        if !status.is_success() {
+            return Ok(Err(status));
+        }
+        let body = verified_body(engine, url, &signature, response).await?;
+        return Ok(Ok(serde_json::from_slice(&body).with_context(|| format!("GET {}: unreadable response", url))?));
+    }
+}
+
+/// Confirm this hex has applied every change partition 0's Overseer has published to the
+/// system tessellations (users, roles, keys, integration rules and connections), for a
+/// decision that must not rest on a stale copy, such as sending an integration delivery.
+/// Fails when partition 0 can't be asked, or when this hex is behind it.
+pub(crate) async fn verify_system_current(engine: &HexDBEngine) -> Result<()> {
+    let cursor = engine.load_system_cursor().await.ok_or_else(|| anyhow!("this hex hasn't copied partition 0's system records yet"))?;
+    let map = engine.partition_map();
+    let overseer = {
+        let peers = engine.peers.lock().await;
+        peers.iter().find(|p| p.status == "active" && p.hex.role == ROLE_OVERSEER && map.partition_of_hex(&p.hex.id) == Some(0)).map(|p| p.hex.clone())
+    };
+    let overseer = overseer.ok_or_else(|| anyhow!("partition 0 has no Overseer reachable"))?;
+    let client = lattice_client(&engine.config, Duration::from_secs(10))?;
+    let base = peer_base_url(&overseer);
+    let mut after = cursor.applied_seq;
+    // Pages of whole commits: those after this hex's position must hold no system change.
+    for _ in 0..5 {
+        let url = format!("{}/lattice/changes?after={}&wait=0&limit=10000&scope=system", base, after);
+        let batch: ChangeBatch = signed_get(engine, &client, &url).await?.map_err(|status| anyhow!("GET {} returned {}", url, status))?;
+        if batch.source_id != cursor.source_id {
+            return Err(anyhow!("partition 0 is on another history; its system records are being copied again"));
+        }
+        if batch.changes.iter().any(|c| engine.in_system_scope(&c.tessellation)) {
+            return Err(anyhow!("this hex is behind partition 0's system records"));
+        }
+        if batch.last_seq >= batch.published_seq || batch.last_seq == after {
+            return Ok(());
+        }
+        after = batch.last_seq;
+    }
+    Err(anyhow!("this hex is too far behind partition 0 to confirm its system records"))
+}
+
 impl SystemFollower {
     fn new(engine: Arc<HexDBEngine>) -> Self {
         let client = lattice_client(&engine.config, Duration::from_secs(POLL_SECONDS + 30)).unwrap_or_else(|e| {
@@ -112,22 +165,7 @@ impl SystemFollower {
     }
 
     async fn get<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<std::result::Result<T, reqwest::StatusCode>> {
-        let keys = &self.engine.lattice_keys;
-        let mut tried = 0;
-        loop {
-            let signature = keys.sign_request_with(tried, "GET", &path_and_query(url), b"");
-            let response = self.client.get(url).header(LATTICE_SIGNATURE_HEADER, &signature).header(crate::kms::MANAGED_KEY_HEADER, self.engine.config.storage.key.key_id.as_str()).send().await.with_context(|| format!("GET {}", url))?;
-            let status = response.status();
-            tried += 1;
-            if status == reqwest::StatusCode::UNAUTHORIZED && tried < keys.len() {
-                continue;
-            }
-            if !status.is_success() {
-                return Ok(Err(status));
-            }
-            let body = verified_body(&self.engine, url, &signature, response).await?;
-            return Ok(Ok(serde_json::from_slice(&body).with_context(|| format!("GET {}: unreadable response", url))?));
-        }
+        signed_get(&self.engine, &self.client, url).await
     }
 
     async fn get_ok<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T> {

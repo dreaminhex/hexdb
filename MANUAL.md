@@ -1888,6 +1888,315 @@ Other kinds of function receive the values their declared parameters name; for e
 
 ## 18. Plugins
 
+### Integrations: Slack and HubSpot
+
+The `/integrations` API stores connections, notification rules and import jobs,
+delivers rule notifications to Slack durably, and imports HubSpot contacts on a
+schedule.
+
+Administrators create and modify connections at `/integrations/connections`,
+rules at `/integrations/rules`, and import jobs at `/integrations/imports`.
+Each connection names an existing owner and a non-administrator user whose
+current permissions govern its work. Administrators approve the credential,
+principal and destination grants, and configure rules and jobs. A custom role
+with the `integrations` permission can read configuration, pause or resume
+connections, and pause, replay or discard deliveries, but cannot change grants
+or credentials. The built-in `operator` role does not include that permission.
+
+Credentials are write-only: provide `credential` when creating a connection
+or rotating its secret; omit it on other updates. Reads return a fingerprint,
+not the credential or webhook URL. Changing a connection's provider needs a new
+credential. Rules select `document.created` events in named tessellations, a
+filter, the fields to send and an approved destination. Import jobs specify
+fields, a destination tessellation and a cron schedule.
+
+**Slack.** A Slack connection's credential is an incoming webhook URL
+(`https://hooks.slack.com/services/...`), which Slack binds to one channel.
+Create one in a Slack app's Incoming Webhooks settings. A URL on another host is
+refused when it's saved. Each delivery posts one message: the rule's name, then
+each of the rule's `fields` on its own line, and, when the rule sets
+`"link": true` and the lattice has a public address (`email.link_url`,
+`oauth.resource` or `network.public_url`), a link that opens the document on the
+admin UI's Documents page after a normal sign-in. Field values are escaped, so
+they can't mention `@channel` or a user or add links, and link previews are off.
+Long values are shortened to 500 characters and the message to 3,000.
+
+A rule field that the connection user can see only masked, or not at all, is
+never sent, not even masked: the delivery stops as `dead_letter` with
+`field_protected`. This is checked again before every send, including a replay.
+
+What Slack answers decides what happens next, and each delivery's `recovery`
+says what an operator can do:
+
+| Slack's answer | Delivery | What to do |
+|---|---|---|
+| Message accepted | `delivered` | Nothing |
+| 429, rate limited | `retry`, after Slack's `Retry-After`; the connection's other deliveries wait as long | Nothing; they're sent when Slack allows (a replay sends now) |
+| 503, or no connection made | `retry`, with backoff | Nothing; nothing was sent |
+| `channel_is_archived` | `dead_letter` | Unarchive the channel or rotate the credential to another channel's webhook, then replay |
+| `channel_not_found`, `no_service`, `invalid_token` | `dead_letter` | The channel or app was removed: create a new webhook, rotate the credential, then replay |
+| Another 4xx | `dead_letter` | Check the rule, then replay or discard |
+| Another 5xx, a timeout, or a dropped connection after sending | `outcome_unknown` | Slack may have posted it: look in the channel, replay only if it's missing (a replay can post it twice), otherwise discard |
+
+The webhook URL and field values never appear in attempts, the audit log or
+HexDB's logs; attempts keep only the outcome and its code.
+
+**HubSpot contact imports.** An import job copies the approved properties of a
+HubSpot account's contacts into one tessellation, on its `schedule` (a cron
+expression), one way. Set up:
+
+1. In HubSpot, create a private app (Development > Private apps, or a service
+   key) with only the `crm.objects.contacts.read` scope, and copy its access token.
+2. Create a HexDB user for the import, with write access to the destination
+   tessellation only (not an administrator). Its row filters and field masks
+   apply to every write.
+3. Create a connection: `"provider": "hubspot"`, `account_id` naming the HubSpot
+   account, the user as `principal_user_id`, the token as `credential`, and the
+   destination in `destination_tessellations`.
+4. Create the job at `/integrations/imports`:
+
+```json
+{ "id": "contacts", "name": "Contacts", "source_connection_id": "hubspot",
+  "fields": ["email", "company", "lifecyclestage"], "rename": { "email": "contact_email" },
+  "destination_tessellation": "crm_contacts", "schedule": "0 * * * *",
+  "reconcile_hours": 24, "enabled": true }
+```
+
+`fields` are HubSpot property names; each is written to the document field of the
+same name, or the one `rename` gives. `POST /integrations/imports/{id}/preview`
+shows the first five contacts as they would be imported (masked as the caller may
+read them) and writes nothing.
+
+How it runs, on partition 0's Overseer (another Overseer resumes it after a
+failover):
+
+- *Identity.* Each contact's document ID comes from the HubSpot account, the
+  object type and the contact's ID, so a replayed page, a changed email or another
+  worker updates the same document, and the same contact ID in two accounts is two
+  documents. Each document has an `import` field saying where it came from (the
+  account, the contact's ID, when HubSpot last changed it), which run and origin
+  wrote it, and its state. HexDB signs it with the lattice keys; a document whose
+  `import` field isn't HexDB's own is overwritten with HubSpot's values.
+- *Runs.* The first run is a backfill of every contact. Later runs read contacts
+  changed since the last one (going back five minutes for HubSpot's search index).
+  Every `reconcile_hours` (0: never) a run reads every contact again, then the
+  archived ones. `POST /integrations/imports/{id}/run` starts a run now;
+  `{"reconcile": true}` makes it a reconciliation.
+- *Versions.* A contact is written only if HubSpot changed it after the document's
+  version: an older one is skipped as stale, the same one changes nothing, so
+  reading a page again adds no versions. Two different values with the same
+  timestamp settle on the same one everywhere.
+- *Notifications.* Backfilled and reconciled documents don't count as new for
+  notification rules, and an update never does: only a contact created in HubSpot
+  after the backfill notifies.
+- *Checkpoints.* The run's place is saved with the lattice after each page's
+  writes are durable. A run interrupted by a restart, a throttled API (it waits as
+  long as HubSpot's `Retry-After` says) or a rejected token continues from the
+  last page once it can.
+- *Rejected records.* A contact the import user can't write (outside its rows, a
+  field it may not change) is recorded by HubSpot ID and reason, without its
+  values, and the run moves on. The next reconciliation tries it again.
+- *Archives and merges.* An archived contact keeps its document, with
+  `import.state` set to `archived`. A contact merged into another is marked
+  `merged`, with `merged_into`. A contact that's absent from a scan without either
+  is left as it was: HubSpot gives no evidence that it's gone, so the last known
+  record stays.
+
+`GET /integrations/imports/{id}/status` shows the run in progress, the last run's
+counts (created, updated, unchanged, stale, rejected, archived, merged), the last
+success, the sync lag (`lag_ms`: how far behind HubSpot the copy may be), the
+last error with what to do about it (`credential_rejected`: rotate the token;
+`missing_scope`: add the scope; `throttled`: it waits), and up to 100 rejected
+records. The import reads HubSpot's CRM API version 3
+(`/crm/v3/objects/contacts`), with the same outgoing-address checks as webhooks.
+
+**How delivery works.**
+
+- *Capture.* A document created in a tessellation that an enabled rule watches,
+  and that matches the rule's filter, is recorded in the same commit as the write,
+  so a write that succeeds has its event and one that fails has none. A creation
+  that matches no rule's filter is not recorded at all. Only the fields a rule needs are kept (its filter
+  and fields, and the fields the connection user's row filters read), sealed with
+  the lattice key. Creations in tessellations no rule watches cost nothing. Each
+  partition captures and delivers its own documents' events.
+- *Authorization at send time.* Before each send the rule, connection,
+  destination grant and the connection user's current permissions, row filters
+  and field masks are checked again. A document the user can no longer read, or
+  one that no longer matches the filter, is skipped; a paused rule or connection
+  waits; a revoked grant or a field the user may not read stops the delivery with
+  a reason. Outside partition 0, sending waits until partition 0's latest
+  configuration and grants have arrived.
+- *At most once per attempt.* A send is recorded before the provider is
+  called. If the hex stops or the provider does not answer in time, the
+  delivery becomes `outcome_unknown` and is never sent again automatically, since
+  the provider may have accepted it. Failed sends are retried with backoff (or
+  the provider's `Retry-After`, up to 24 hours) and, after 10 attempts, become
+  `dead_letter`.
+- *Provider waits.* When a provider asks a connection to wait (a 429 with
+  `Retry-After`) or a send fails and is retried later, every delivery on that
+  connection waits too, including ones captured meanwhile, so a rate limit is
+  never hammered. A new Overseer keeps the wait. An operator's replay ends it.
+- *Failover.* Deliveries are replicated with the partition. When its Overseer is
+  lost, the new one carries on: waiting deliveries are sent once, and one that
+  was being sent at that moment becomes `outcome_unknown`.
+- *Bounded backlog.* When a partition holds `integrations.max_backlog` unfinished
+  deliveries, capture stops and counts the events it misses, shown in the
+  delivery status, until an administrator resumes it.
+- *What sends nothing.* Updates and deletes, a creation that doesn't match the
+  rule's filter, a rolled-back write, documents that existed before the rule was
+  saved, and reconciling after a restore.
+- *Restores.* A hex restored from a backup or a point in time holds all
+  delivery, on every hex of its partition, until an administrator says what
+  happens to the restored work: `resume` sends it, `mark_unknown` turns sends that
+  may have happened before the backup into `outcome_unknown`.
+- *History.* Finished deliveries (`delivered`, `skipped`, `discarded`) keep their
+  state and attempts but not their fields, and are deleted after
+  `integrations.retention_days`.
+
+Delivery is managed per partition (a hex answers for another partition by
+passing the request on):
+
+| Request | What it does |
+|---|---|
+| `GET /integrations/delivery/{partition}` | Status (hold, missed events, backlog, what is captured, installed adapters) and up to 100 deliveries without their fields; `?finished=true` lists history; `after` takes the previous page's `next` |
+| `GET /integrations/delivery/{partition}/{id}/attempts` | The delivery's attempts, 100 per page |
+| `POST /integrations/delivery/{partition}/{id}/pause` | Stop a waiting delivery |
+| `POST /integrations/delivery/{partition}/{id}/replay` | Send a paused, `outcome_unknown` or `dead_letter` delivery again; replaying an `outcome_unknown` one may duplicate a message the provider already accepted |
+| `POST /integrations/delivery/{partition}/{id}/discard` | Give up on an unfinished delivery |
+| `POST /integrations/delivery/{partition}/reconcile` | Administrators: `{"action":"release_hold","restored":"resume"}` (or `"mark_unknown"`), or `{"action":"resume_capture"}`, each with `"confirm":true` |
+
+Every pause, replay, discard and reconcile is written to the audit log. A
+partition is not removed while it still has unfinished deliveries. The status
+includes `by_state`, the number of unfinished deliveries in each state.
+
+Connections and rules can also be checked before anything is sent:
+
+| Request | What it does |
+|---|---|
+| `POST /integrations/connections/{id}/test` | Slack: posts a test message to the webhook. HubSpot: reads one contact. Answers `{"ok", "code", "recovery"}` and is audited; works on a paused connection |
+| `GET /integrations/connections/{id}/grants` | The connection user, whether it is usable, its allowed destinations, and for each tessellation it reads or writes: read and write permission, whether a row filter applies, whether any field is hidden or masked |
+| `POST /integrations/rules/{id}/preview` | With `{"document_id"}`: the exact Slack message that document would send now, decided as the connection user, or why none (`no_match`, `paused`, `refused` with a code). Nothing is sent. The caller must be able to read the document and every field the rule sends |
+
+None of these responses include a credential or webhook URL.
+
+#### Admin > Integrations
+
+Users with the `integrations` permission see Integrations under System in the
+admin UI. It has four tabs:
+
+- *Deliveries.* Choose a partition and see the counts by state (queued,
+  retrying, sending, paused, outcome unknown, dead letters), any restore hold
+  or capture stop with its reconcile actions (administrators), and each
+  delivery with what to do about it. Pause, replay and discard work as above.
+  Replaying an `outcome_unknown` delivery asks for confirmation, because the
+  message may be posted twice.
+- *Connections.* Test a connection, view its effective grants, and pause or
+  resume it. Pausing stops new calls to the provider: queued deliveries and
+  imports wait, and a send already in flight finishes and records its outcome.
+  Administrators create connections, edit them, reconnect them with a new
+  credential, and delete them. The credential field is write-only.
+- *Slack rules.* Preview the message for a document ID. Administrators create,
+  pause, resume, edit and delete rules.
+- *HubSpot imports.* For each job: last success, lag, next run, the counts from
+  the last run, the last error with what to do, and rejected contacts. Preview
+  the first contacts, run the job now, or start a reconciliation.
+  Administrators create and delete jobs.
+
+```toml
+[integrations]
+max_backlog = 100000   # unfinished deliveries per partition before capture stops
+retention_days = 30    # how long finished deliveries are kept
+concurrency = 4        # sends in flight per hex (one at a time per connection)
+slack_hosts = ["hooks.slack.com"]  # hosts a Slack webhook may be on
+hubspot_api = "https://api.hubapi.com"  # HubSpot's API (change only for a relay)
+private_networks = false  # true lets webhooks and the HubSpot API use http and private addresses (a relay)
+```
+
+#### Supported topologies
+
+- *Single hex, and lattices with replicas.* Deliveries and imports run on the
+  Overseer and are replicated with its data. After a failover the new Overseer
+  continues them (see Failover above).
+- *Partitioned lattices.* Each partition captures and delivers its own
+  documents' events; the Deliveries tab and `/integrations/delivery/{partition}`
+  show one partition at a time. HubSpot imports run on partition 0's Overseer and
+  write each contact to the partition that owns it. Configuration lives on
+  partition 0; other partitions wait for its latest revision before sending.
+- *Restores and clones.* A lattice restored from a backup or a point in time
+  holds delivery until an administrator reconciles it. A clone is a restore.
+- *Not supported.* Two lattices sharing one webhook or one HubSpot import into
+  the same destination: each would post or write on its own.
+
+#### Upgrading to 3.2
+
+Nothing to do. Integrations start empty, and a lattice without connections
+behaves as in 3.1. Existing review alert channels (`alerts.chat`), plugins,
+users, keys and roles are kept as they are. Upgrade every hex of a lattice
+before creating connections: only 3.2 hexes deliver, so a failover to a 3.1
+hex would stop delivery.
+
+#### Troubleshooting
+
+| What you see | Why | What to do |
+|---|---|---|
+| Nothing posts; deliveries `pending` | The rule or connection is paused, or delivery is held after a restore | Resume it, or reconcile the hold (Deliveries tab) |
+| Deliveries `retry` with `429` | Slack is rate limiting the webhook (about one message a second) | Nothing; the connection waits as long as Slack asks |
+| `dead_letter` with `field_protected` | A rule field is masked or hidden for the connection user | Give that user read access to the field, or remove it from the rule, then replay |
+| `dead_letter` with `channel_is_archived`, `channel_not_found`, `no_service`, `invalid_token` | The channel or Slack app changed | See the Slack table above, rotate the credential, replay |
+| `outcome_unknown` | Slack may have posted it (a timeout or dropped connection after sending, or marked after a restore) | Look in the channel; replay only if it's missing |
+| Capture stopped at the backlog limit | `integrations.max_backlog` unfinished deliveries | Fix the cause, discard what isn't needed, then resume capture; events in between are missed |
+| Import `credential_rejected` or `missing_scope` | The HubSpot token was revoked or lacks `crm.objects.contacts.read` | Reconnect with a new token; the run continues from its checkpoint |
+| Import `throttled` | HubSpot's rate limit | Nothing; it waits as HubSpot asks |
+| Rejected contacts | The import user can't write those rows or fields | Fix its permissions; the next reconciliation retries them |
+| A rule never fires for imported contacts | Backfilled and reconciled contacts aren't new | Expected: only contacts created in HubSpot after the backfill notify |
+
+#### Performance
+
+Measured with `hexdb_bench integrations` on one Windows machine (Intel
+i9-12900H, 3 rounds, rotating order), 2,000 single inserts then 4,000 from 8
+clients on a single hex, against 3.1.7 on the same machine
+(`bench/results/integrations-windows-3.1.7-3.1.7+24a0468.md`):
+
+| Integrations | Insert p95 (one client) | Insert p95 (8 clients) | Writes/s |
+|---|---|---|---|
+| 3.1.7 | 3.29 ms | 5.08 ms | 743 |
+| 3.2, none configured | 3.16 ms (-4.0%) | 5.23 ms (+3.0%) | 798 |
+| 3.2, rule watching the tessellation, no match | 3.26 ms (-0.9%) | 5.04 ms (-0.7%) | 808 |
+| 3.2, every write notifies, Slack throttled | 4.87 ms (+48%) | 6.69 ms (+32%) | 534 |
+
+Each round's p95 is in the report; they varied by up to 14% between rounds
+with no rule matching (25% when every write notifies). When every write notifies, each write
+also records its event, and the worker's commits share the disk with the
+writes. With Slack throttled to 20 messages a second, the 5,870 messages queued
+by the end of the writes took 402 s to drain (about 15 a second, one at a time
+on the connection), every message posted once, with no dead letters, and the
+server's memory was about 45 MB higher while the backlog was queued.
+
+#### Testing with your own Slack and HubSpot
+
+The end-to-end tests run against simulated providers. Two opt-in tests use real
+ones and print only redacted evidence (states, attempt counts and codes):
+
+```powershell
+$env:HEXDB_TEST_SLACK_WEBHOOK = "https://hooks.slack.com/services/..."   # a test channel
+$env:HEXDB_TEST_HUBSPOT_TOKEN = "pat-..."                                # a test account, contacts read only
+cargo test -p hexdb_tests --test integrations -- --nocapture real
+```
+
+The upgrade rehearsal runs a previous release's `hexdb_api` on a configured
+lattice, then this build on the same data:
+
+```powershell
+$env:HEXDB_TEST_PREVIOUS_SERVER = "C:\path\to\hexdb-v3.1.7\hexdb_api.exe"
+cargo test -p hexdb_tests --test integrations_rehearsal
+```
+
+The performance gate compares a previous release with this build:
+
+```powershell
+cargo run --release -p hexdb_bench -- integrations <previous hexdb_api> <this hexdb_api> 3 --limit 20
+```
+
 Plugins extend HexDB without changing it. Each is a folder with a `plugin.toml` manifest, listed in the registry (`plugins.registry`, default `plugins.json` next to the config file):
 
 ```json
@@ -2195,6 +2504,7 @@ A role is a set of permissions:
 | `logs` | The server log | no |
 | `audit` | The audit trail | no |
 | `plugins` | Plugins and their delivery state | no |
+| `integrations` | Integration connections, rules and import jobs | no |
 | `maintenance` | Flush, compact and back up | no |
 | `ai` | Run prompts through the lattice's AI provider (`POST /ai/complete`), within its token budget | no |
 | `chat` | Ask the AI chat about the data you can read (`POST /ai/chat`, the Ask page), within the chat limits | no |
@@ -2662,7 +2972,7 @@ A lattice can span cloud regions, and should: HexDB's first job is never to lose
 - **Where the Overseer goes.** Put the hex you'd rather lead in the region nearest your application, and give it the most memory (`memory.ram_mb`), which elections prefer. Any hex can take over.
 - **Slices across regions.** With slicing (the default), the Overseer keeps every slice and each slice is on another hex too, so losing any one region loses nothing. With `slice_copies = 2`, any two hexes can be lost.
 - **Seeing it.** Each hex reports its region (`identity.region`, or Fly.io's `FLY_REGION`), shown next to it on the dashboard's lattice card and in `/status` (`network.lattice.hexes[].region`); `network.lattice.regions` lists the regions the lattice spans.
-- **On Fly.io.** Machines of one app in several regions share the private network (`<app>.internal` resolves to all of them), so one app holds the whole lattice: `fly machine clone <id> --region ord` adds a hex in Chicago with its own volume, and it copies its data from the others. Give stopping hexes time (`kill_timeout = "60s"`).
+- **On Fly.io.** Machines of one app in several regions share the private network (`<app>.internal` resolves to all of them), so one app holds the whole lattice: `fly machine clone <id> --region ord` adds a hex in Chicago with its own volume, and it copies its data from the others. The Docker entrypoint sets `network.advertise_host` to `<machine>.vm.<app>.internal` unless the operator overrides it, and discovery and replication use that private address. Give stopping hexes time (`kill_timeout = "60s"`).
 
 ### Durability options
 
