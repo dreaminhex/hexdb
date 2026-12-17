@@ -590,8 +590,8 @@ admin_email = "admin@example.com"
         key.body["key"].as_str().map(String::from).ok_or_else(|| anyhow!("no key: {}", key.body))
     }
 
-    /// A user's ID, by login, from the user list.
-    pub fn user_id(&self, login: &str) -> Result<String> {
+    /// A user's ID (its reference in connections), by login, from the user list.
+    pub fn principal_ref(&self, login: &str) -> Result<String> {
         let users = self.request(Method::GET, "/users", None, &[])?.body;
         let list = users.as_array().or_else(|| users["users"].as_array()).cloned().unwrap_or_default();
         list.iter().find(|u| u["login"] == login).and_then(|u| u["id"].as_str()).map(String::from).ok_or_else(|| anyhow!("no user {}", login))

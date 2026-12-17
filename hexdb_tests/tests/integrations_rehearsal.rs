@@ -45,7 +45,7 @@ fn unfinished(server: &TestServer) -> Result<Value> {
 /// lead's company there.
 fn notify_leads(server: &TestServer, slack: &Slack, tessellation: &str) -> Result<()> {
     server.user_with_roles("notifier", json!([{"name":"reader","tessellations":[tessellation]}]))?;
-    let user = server.user_id("notifier")?;
+    let user = server.principal_ref("notifier")?;
     let connection = json!({
         "id":"slack", "name":"Slack", "provider":"slack", "account_id":"workspace", "owner":user, "principal_user_id":user,
         "credential":slack.webhook("rehearsal"), "destination_tessellations":[], "allowed_destinations":["sales"], "enabled":true

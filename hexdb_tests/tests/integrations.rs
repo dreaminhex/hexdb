@@ -68,7 +68,7 @@ fn connection_management_is_isolated_redacted_and_survives_restart() -> Result<(
     for i in 0..4 {
         let tessellation = format!("crm{i}");
         server.user_with_roles(&format!("source-{i}"), json!([{"name":"writer","tessellations":[tessellation]}]))?;
-        let id = server.user_id(&format!("source-{i}"))?;
+        let id = server.principal_ref(&format!("source-{i}"))?;
         let credential = if i < 2 { slack.webhook(&format!("channel-{i}-secret")) } else { format!("hubspot-token-{i}") };
         let body = json!({
             "id":format!("connection-{i}"), "name":format!("connection {i}"),
@@ -298,7 +298,7 @@ fn a_real_slack_channel_gets_the_message_when_configured() -> Result<()> {
     let Ok(webhook) = std::env::var("HEXDB_TEST_SLACK_WEBHOOK") else { return Ok(()) };
     let server = TestServer::start()?;
     server.user_with_roles("slack-smoke", json!([{"name":"reader","tessellations":["smoke"]}]))?;
-    let id = server.user_id("slack-smoke")?;
+    let id = server.principal_ref("slack-smoke")?;
     let connection = json!({
         "id":"smoke", "name":"Slack smoke test", "provider":"slack", "account_id":"test-workspace",
         "owner":id, "principal_user_id":id, "credential":webhook, "allowed_destinations":["smoke"], "enabled":true
@@ -347,12 +347,12 @@ fn hubspot_contacts_backfill_quietly_and_new_contacts_notify_once() -> Result<()
         network_toml: "public_url = \"https://db.example\"".into(),
         ..Default::default()
     })?;
-    let user_id = |login: &str, roles: Value| -> Result<String> {
+    let create_principal = |login: &str, roles: Value| -> Result<String> {
         server.user_with_roles(login, roles)?;
-        server.user_id(login)
+        server.principal_ref(login)
     };
-    let importer = user_id("hubspot-importer", json!([{"name":"writer","tessellations":["crm_contacts"]}]))?;
-    let notifier = user_id("slack-notifier", json!([{"name":"reader","tessellations":["crm_contacts"]}]))?;
+    let importer = create_principal("hubspot-importer", json!([{"name":"writer","tessellations":["crm_contacts"]}]))?;
+    let notifier = create_principal("slack-notifier", json!([{"name":"reader","tessellations":["crm_contacts"]}]))?;
     for (i, lifecycle) in ["customer", "lead", "customer"].iter().enumerate() {
         hub.put(&format!("20{i}"), json!({ "email": format!("c{i}@x"), "company": format!("Co {i}"), "lifecyclestage": lifecycle, "phone": "not-imported" }));
     }
@@ -430,7 +430,7 @@ fn a_real_hubspot_account_imports_when_configured() -> Result<()> {
     let Ok(token) = std::env::var("HEXDB_TEST_HUBSPOT_TOKEN") else { return Ok(()) };
     let server = TestServer::start()?;
     server.user_with_roles("hubspot-smoke", json!([{"name":"writer","tessellations":["hubspot_smoke"]}]))?;
-    let id = server.user_id("hubspot-smoke")?;
+    let id = server.principal_ref("hubspot-smoke")?;
     let connection = json!({
         "id":"hub", "name":"HubSpot smoke test", "provider":"hubspot", "account_id":"test-account", "owner":id, "principal_user_id":id,
         "credential":token, "destination_tessellations":["hubspot_smoke"], "enabled":true

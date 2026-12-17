@@ -493,10 +493,10 @@ join_as = \"p2\"
         assert_eq!((delivery.body["status"]["outbox"].as_u64(), delivery.body["status"]["active"].as_u64()), (Some(0), Some(0)), "{}", delivery.body);
     }
     a.user_with_roles("notifier", json!([{ "name": "reader", "tessellations": ["orders"] }]))?;
-    let notifier_id = a.user_id("notifier")?;
+    let notifier_ref = a.principal_ref("notifier")?;
     let connection = json!({
         "id": "slack", "name": "Slack", "provider": "slack", "account_id": "workspace",
-        "owner": notifier_id, "principal_user_id": notifier_id, "credential": slack.webhook("partitions"),
+        "owner": notifier_ref, "principal_user_id": notifier_ref, "credential": slack.webhook("partitions"),
         "allowed_destinations": ["sales"], "enabled": true
     });
     let res = a.request(Method::POST, "/integrations/connections", Some(&connection), &[])?;
