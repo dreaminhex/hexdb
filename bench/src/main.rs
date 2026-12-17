@@ -6,6 +6,8 @@
 //!   cargo run --release -p hexdb_bench -- compare <A/hexdb_api> <B/hexdb_api> [rounds] [--only single,lattice,queues]
 //!                                                 two versions on this machine, alternating
 //!                                                 (p50/p95/p99, throughput, RSS; see compare.rs)
+//!   cargo run --release -p hexdb_bench -- integrations <3.1.7/hexdb_api> <3.2/hexdb_api> [rounds] [--limit n]
+//!                                                 the integrations performance gate (see integrations.rs)
 //!   cargo run --release -p hexdb_bench -- failover [interval] [runs]   only failover, repeated
 //!
 //! HEXDB_BENCH_LABEL (for example "debian-docker") names the environment in the
@@ -18,6 +20,7 @@
 //! bench/results/.
 
 mod compare;
+mod integrations;
 mod scenarios;
 
 use anyhow::{bail, Context, Result};
@@ -759,6 +762,9 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("compare") {
         return compare::run(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("integrations") {
+        return integrations::run(&args[1..]);
     }
     // Only the failover measurement, repeated: `failover [interval seconds] [runs]`, against
     // the release hexdb_api built next to this program.

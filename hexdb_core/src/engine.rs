@@ -315,6 +315,8 @@ pub struct HexDBEngine {
     pub(crate) integration_rescan: std::sync::atomic::AtomicBool,
     pub(crate) integration_schedule: std::sync::Mutex<HashMap<Ulid, i64>>,
     pub(crate) integration_sending: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Connection -> when it may send again (the provider asked it to wait).
+    pub(crate) integration_paced: std::sync::Mutex<HashMap<String, i64>>,
     pub(crate) integration_adapters: std::sync::RwLock<HashMap<String, Arc<dyn crate::integrations::DeliveryAdapter>>>,
     pub(crate) integration_fresh: std::sync::Mutex<Option<std::time::Instant>>,
     pub(crate) integration_sends: tokio::sync::Semaphore,
@@ -676,6 +678,7 @@ impl HexDBEngine {
             integration_rescan: Default::default(),
             integration_schedule: Default::default(),
             integration_sending: Default::default(),
+            integration_paced: Default::default(),
             integration_adapters: std::sync::RwLock::new(integration_adapters),
             integration_fresh: Default::default(),
             integration_sends: tokio::sync::Semaphore::new(integration_concurrency),

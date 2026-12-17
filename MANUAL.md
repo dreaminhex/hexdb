@@ -1931,7 +1931,7 @@ says what an operator can do:
 | Slack's answer | Delivery | What to do |
 |---|---|---|
 | Message accepted | `delivered` | Nothing |
-| 429, rate limited | `retry`, after Slack's `Retry-After` | Nothing; it's sent when Slack allows |
+| 429, rate limited | `retry`, after Slack's `Retry-After`; the connection's other deliveries wait as long | Nothing; they're sent when Slack allows (a replay sends now) |
 | 503, or no connection made | `retry`, with backoff | Nothing; nothing was sent |
 | `channel_is_archived` | `dead_letter` | Unarchive the channel or rotate the credential to another channel's webhook, then replay |
 | `channel_not_found`, `no_service`, `invalid_token` | `dead_letter` | The channel or app was removed: create a new webhook, rotate the credential, then replay |
@@ -2012,9 +2012,10 @@ records. The import reads HubSpot's CRM API version 3
 
 **How delivery works.**
 
-- *Capture.* A document created in a tessellation that an enabled rule watches is
-  recorded in the same commit as the write, so a write that succeeds has its event
-  and one that fails has none. Only the fields a rule needs are kept (its filter
+- *Capture.* A document created in a tessellation that an enabled rule watches,
+  and that matches the rule's filter, is recorded in the same commit as the write,
+  so a write that succeeds has its event and one that fails has none. A creation
+  that matches no rule's filter is not recorded at all. Only the fields a rule needs are kept (its filter
   and fields, and the fields the connection user's row filters read), sealed with
   the lattice key. Creations in tessellations no rule watches cost nothing. Each
   partition captures and delivers its own documents' events.
@@ -2031,6 +2032,13 @@ records. The import reads HubSpot's CRM API version 3
   the provider may have accepted it. Failed sends are retried with backoff (or
   the provider's `Retry-After`, up to 24 hours) and, after 10 attempts, become
   `dead_letter`.
+- *Provider waits.* When a provider asks a connection to wait (a 429 with
+  `Retry-After`) or a send fails and is retried later, every delivery on that
+  connection waits too, including ones captured meanwhile, so a rate limit is
+  never hammered. A new Overseer keeps the wait. An operator's replay ends it.
+- *Failover.* Deliveries are replicated with the partition. When its Overseer is
+  lost, the new one carries on: waiting deliveries are sent once, and one that
+  was being sent at that moment becomes `outcome_unknown`.
 - *Bounded backlog.* When a partition holds `integrations.max_backlog` unfinished
   deliveries, capture stops and counts the events it misses, shown in the
   delivery status, until an administrator resumes it.

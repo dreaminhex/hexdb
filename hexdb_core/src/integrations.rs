@@ -696,7 +696,9 @@ pub(crate) struct CaptureIndex {
 }
 
 struct CaptureEntry {
-    rules: Vec<CapturedRule>,
+    /// Each rule with its filter: a creation no rule's filter matches can never be
+    /// delivered, so it isn't captured at all.
+    rules: Vec<(CapturedRule, Filter)>,
     fields: CapturedFields,
 }
 
@@ -1068,15 +1070,15 @@ impl HexDBEngine {
             let principal = users::principal_for(self, &stored.connection.principal_user_id, "integration").await.ok();
             for tessellation in &rule.tessellations {
                 let scope = principal.as_ref().map(|p| p.scope(tessellation, Action::Read)).unwrap_or_default();
-                let fields = match needed_fields(&rule, &scope) {
-                    Ok(fields) => fields,
-                    Err(_) => {
+                let (fields, filter) = match (needed_fields(&rule, &scope), Filter::parse(&rule.filter)) {
+                    (Ok(fields), Ok(filter)) => (fields, filter),
+                    _ => {
                         tracing::warn!("⚠️ Integration rule '{}' has an invalid filter; it captures nothing.", rule.id);
                         continue;
                     }
                 };
                 let entry = index.tessellations.entry(tessellation.clone()).or_insert_with(|| CaptureEntry { rules: Vec::new(), fields: CapturedFields::none() });
-                entry.rules.push(CapturedRule { rule_id: rule.id.clone(), revision: rule.revision });
+                entry.rules.push((CapturedRule { rule_id: rule.id.clone(), revision: rule.revision }, filter));
                 entry.fields.add(fields);
             }
         }
@@ -1106,7 +1108,14 @@ impl HexDBEngine {
             }
             let seq = first + i as u64;
             let operation = "document.created";
-            let full = crate::sealed::unsealed(document).data_json();
+            let unsealed = crate::sealed::unsealed(document);
+            // Only the rules whose filter the new document matches; none, nothing to capture.
+            let rules: Vec<CapturedRule> = entry.rules.iter().filter(|(_, filter)| filter.matches(&unsealed)).map(|(rule, _)| rule.clone()).collect();
+            if rules.is_empty() {
+                continue;
+            }
+            let full = unsealed.data_json();
+            drop(unsealed);
             // A backfilled or reconciled import is a copy of what exists elsewhere, not a
             // new record: only a live import counts (and only HexDB's own, signed).
             if imports::ImportMeta::verify(self, &item.key.tessellation, document.id, &full).is_some_and(|meta| meta.origin != "live") {
@@ -1124,7 +1133,7 @@ impl HexDBEngine {
                 source_id: document.id.to_string(),
                 operation: operation.into(),
                 origin: origin.map(str::to_string),
-                rules: entry.rules.clone(),
+                rules,
                 fields: entry.fields.clone(),
                 snapshot,
                 created: now,
@@ -1489,7 +1498,8 @@ impl HexDBEngine {
 
     /// Rebuild the worker's schedule of sendable intents from storage.
     async fn rescan_integration_schedule(&self) -> Result<()> {
-        let (mut schedule, mut states) = (HashMap::new(), HashMap::new());
+        let (mut schedule, mut states, mut paced) = (HashMap::new(), HashMap::new(), HashMap::<String, i64>::new());
+        let now = now_ms();
         if self.tessellation_exists(DELIVERY_INTENTS_TESSELLATION) {
             let mut after = None;
             loop {
@@ -1498,6 +1508,12 @@ impl HexDBEngine {
                     let intent: DeliveryIntent = read_stored(doc)?;
                     if matches!(intent.state, DeliveryState::Pending | DeliveryState::Retry | DeliveryState::Sending) {
                         schedule.insert(doc.id, intent.next_attempt_ms);
+                    }
+                    // A delivery waiting to retry keeps its whole connection waiting, also
+                    // on a new Overseer: the provider limits the connection, not one message.
+                    if intent.state == DeliveryState::Retry && intent.next_attempt_ms > now && intent.next_attempt_ms != i64::MAX {
+                        let at = paced.entry(intent.connection_id.clone()).or_insert(intent.next_attempt_ms);
+                        *at = (*at).min(intent.next_attempt_ms);
                     }
                     states.insert(doc.id, intent.state);
                 }
@@ -1509,6 +1525,7 @@ impl HexDBEngine {
         }
         *self.integration_schedule.lock().unwrap() = schedule;
         *self.integration_states.lock().unwrap() = states;
+        *self.integration_paced.lock().unwrap() = paced;
         Ok(())
     }
 
@@ -1676,7 +1693,15 @@ impl HexDBEngine {
                 Err(e) => return Err(e),
             }
         };
-        Ok((intent.state == DeliveryState::Retry).then_some(intent.next_attempt_ms))
+        if intent.state != DeliveryState::Retry {
+            return Ok(None);
+        }
+        // The provider answered "later": the whole connection waits that long (a paused
+        // rule or a hold, above, delays only its own deliveries).
+        if intent.next_attempt_ms > now_ms() {
+            self.integration_paced.lock().unwrap().insert(intent.connection_id.clone(), intent.next_attempt_ms);
+        }
+        Ok(Some(intent.next_attempt_ms))
     }
 
     /// Record an attempt's outcome and the intent's new state in one commit.
@@ -1826,6 +1851,8 @@ impl HexDBEngine {
         intent.next_attempt_ms = now;
         intent.updated = now;
         self.save_intent(&mut intent, Vec::new()).await?;
+        // An operator's replay means now: it ends the connection's wait for the provider.
+        self.integration_paced.lock().unwrap().remove(&intent.connection_id);
         self.audit(&actor.login, "integration.delivery.replay", &intent.id, json!({
             "event": intent.event_id, "rule": intent.rule_id, "destination": intent.destination,
             "from": previous, "may_duplicate": previous == DeliveryState::OutcomeUnknown,
@@ -1856,7 +1883,7 @@ impl HexDBEngine {
         let (capturing, activated_seq) = {
             let index = self.integration_capture.read().unwrap().clone();
             let mut capturing: Vec<CaptureSummary> = index.tessellations.iter()
-                .map(|(t, e)| CaptureSummary { tessellation: t.clone(), rules: e.rules.clone() }).collect();
+                .map(|(t, e)| CaptureSummary { tessellation: t.clone(), rules: e.rules.iter().map(|(rule, _)| rule.clone()).collect() }).collect();
             capturing.sort_by(|a, b| a.tessellation.cmp(&b.tessellation));
             (capturing, index.activated_seq)
         };
@@ -2058,8 +2085,8 @@ pub fn spawn_delivery_worker(engine: Arc<HexDBEngine>, shutdown: tokio::sync::wa
     });
 }
 
-/// Start sending what's due: each connection's deliveries in order, one at a time, a
-/// task per connection not already sending.
+/// Start sending what's due: each connection's deliveries one at a time, a task per
+/// connection not already sending or told by its provider to wait.
 async fn dispatch_due(engine: &Arc<HexDBEngine>, connections: &mut tokio::task::JoinSet<()>) {
     let now = now_ms();
     let due = engine.take_due_integration_intents(now).await;
@@ -2071,6 +2098,15 @@ async fn dispatch_due(engine: &Arc<HexDBEngine>, connections: &mut tokio::task::
         groups.entry(connection).or_default().push(id);
     }
     for (connection, ids) in groups {
+        // The provider asked this connection to wait: everything it has waits as long,
+        // including deliveries captured since.
+        let paced = engine.integration_paced.lock().unwrap().get(&connection).copied().filter(|at| *at > now);
+        if let Some(at) = paced {
+            for id in ids {
+                engine.reschedule(id, at);
+            }
+            continue;
+        }
         let busy = !engine.integration_sending.lock().unwrap().insert(connection.clone());
         if busy {
             for id in ids {
@@ -2423,7 +2459,9 @@ mod tests {
         engine.insert_json("crm", json!({"region": "east", "status": "customer", "company": "B"}), None).await.unwrap();
         // A row the principal can't read isn't for its rules.
         engine.insert_json("crm", json!({"region": "west", "status": "lead", "company": "C"}), None).await.unwrap();
-        assert_eq!(engine.capture_integration_outbox().await.unwrap(), 3);
+        // The customer matches no rule's filter, so it was never captured; the west lead
+        // was (its row is decided at send time, as the connection user is then).
+        assert_eq!(engine.capture_integration_outbox().await.unwrap(), 2);
         assert!(outbox(&engine).await.is_empty(), "captured records are consumed in the same commit");
         let intents = active(&engine).await;
         assert_eq!(intents.len(), 1);

@@ -932,6 +932,10 @@ pub struct SimulatedSlack {
     pub base: String,
     received: Arc<Mutex<Vec<String>>>,
     script: Arc<Mutex<VecDeque<SlackReply>>>,
+    /// Messages accepted per second before a 429 (Slack allows about one), and the
+    /// current window: its start and how many it accepted.
+    limit: Arc<Mutex<Option<(u32, Instant, u32)>>>,
+    posted: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SimulatedSlack {
@@ -939,7 +943,9 @@ impl SimulatedSlack {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let base = format!("http://{}", listener.local_addr()?);
         let (received, script) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(VecDeque::new())));
-        let (sink, replies) = (received.clone(), script.clone());
+        let limit = Arc::new(Mutex::new(None::<(u32, Instant, u32)>));
+        let posted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sink, replies, window, accepted) = (received.clone(), script.clone(), limit.clone(), posted.clone());
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream);
@@ -958,9 +964,22 @@ impl SimulatedSlack {
                     continue;
                 }
                 sink.lock().unwrap().push(String::from_utf8_lossy(&body).to_string());
-                let reply = replies.lock().unwrap().pop_front().unwrap_or(SlackReply::Ok);
+                let mut reply = replies.lock().unwrap().pop_front().unwrap_or(SlackReply::Ok);
+                if let (SlackReply::Ok, Some((per_second, start, accepted))) = (reply, window.lock().unwrap().as_mut()) {
+                    if start.elapsed() >= Duration::from_secs(1) {
+                        (*start, *accepted) = (Instant::now(), 0);
+                    }
+                    if *accepted >= *per_second {
+                        reply = SlackReply::Throttled(1);
+                    } else {
+                        *accepted += 1;
+                    }
+                }
                 let (status, headers, text) = match reply {
-                    SlackReply::Ok => ("200 OK", String::new(), "ok"),
+                    SlackReply::Ok => {
+                        accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ("200 OK", String::new(), "ok")
+                    }
                     SlackReply::Archived => ("410 Gone", String::new(), "channel_is_archived"),
                     SlackReply::Throttled(seconds) => ("429 Too Many Requests", format!("retry-after: {seconds}\r\n"), "rate_limited"),
                     SlackReply::Close => continue,
@@ -969,11 +988,22 @@ impl SimulatedSlack {
                 let _ = stream.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{text}", text.len()).as_bytes());
             }
         });
-        Ok(SimulatedSlack { base, received, script })
+        Ok(SimulatedSlack { base, received, script, limit, posted })
     }
 
     pub fn webhook(&self, name: &str) -> String {
         format!("{}/services/T0/B0/{name}", self.base)
+    }
+
+    /// Accept at most `per_second` messages a second and answer the rest 429 with
+    /// Retry-After: 1, as Slack rate limits a webhook; `None` lifts the limit.
+    pub fn limit(&self, per_second: Option<u32>) {
+        *self.limit.lock().unwrap() = per_second.map(|n| (n, Instant::now(), 0));
+    }
+
+    /// Messages answered 200 (throttled and refused ones are received but not posted).
+    pub fn posted(&self) -> usize {
+        self.posted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn then(&self, replies: &[SlackReply]) {
