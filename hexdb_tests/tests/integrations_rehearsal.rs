@@ -44,8 +44,8 @@ fn unfinished(server: &TestServer) -> Result<Value> {
 /// A Slack connection run as a reader of `tessellation`, and a rule posting each new
 /// lead's company there.
 fn notify_leads(server: &TestServer, slack: &Slack, tessellation: &str) -> Result<()> {
-    let key = server.user_with_roles("notifier", json!([{"name":"reader","tessellations":[tessellation]}]))?;
-    let user = server.request_as(Some(&key), Method::GET, "/auth/me", None, &[])?.body["user_id"].as_str().unwrap_or_default().to_string();
+    server.user_with_roles("notifier", json!([{"name":"reader","tessellations":[tessellation]}]))?;
+    let user = server.user_id("notifier")?;
     let connection = json!({
         "id":"slack", "name":"Slack", "provider":"slack", "account_id":"workspace", "owner":user, "principal_user_id":user,
         "credential":slack.webhook("rehearsal"), "destination_tessellations":[], "allowed_destinations":["sales"], "enabled":true

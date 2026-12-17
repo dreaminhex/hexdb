@@ -184,9 +184,8 @@ fn one(which: usize, bin: &Path, docs: &[Vec<u8>], limit: u32, out: &mut Variant
 /// A Slack connection run as a non-administrator reader of both tessellations, and a
 /// rule on them that matches every write (`active`) or none (`idle`).
 fn configure(server: &TestServer, slack: &SimulatedSlack, active: bool) -> Result<()> {
-    let key = server.user_with_roles("integration", json!([{"name":"reader","tessellations":["singles","concurrent"]}]))?;
-    let me = server.request_as(Some(&key), Method::GET, "/auth/me", None, &[])?.body;
-    let user = me["user_id"].as_str().context("no user id")?;
+    server.user_with_roles("integration", json!([{"name":"reader","tessellations":["singles","concurrent"]}]))?;
+    let user = server.user_id("integration")?;
     let connection = json!({
         "id":"bench", "name":"bench", "provider":"slack", "account_id":"bench", "owner":user, "principal_user_id":user,
         "credential":slack.webhook("bench"), "destination_tessellations":[], "allowed_destinations":["bench"], "enabled":true
