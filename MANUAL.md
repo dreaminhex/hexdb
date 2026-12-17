@@ -1888,7 +1888,7 @@ Other kinds of function receive the values their declared parameters name; for e
 
 ## 18. Plugins
 
-### Integration connections (in development)
+### Integrations: Slack and HubSpot
 
 The `/integrations` API stores connections, notification rules and import jobs,
 delivers rule notifications to Slack durably, and imports HubSpot contacts on a
@@ -2110,6 +2110,91 @@ concurrency = 4        # sends in flight per hex (one at a time per connection)
 slack_hosts = ["hooks.slack.com"]  # hosts a Slack webhook may be on
 hubspot_api = "https://api.hubapi.com"  # HubSpot's API (change only for a relay)
 private_networks = false  # true lets webhooks and the HubSpot API use http and private addresses (a relay)
+```
+
+#### Supported topologies
+
+- *Single hex, and lattices with replicas.* Deliveries and imports run on the
+  Overseer and are replicated with its data. After a failover the new Overseer
+  continues them (see Failover above).
+- *Partitioned lattices.* Each partition captures and delivers its own
+  documents' events; the Deliveries tab and `/integrations/delivery/{partition}`
+  show one partition at a time. HubSpot imports run on partition 0's Overseer and
+  write each contact to the partition that owns it. Configuration lives on
+  partition 0; other partitions wait for its latest revision before sending.
+- *Restores and clones.* A lattice restored from a backup or a point in time
+  holds delivery until an administrator reconciles it. A clone is a restore.
+- *Not supported.* Two lattices sharing one webhook or one HubSpot import into
+  the same destination: each would post or write on its own.
+
+#### Upgrading to 3.2
+
+Nothing to do. Integrations start empty, and a lattice without connections
+behaves as in 3.1. Existing review alert channels (`alerts.chat`), plugins,
+users, keys and roles are kept as they are. Upgrade every hex of a lattice
+before creating connections: only 3.2 hexes deliver, so a failover to a 3.1
+hex would stop delivery.
+
+#### Troubleshooting
+
+| What you see | Why | What to do |
+|---|---|---|
+| Nothing posts; deliveries `pending` | The rule or connection is paused, or delivery is held after a restore | Resume it, or reconcile the hold (Deliveries tab) |
+| Deliveries `retry` with `429` | Slack is rate limiting the webhook (about one message a second) | Nothing; the connection waits as long as Slack asks |
+| `dead_letter` with `field_protected` | A rule field is masked or hidden for the connection user | Give that user read access to the field, or remove it from the rule, then replay |
+| `dead_letter` with `channel_is_archived`, `channel_not_found`, `no_service`, `invalid_token` | The channel or Slack app changed | See the Slack table above, rotate the credential, replay |
+| `outcome_unknown` | Slack may have posted it (a timeout or dropped connection after sending, or marked after a restore) | Look in the channel; replay only if it's missing |
+| Capture stopped at the backlog limit | `integrations.max_backlog` unfinished deliveries | Fix the cause, discard what isn't needed, then resume capture; events in between are missed |
+| Import `credential_rejected` or `missing_scope` | The HubSpot token was revoked or lacks `crm.objects.contacts.read` | Reconnect with a new token; the run continues from its checkpoint |
+| Import `throttled` | HubSpot's rate limit | Nothing; it waits as HubSpot asks |
+| Rejected contacts | The import user can't write those rows or fields | Fix its permissions; the next reconciliation retries them |
+| A rule never fires for imported contacts | Backfilled and reconciled contacts aren't new | Expected: only contacts created in HubSpot after the backfill notify |
+
+#### Performance
+
+Measured with `hexdb_bench integrations` on one Windows machine (Intel
+i9-12900H, 3 rounds, rotating order), 2,000 single inserts then 4,000 from 8
+clients on a single hex, against 3.1.7 on the same machine
+(`bench/results/integrations-windows-3.1.7-3.1.7+24a0468.md`):
+
+| Integrations | Insert p95 (one client) | Insert p95 (8 clients) | Writes/s |
+|---|---|---|---|
+| 3.1.7 | 3.29 ms | 5.08 ms | 743 |
+| 3.2, none configured | 3.16 ms (-4.0%) | 5.23 ms (+3.0%) | 798 |
+| 3.2, rule watching the tessellation, no match | 3.26 ms (-0.9%) | 5.04 ms (-0.7%) | 808 |
+| 3.2, every write notifies, Slack throttled | 4.87 ms (+48%) | 6.69 ms (+32%) | 534 |
+
+Each round's p95 is in the report; they varied by up to 14% between rounds
+with no rule matching (25% when every write notifies). When every write notifies, each write
+also records its event, and the worker's commits share the disk with the
+writes. With Slack throttled to 20 messages a second, the 5,870 messages queued
+by the end of the writes took 402 s to drain (about 15 a second, one at a time
+on the connection), every message posted once, with no dead letters, and the
+server's memory was about 45 MB higher while the backlog was queued.
+
+#### Testing with your own Slack and HubSpot
+
+The end-to-end tests run against simulated providers. Two opt-in tests use real
+ones and print only redacted evidence (states, attempt counts and codes):
+
+```powershell
+$env:HEXDB_TEST_SLACK_WEBHOOK = "https://hooks.slack.com/services/..."   # a test channel
+$env:HEXDB_TEST_HUBSPOT_TOKEN = "pat-..."                                # a test account, contacts read only
+cargo test -p hexdb_tests --test integrations -- --nocapture real
+```
+
+The upgrade rehearsal runs a previous release's `hexdb_api` on a configured
+lattice, then this build on the same data:
+
+```powershell
+$env:HEXDB_TEST_PREVIOUS_SERVER = "C:\path\to\hexdb-v3.1.7\hexdb_api.exe"
+cargo test -p hexdb_tests --test integrations_rehearsal
+```
+
+The performance gate compares a previous release with this build:
+
+```powershell
+cargo run --release -p hexdb_bench -- integrations <previous hexdb_api> <this hexdb_api> 3 --limit 20
 ```
 
 Plugins extend HexDB without changing it. Each is a folder with a `plugin.toml` manifest, listed in the registry (`plugins.registry`, default `plugins.json` next to the config file):

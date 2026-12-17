@@ -258,3 +258,21 @@ captured for rules. Archived and merged contacts are marked, not deleted; an
 absent contact keeps its last known record. OAuth for multi-account remains for
 a later step.
 
+
+### Decision update, 2026-12-17: rehearsal findings (#95)
+
+The performance gate found that a rule watching a tessellation cost every
+creation an outbox record and a worker commit even when its filter matched
+nothing: +52% p95 for single inserts. Capture now evaluates each enabled rule's
+filter in the source commit and records only creations some rule matches. This
+changes no outcome: event is `document.created`, so a creation that doesn't
+match at commit can never be delivered. Row filters and permissions are still
+decided at send time. After the change the idle variant is within 1% of 3.1.7.
+
+The failover rehearsal found that a provider's `Retry-After` held only the
+deliveries in the same dispatch pass: a creation captured during the wait was
+sent at once, and a new Overseer forgot the wait. A retry answer now holds the
+whole connection until its time, the worker rebuilds that from stored `retry`
+deliveries when it rescans, and an operator's replay ends it. Waits that aren't
+the provider's (a paused rule, a hold, configuration freshness) still delay
+only their own deliveries.
