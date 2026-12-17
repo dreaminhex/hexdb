@@ -234,13 +234,15 @@ impl Aggregation {
                 .iter()
                 .map(|p| resolve(&json, p).first().map(|v| (*v).clone()).unwrap_or(Value::Null))
                 .collect();
-            let id = serde_json::to_string(&key).unwrap_or_default();
-            if !groups.contains_key(&id) && groups.len() >= MAX_GROUPS {
-                return Err(invalid(format!("more than {} groups; group by fewer or coarser fields.", MAX_GROUPS)));
-            }
-            let (_, accs) = groups
-                .entry(id)
-                .or_insert_with(|| (key, self.aggregates.iter().map(|a| Accumulator::new(a.op)).collect()));
+            // No grouping columns means a single bucket for the entire query.
+            let id = if key.is_empty() { String::new() } else { serde_json::to_string(&key).unwrap_or_default() };
+            let at_cap = groups.len() >= MAX_GROUPS;
+            use std::collections::btree_map::Entry;
+            let (_, accs) = match groups.entry(id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(_) if at_cap => return Err(invalid(format!("more than {} groups; group by fewer or coarser fields.", MAX_GROUPS))),
+                Entry::Vacant(entry) => entry.insert((key, self.aggregates.iter().map(|a| Accumulator::new(a.op)).collect())),
+            };
             for (acc, path) in accs.iter_mut().zip(&agg_paths) {
                 match path {
                     None => acc.add_document(),
@@ -253,7 +255,12 @@ impl Aggregation {
             groups.insert(String::new(), (Vec::new(), self.aggregates.iter().map(|a| Accumulator::new(a.op)).collect()));
         }
 
-        let mut rows: Vec<Map<String, Value>> = groups
+        let total_groups = groups.len();
+        let end = self.offset.saturating_add(self.limit);
+        if self.limit == 0 || self.offset >= total_groups {
+            return Ok(AggregateResult { rows: Vec::new(), total_groups, matched });
+        }
+        let rows = groups
             .into_values()
             .map(|(key, accs)| {
                 let mut row = Map::new();
@@ -264,15 +271,14 @@ impl Aggregation {
                     row.insert(spec.name.clone(), acc.finish());
                 }
                 row
-            })
-            .collect();
+            });
 
         let sort: Vec<SortKey> = if self.sort.is_empty() {
             self.group_by.iter().map(|g| SortKey { field: g.clone(), descending: false }).collect()
         } else {
             self.sort.clone()
         };
-        rows.sort_by(|a, b| {
+        let compare = |a: &Map<String, Value>, b: &Map<String, Value>| {
             for key in &sort {
                 let ord = sort_order(a.get(&key.field), b.get(&key.field));
                 let ord = if key.descending { ord.reverse() } else { ord };
@@ -281,10 +287,22 @@ impl Aggregation {
                 }
             }
             Ordering::Equal
-        });
-
-        let total_groups = rows.len();
-        let rows = rows.into_iter().skip(self.offset).take(self.limit).collect();
+        };
+        let rows = if end <= total_groups / 4 {
+            // Preserve BTreeMap order on ties even when selection divides a tie.
+            type Ranked = (usize, Map<String, Value>);
+            let ranked = |(ia, a): &Ranked, (ib, b): &Ranked| compare(a, b).then_with(|| ia.cmp(ib));
+            let mut prefix: Vec<_> = rows.enumerate().collect();
+            prefix.select_nth_unstable_by(end, ranked);
+            prefix.truncate(end);
+            prefix.sort_unstable_by(ranked);
+            prefix.into_iter().skip(self.offset).map(|(_, row)| row).collect()
+        } else {
+            // Full pages avoid carrying ordinals and retain the adaptive stable sort.
+            let mut all: Vec<_> = rows.collect();
+            all.sort_by(compare);
+            all.into_iter().skip(self.offset).take(self.limit).collect()
+        };
         Ok(AggregateResult { rows, total_groups, matched })
     }
 }
@@ -444,6 +462,61 @@ mod tests {
         let all = docs();
         let matched: Vec<&Document> = all.iter().filter(|d| agg.filter.matches(d)).collect();
         agg.run(matched).unwrap()
+    }
+
+    fn grouped_docs(n: usize) -> Vec<Document> {
+        (0..n).map(|i| Document {
+            id: Ulid::generate(), tessellation: "t".into(),
+            data: infer_fields_from_json(&json!({"g": i, "v": i % 7})), ttl: None,
+        }).collect()
+    }
+
+    #[test]
+    fn group_pages_preserve_ties_counts_and_offsets() {
+        let input = grouped_docs(131);
+        for sort in [json!([]), json!([{"field":"sum", "descending":true}]), json!([{"field":"count"}])] {
+            let mut agg = Aggregation::from_json(&json!({"group_by":"g", "aggregates":{"sum":{"$sum":"v"}, "count":{"$count":"*"}}, "sort":sort})).unwrap();
+            let all = agg.run(&input).unwrap();
+            if sort == json!([{"field":"count"}]) {
+                // Serialized group keys sort lexically, even for numeric columns.
+                let mut ids: Vec<_> = (0..131).collect();
+                ids.sort_by_key(|id| format!("[{id}]"));
+                for (row, id) in all.rows.iter().zip(ids) {
+                    assert_eq!(row["g"], json!(id));
+                }
+            }
+            for (offset, limit) in [(0, 0), (3, 25), (56, 8), (110, 50), (usize::MAX, 2)] {
+                agg.limit = limit;
+                agg.offset = offset;
+                let page = agg.run(&input).unwrap();
+                assert_eq!(page.total_groups, 131);
+                assert_eq!(page.matched, 131);
+                assert_eq!(page.rows, all.rows.iter().skip(offset).take(limit).cloned().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release benchmark"]
+    fn bench_group_pages() {
+        let input = grouped_docs(MAX_GROUPS + 1);
+        let mut agg = Aggregation::from_json(&json!({"group_by":"g","aggregates":{"sum":{"$sum":"v"}},"sort":[{"field":"sum"}]})).unwrap();
+        for n in [10, 1000, MAX_GROUPS] {
+            for round in 0..5 {
+                for limit in [25, n] {
+                    agg.limit = limit;
+                    let start = std::time::Instant::now();
+                    let result = agg.run(&input[..n]).unwrap();
+                    let elapsed = start.elapsed();
+                    assert_eq!(result.total_groups, n);
+                    assert_eq!(result.rows.len(), n.min(limit));
+                    eprintln!("groups={n} limit={limit} round={round} elapsed={elapsed:?}");
+                }
+            }
+        }
+        agg.limit = 1;
+        assert_eq!(agg.run(input[..MAX_GROUPS].iter().chain(&input[..1])).unwrap().matched, MAX_GROUPS + 1);
+        assert!(agg.run(&input).is_err());
     }
 
     #[test]

@@ -6,6 +6,12 @@ HexDB is a document database written in Rust. Documents are JSON, grouped into c
 
 The [technical manual](MANUAL.md) covers every feature in depth, including how the storage engine, encryption, replication and indexes work.
 
+## Scanner availability
+
+Set `clamav.highAvailability=true` on clusters with at least two schedulable nodes and 6 GiB free for scanner requests. Each pod needs its own signature download and up to 4 GiB at reload. Stagger restarts and monitor signature age, update rate limits, ready endpoints, upload latency and retries. Readiness checks daemon response, not the age of the definitions. Drains respect a one-pod disruption budget. Rollouts replace one pod at a time without a third node. A single node cannot satisfy the placement rule.
+
+Before enabling in production, upload a clean fixture while draining one node in staging. Check continued service through the second endpoint, then restore the node. In a disposable namespace, scale both scanners down, verify holds (503) and no visible file, restore two ready pods and verify one successful retry. Never disable scanning to handle downtime.
+
 ## Features
 
 - **Documents and queries.** Insert, replace, patch, delete, bulk writes, upserts, update-by-filter, TTLs and idempotency keys. A JSON filter language with sorting and paging, shared by REST and GraphQL, and SQL `SELECT` (with `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and paging) translated onto it.
@@ -370,3 +376,7 @@ The end-to-end tests in `hexdb_tests` start real servers on free ports in tempor
 ## License
 
 HexDB is licensed under the [Apache License 2.0](LICENSE).
+
+### Image scan evidence
+
+The publishing workflow resolves both default images to tagged index digests, checks Helm's default and scanner-disabled manifests, and scans the Linux AMD64 and ARM64 manifests of each. The Helm job's `helm-image-scans` artifact contains the index references and Trivy reports. Missing reports, incomplete inventory, platform mismatch or High/Critical findings block chart publication. Artifact Hub excludes the upstream ClamAV image, so consult the separate artifact for scanner coverage. Image overrides and locally rendered source charts need their own verification. If changing registries, override the corresponding tag/digest as well. Refresh the chart for scanner engine updates. Runtime signature freshness is separate.

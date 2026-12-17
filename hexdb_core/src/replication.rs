@@ -948,6 +948,55 @@ impl Follower {
         Ok(())
     }
 
+    // If partition zero splits between polls, its old group feed correctly
+    // refuses this replica before it can see the map that moved it. A 409
+    // alone proves nothing. Read only signed system history from that same
+    // Overseer, without acknowledging or advancing either replication cursor.
+    async fn recover_split(&self, session: &Session) -> Result<bool> {
+        use crate::partitioning::PARTITIONS_TESSELLATION;
+        let engine = &self.engine;
+        let still_following = || {
+            engine.config.partitioning.enabled && !engine.is_oracle() && !engine.is_writable()
+                && engine.my_partition() == Some(0) && engine.in_my_group(&session.overseer_id)
+                && !crate::network::discovery::fenced_from(engine, &session.overseer_id)
+        };
+        if !still_following() {
+            return Ok(false);
+        }
+        let mut after = session.cursor;
+        let mut horizon = None;
+        loop {
+            let url = format!("{}/lattice/changes?after={}&wait=0&limit=1000&scope=system", session.base, after);
+            let batch: ChangeBatch = self.get_ok(&url).await?;
+            if batch.source_id != session.source_id || batch.last_seq <= after || !still_following() {
+                return Ok(false);
+            }
+            // Stop at the initial high-water mark even on a busy lattice.
+            let end = *horizon.get_or_insert(batch.published_seq);
+            let mut maps = Vec::new();
+            for change in batch.changes {
+                if change.tessellation != PARTITIONS_TESSELLATION || !matches!(change.kind, ChangeKind::Put) {
+                    continue;
+                }
+                if let Some(doc) = change.document.filter(|d| d.tessellation == PARTITIONS_TESSELLATION && Some(d.id) == change.id) {
+                    maps.push(ReplicaWrite::Put(doc));
+                }
+            }
+            if !maps.is_empty() {
+                engine.apply_system_replicated(maps, None).await?;
+                // Reuse normal validation, conflict handling and monotonic epoch checks.
+                engine.refresh_partition_map().await;
+                if !engine.in_my_group(&session.overseer_id) {
+                    return Ok(true);
+                }
+            }
+            after = batch.last_seq;
+            if after >= end {
+                return Ok(false);
+            }
+        }
+    }
+
     /// Long-poll the Overseer's change feed once and apply what arrives.
     async fn stream(&mut self) -> Result<Duration> {
         let (base, cursor, catalog_due) = {
@@ -978,6 +1027,13 @@ impl Follower {
                 self.session = None;
                 self.forget_cursor();
                 return Ok(Duration::ZERO);
+            }
+            Err(reqwest::StatusCode::CONFLICT) => {
+                if self.recover_split(self.session.as_ref().unwrap()).await? {
+                    self.session = None;
+                    return Ok(Duration::ZERO);
+                }
+                bail!("GET {} returned 409 Conflict", url);
             }
             Err(status) => return Err(anyhow!("GET {} returned {}", url, status)),
         };

@@ -86,6 +86,7 @@ pub fn run(args: &[String]) -> Result<()> {
         for which in order {
             println!("Round {} of {}: {}", round + 1, rounds, if which == 0 { "A" } else { "B" });
             let bin = &bins[which];
+            let before: BTreeMap<_, _> = results[which].latency.iter().map(|(&op, v)| (op, v.len())).collect();
             let context = || format!("round {} with {}", round + 1, bin.display());
             if scenarios.contains(&"single") {
                 one_round(bin, &orders, &mut results[which]).with_context(context)?;
@@ -96,7 +97,21 @@ pub fn run(args: &[String]) -> Result<()> {
             if scenarios.contains(&"queues") {
                 crate::scenarios::queues(bin, &mut results[which]).with_context(context)?;
             }
-
+            if let Some(dir) = std::env::var_os("HEXDB_BENCH_ROUNDS") {
+                let sample = &results[which];
+                let latency: BTreeMap<_, _> = sample.latency.iter().map(|(&op, v)| {
+                    let start = before.get(op).copied().unwrap_or_default();
+                    (op, &v[start..])
+                }).collect();
+                let data = serde_json::json!({
+                    "version": sample.version, "round": round + 1, "binary_index": which,
+                    "latency": latency, "rates_through_round": sample.rate,
+                    "errors_through_round": sample.errors, "rss_peak_through_round": sample.rss_peak,
+                    "peaks_through_round": sample.peaks, "rss_loaded_through_round": sample.rss_loaded
+                });
+                let file = PathBuf::from(dir).join(format!("round-{}-{which}.json", round + 1));
+                std::fs::write(file, serde_json::to_vec(&data)?)?;
+            }
         }
     }
 

@@ -1,5 +1,5 @@
 {{- if .Values.clamav.enabled }}
-# ClamAV for malware scanning of uploads (files.scan): one for the whole lattice,
+# ClamAV for malware scanning of uploads (files.scan): shared across the lattice,
 # since its signatures take 1-2.5 GB of memory and its update servers rate-limit
 # many hosts. Its pods are labelled apart from the hexes' so HexDB's services
 # never select them.
@@ -36,7 +36,14 @@ metadata:
   labels:
     {{- include "hexdb.labels" . | nindent 4 }}
 spec:
-  replicas: 1
+  replicas: {{ if .Values.clamav.highAvailability }}2{{ else }}1{{ end }}
+  {{- if .Values.clamav.highAvailability }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: hexdb-clamav
@@ -47,6 +54,16 @@ spec:
         app.kubernetes.io/name: hexdb-clamav
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      {{- if .Values.clamav.highAvailability }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: hexdb-clamav
+                  app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- end }}
       containers:
         - name: clamav
           image: {{ .Values.clamav.image | quote }}
@@ -56,8 +73,9 @@ spec:
           # Signatures load for a minute or two at first start; until then HexDB
           # holds uploads (503), it never stores them unscanned.
           readinessProbe:
-            tcpSocket:
-              port: clamd
+            exec:
+              command: ["clamdscan", "--config-file=/etc/clamav/clamd.conf", "--ping=1"]
+            timeoutSeconds: 5
             initialDelaySeconds: 30
             periodSeconds: 10
           resources:
@@ -89,4 +107,19 @@ spec:
     - name: clamd
       port: 3310
       targetPort: clamd
+{{- if .Values.clamav.highAvailability }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "hexdb.fullname" . }}-clamav
+  labels:
+    {{- include "hexdb.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hexdb-clamav
+      app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
 {{- end }}

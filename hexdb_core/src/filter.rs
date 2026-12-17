@@ -577,6 +577,25 @@ pub fn compare_api_documents(a: &Value, b: &Value, keys: &[SortKey]) -> Ordering
     a["id"].as_str().unwrap_or_default().cmp(b["id"].as_str().unwrap_or_default())
 }
 
+/// Prepare field paths once for the entire fan-out. Resolve against the
+/// already authorized API representation, including masked or absent fields.
+pub fn api_order(keys: &[SortKey]) -> impl Fn(&Value, &Value) -> Ordering {
+    let paths: Vec<_> = keys.iter().map(|k| {
+        (k.field.split('.').map(String::from).collect::<Vec<_>>(), k.descending)
+    }).collect();
+    move |a, b| {
+        for (path, descending) in &paths {
+            let x = resolve(a, path).first().copied();
+            let y = resolve(b, path).first().copied();
+            let order = sort_order(x, y);
+            if order != Ordering::Equal {
+                return if *descending { order.reverse() } else { order };
+            }
+        }
+        a["id"].as_str().unwrap_or_default().cmp(b["id"].as_str().unwrap_or_default())
+    }
+}
+
 pub fn sort_documents(docs: &mut [Document], keys: &[SortKey]) {
     if keys.is_empty() {
         return;

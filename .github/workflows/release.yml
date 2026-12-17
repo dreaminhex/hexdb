@@ -43,7 +43,36 @@ env:
 jobs:
   # Nothing is published unless CI passed on this exact commit: the tag must point at a commit
   # pushed to main (or a features/ branch) whose CI run succeeded. Builds go ahead meanwhile.
+  recovery:
+    if: github.event_name == 'push' || github.ref == 'refs/tags/v3.1.7'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/soak.yml
+
+  comparison:
+    if: github.event_name == 'push' || github.ref == 'refs/tags/v3.1.7'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - run: bash .github/scripts/bench_release.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmark-evidence
+          path: evidence/
+          if-no-files-found: error
+
   verify:
+    needs: [recovery, comparison]
     if: github.event_name == 'push' || github.ref == 'refs/tags/v3.1.7'
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -325,6 +354,12 @@ jobs:
         with:
           name: jdbc
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: benchmark-evidence
+          path: performance
+      - name: Include comparison in signed checksums
+        run: cp performance/compare.txt dist/benchmark-comparison.txt
       - name: Checksums
         run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       # The release manifest and the checksums, signed with the release key (minisign,
@@ -501,20 +536,14 @@ jobs:
           name: trivy-image
           path: trivy/*.json
           overwrite: true
-      - name: Tag the tested image
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign, verify and promote the scanned image indexes
         env:
           REPO: ghcr.io/${{ github.repository_owner }}/hexdb
           DIGEST: ${{ steps.push.outputs.digest }}
           SLIM_DIGEST: ${{ steps.push-slim.outputs.digest }}
           VERSION: ${{ steps.tags.outputs.version }}
-        run: |
-          docker buildx imagetools create -t "$REPO:$GITHUB_REF_NAME" -t "$REPO:$VERSION" -t "$REPO:latest" "$REPO@$DIGEST"
-          docker buildx imagetools create -t "$REPO:$VERSION-slim" -t "$REPO:slim" "$REPO@$SLIM_DIGEST"
-      # Signed by digest, keyless (Sigstore, this workflow's GitHub identity). Check with:
-      #   cosign verify ghcr.io/<owner>/hexdb@<digest> --certificate-identity-regexp 'https://github.com/<owner>/hexdb/' --certificate-oidc-issuer https://token.actions.githubusercontent.com
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - name: Sign the images
-        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/hexdb@${{ steps.push.outputs.digest }}" "ghcr.io/${{ github.repository_owner }}/hexdb@${{ steps.push-slim.outputs.digest }}"
+        run: bash docker/promote.sh
 
   # The image scans as release assets, once both the release and the scans exist (artifacts
   # expire; customers asking for evidence get the reports for the exact images).
