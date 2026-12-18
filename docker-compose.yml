@@ -69,7 +69,7 @@ services:
   # of memory and a minute or two to load its signatures; until then uploads are
   # held (503), never stored unscanned. Signatures update themselves.
   clamav:
-    image: clamav/clamav-debian:1.5
+    image: clamav/clamav:1.5
     restart: unless-stopped
     volumes:
       - clamav:/var/lib/clamav

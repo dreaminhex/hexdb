@@ -55,6 +55,16 @@ def check_report(report, arch):
     visit(report["Results"])
 
 
+def scanner_archs(values):
+    """The architectures the chart runs the scanner on: its node selector's, or both."""
+    arch = ((values["clamav"].get("nodeSelector") or {}).get("kubernetes.io/arch"))
+    if arch is None:
+        return ("amd64", "arm64")
+    if arch not in ("amd64", "arm64"):
+        raise ValueError("Unsupported scanner architecture " + str(arch))
+    return (arch,)
+
+
 def main(version):
     if not re.fullmatch(r"[0-9][0-9A-Za-z.+-]*", version):
         raise ValueError("Invalid version")
@@ -72,9 +82,11 @@ def main(version):
     path.write_text(text)
     if render() != sorted(pins.values()) or render(True) != [pins["hexdb"]]:
         raise ValueError("Unaccounted image or scanner profile drift")
+    # HexDB runs on both architectures; the scanner only where the chart schedules it.
+    archs = {"hexdb": ("amd64", "arm64"), "clamav": scanner_archs(values)}
     failed = []
     for name, ref in pins.items():
-        for arch in ("amd64", "arm64"):
+        for arch in archs[name]:
             report = OUT / f"{name}-{arch}.json"
             try:
                 subprocess.run(["sh", "docker/trivy_scan.sh", ref, arch, str(report), "--list-all-pkgs"], check=True)

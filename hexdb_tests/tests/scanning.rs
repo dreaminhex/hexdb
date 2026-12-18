@@ -270,7 +270,7 @@ fn quarantine_never_reaches_a_replica() -> Result<()> {
 }
 
 /// Against a real ClamAV, when HEXDB_TEST_CLAMD names one (tcp://host:3310), e.g.
-/// docker run -p 3310:3310 -v ./deploy/clamav/clamd.conf:/etc/clamav/clamd.conf clamav/clamav-debian:1.5
+/// docker run -p 3310:3310 -v ./deploy/clamav/clamd.conf:/etc/clamav/clamd.conf clamav/clamav:1.5
 #[test]
 fn a_real_clamav_finds_the_eicar_test_file() -> Result<()> {
     let Ok(clamd) = std::env::var("HEXDB_TEST_CLAMD") else {
