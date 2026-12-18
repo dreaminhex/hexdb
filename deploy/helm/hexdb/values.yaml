@@ -59,7 +59,10 @@ resources:
 # upload is scanned before it's stored, and an infected one is quarantined.
 # Disabled, the hexes scan with HexDB's built-in YARA rules only (and say so).
 clamav:
-  enabled: true
+  # Off by default since 3.2.1: the release gate found a High busybox CVE
+  # (CVE-2026-124747) in clamav/clamav:1.5, so the chart doesn't pin or vouch
+  # for it. Set true to run it anyway; the image then follows the upstream tag.
+  enabled: false
   # Two scanners on distinct nodes with a disruption budget (6 GiB requested).
   highAvailability: false
   image: clamav/clamav:1.5
