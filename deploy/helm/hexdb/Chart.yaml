@@ -28,7 +28,7 @@ annotations:
     - name: hexdb
       image: ghcr.io/dreaminhex/hexdb:HEXDB_VERSION
     - name: clamav
-      image: clamav/clamav:1.5
+      image: clamav/clamav-debian:1.5
       whitelisted: true
   artifacthub.io/links: |
     - name: Website

@@ -1620,7 +1620,7 @@ Quarantining, releasing and deleting are audited (`file.quarantined`, `file.rele
 **Turning uploads off.** `files.uploads = false` on a hex refuses new uploads (403) while files already stored can still be read, moved and deleted; a host whose plan has no scanner uses it.
 
 **Setting up ClamAV.**
-1. Install it: `sudo apt install clamav-daemon clamav-freshclam` (Debian, Ubuntu), `brew install clamav` (macOS), the installer from clamav.net (Windows), or the official `clamav/clamav` image. The Docker Compose file and the Helm chart run one for the lattice already.
+1. Install it: `sudo apt install clamav-daemon clamav-freshclam` (Debian, Ubuntu), `brew install clamav` (macOS), the installer from clamav.net (Windows), or the official `clamav/clamav-debian` image (amd64 and arm64; `clamav/clamav` is amd64 only). The Docker Compose file and the Helm chart run one for the lattice already.
 2. Let `freshclam` keep the signatures current; the packages and the image run it. ClamAV's download servers limit how often a host may update, and expect a private mirror (`cvdupdate`) for more than about ten hosts, so run one ClamAV per lattice, not one per hex.
 3. Raise clamd's limits to HexDB's: by default clamd refuses streams over 25 MB and checks only the first 100 MB of a file, answering "clean" for the rest. [deploy/clamav/clamd.conf](deploy/clamav/clamd.conf) sets `StreamMaxLength` and `MaxFileSize` to 2000M and `AlertExceedsMax`, so a file clamd couldn't fully check is reported rather than passed. Use it as `/etc/clamav/clamd.conf` (the image) or merge it into your `clamd.conf`.
 4. Point HexDB at it. On the same machine, `auto` finds it. Elsewhere, give every hex the same address, since any hex can become the Overseer:
