@@ -27,5 +27,6 @@ jobs:
               return run(argv, **kw)
           with patch.object(gate, 'digest', return_value='sha256:'+'a'*64), patch('subprocess.run', dispatch):
               gate.main('3.2.1')
-          assert len(list(gate.OUT.glob('*.json'))) == 5
+          # HexDB on both architectures; the scanner only on its node selector's (amd64).
+          assert sorted(p.name for p in gate.OUT.glob('*.json')) == ['clamav-amd64.json', 'hexdb-amd64.json', 'hexdb-arm64.json', 'indexes.json']
           PY
