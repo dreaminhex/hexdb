@@ -63,6 +63,11 @@ clamav:
   # Two scanners on distinct nodes with a disruption budget (6 GiB requested).
   highAvailability: false
   image: clamav/clamav:1.5
+  # clamav/clamav publishes linux/amd64 only, so the scanner runs on amd64 nodes
+  # (the release scans it there). On an arm64-only cluster, set image to a
+  # scanner built for arm64 and change or clear this.
+  nodeSelector:
+    kubernetes.io/arch: amd64
   # ClamAV asks for 3-4 GB: the engine takes about 1.2 GB and briefly twice
   # that while it reloads new signatures.
   resources:

@@ -117,6 +117,7 @@ These are selected security and data integrity changes. See [release notes](http
 
 | Version | What changed |
 | --- | --- |
+| 3.2.1 | wasmtime 48.0.12 for RUSTSEC-2026-0691, RUSTSEC-2026-0692 and RUSTSEC-2026-0693 in the engine YARA-X uses to run malware-scanning rules. The Helm chart schedules ClamAV on amd64 nodes, where its image is published and scanned. |
 | [3.2.0](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.2.0_release_notes.md) | Integrations run as a named non-administrator connection user whose current permissions, row filters and field masks are checked before every send. A masked or hidden field is never sent. Credentials are sealed and write-only. Slack webhooks must be on an allowed host, outbound calls use the egress checks without redirects, and restored lattices hold delivery until an administrator reconciles it. |
 | 3.1.7 | Extended the release check from fixable Critical findings to all High and Critical findings. All publication channels now wait for the same four image scans. |
 | [3.1.6](https://github.com/dreaminhex/hexdb/pull/102) | Limited ODBC parameter reads and partition map inputs, simplified Node.js connection URI parsing, escaped identifiers in VS Code and the Google Drive plugin, and added null checks in the Windows sandbox. |

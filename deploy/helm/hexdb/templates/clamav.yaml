@@ -64,6 +64,10 @@ spec:
                   app.kubernetes.io/name: hexdb-clamav
                   app.kubernetes.io/instance: {{ .Release.Name }}
       {{- end }}
+      {{- with .Values.clamav.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: clamav
           image: {{ .Values.clamav.image | quote }}

@@ -12,6 +12,12 @@ class ChartTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate.digest("sample")
 
+    def test_scanner_archs(self):
+        self.assertEqual(gate.scanner_archs({"clamav": {}}), ("amd64", "arm64"))
+        self.assertEqual(gate.scanner_archs({"clamav": {"nodeSelector": {"kubernetes.io/arch": "amd64"}}}), ("amd64",))
+        with self.assertRaises(ValueError):
+            gate.scanner_archs({"clamav": {"nodeSelector": {"kubernetes.io/arch": "s390x"}}})
+
     def test_policy(self):
         report = {"Metadata":{"ImageConfig":{"architecture":"arm64"}}, "Results":[{"Class":"os-pkgs","Packages":[{}]}]}
         gate.check_report(report, "arm64")
