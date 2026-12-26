@@ -101,14 +101,23 @@ impl Default for ExtractQueue {
 /// Copying file content from other hexes: manifests to fetch, counters, and
 /// a client for hex-to-hex requests.
 pub struct FileSync {
-    tx: mpsc::UnboundedSender<ChunkId>,
-    rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<ChunkId>>>,
+    tx: mpsc::UnboundedSender<SyncItem>,
+    rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<SyncItem>>>,
     scan: tokio::sync::Notify,
     client: std::sync::OnceLock<Option<reqwest::Client>>,
     pub(crate) fetched: std::sync::atomic::AtomicU64,
     pub(crate) failed: std::sync::atomic::AtomicU64,
     /// How far this replica holds the content of the files it applied (see `content`).
     pub(crate) content: content::ContentProgress,
+}
+
+/// Something to copy from another hex if it's missing here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SyncItem {
+    /// A file's content: its manifest and every chunk the manifest lists.
+    Content(ChunkId),
+    /// A thumbnail: one chunk.
+    Thumbnail(ChunkId),
 }
 
 impl Default for FileSync {
@@ -213,6 +222,15 @@ fn document(tess: &str, id: Ulid, map: Map<String, Value>, ttl: Option<i64>) -> 
 /// The manifest chunks a stored file document references.
 pub(crate) fn manifests_of_doc(doc: &Document) -> Vec<ChunkId> {
     manifests_of(&as_map(doc))
+}
+
+/// The chunk holding a file document's thumbnail, if it has one.
+pub(crate) fn thumbnail_of_doc(doc: &Document) -> Option<ChunkId> {
+    thumbnail_of(&as_map(doc))
+}
+
+fn thumbnail_of(map: &Map<String, Value>) -> Option<ChunkId> {
+    map.get("thumbnail")?.get("chunk")?.as_str().and_then(blobs::parse_chunk_id)
 }
 
 /// The manifest chunks a file document references (current and earlier versions).
@@ -910,7 +928,11 @@ impl HexDBEngine {
     }
 
     pub(crate) fn queue_chunk_sync(&self, manifest: ChunkId) {
-        let _ = self.file_sync.tx.send(manifest);
+        let _ = self.file_sync.tx.send(SyncItem::Content(manifest));
+    }
+
+    pub(crate) fn queue_thumbnail_sync(&self, chunk: ChunkId) {
+        let _ = self.file_sync.tx.send(SyncItem::Thumbnail(chunk));
     }
 
     /// Look for file content this hex is missing, soon.
@@ -1024,12 +1046,14 @@ impl HexDBEngine {
     /// Queue every file whose content may be missing here.
     async fn scan_for_missing_content(&self) -> Result<usize> {
         let mut manifests = HashSet::new();
+        let mut thumbnails = HashSet::new();
         for (tess, _) in self.tessellation_details().into_iter().filter(|(name, _)| self.holds_files(name)) {
             let mut after = None;
             loop {
                 let page = self.list_documents(&tess, after, 1000).await?;
                 for doc in &page.documents {
                     manifests.extend(manifests_of_doc(doc));
+                    thumbnails.extend(thumbnail_of_doc(doc));
                 }
                 match page.next {
                     Some(next) => after = Some(next),
@@ -1045,13 +1069,71 @@ impl HexDBEngine {
             self.queue_chunk_sync(manifest);
             queued += 1;
         }
+        for chunk in thumbnails.into_iter().filter(|c| !self.blobs.contains(c)) {
+            self.queue_thumbnail_sync(chunk);
+            queued += 1;
+        }
         Ok(queued)
+    }
+
+    /// On the Overseer: bring back thumbnails this hex doesn't have, from another hex, or
+    /// (when none has them) by making them again from the file's content. A document naming a
+    /// thumbnail that exists nowhere also keeps backups from completing. Returns how many
+    /// were copied and how many files were queued.
+    pub(crate) async fn repair_thumbnails(&self) -> Result<(usize, usize)> {
+        let (mut copied, mut queued) = (0, 0);
+        for (tess, info) in self.tessellation_details() {
+            if !info.is_files() && tess != TRASH_TESSELLATION {
+                continue;
+            }
+            let mut after = None;
+            loop {
+                let page = self.list_documents(&tess, after, 1000).await?;
+                for doc in &page.documents {
+                    let Some(chunk) = thumbnail_of_doc(doc).filter(|c| !self.blobs.contains(c)) else { continue };
+                    if self.fetch_chunk(chunk).await.is_ok() {
+                        copied += 1;
+                    } else if tess == TRASH_TESSELLATION {
+                        if self.forget_trashed_thumbnail(doc.id, chunk).await? {
+                            queued += 1;
+                        }
+                    } else if self.config.files.extract {
+                        self.queue_extraction(&tess, doc.id, true);
+                        queued += 1;
+                    }
+                }
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+        }
+        if copied + queued > 0 {
+            info!("🖼️ Thumbnails missing here: copied {} from other hexes, making {} again.", copied, queued);
+        }
+        Ok((copied, queued))
+    }
+
+    /// A trashed file whose thumbnail exists nowhere: made again if the file is restored.
+    async fn forget_trashed_thumbnail(&self, id: Ulid, chunk: ChunkId) -> Result<bool> {
+        let key = DocKey::new(TRASH_TESSELLATION, id);
+        let (Some(doc), seq) = self.read_latest(&key).await? else { return Ok(false) };
+        let mut map = as_map(&doc);
+        if thumbnail_of(&map) != Some(chunk) {
+            return Ok(false);
+        }
+        map.remove("thumbnail");
+        map.insert("extract".into(), json!({ "status": "pending" }));
+        let doc = document(TRASH_TESSELLATION, id, map, doc.ttl);
+        // Changed meanwhile (restored, purged): the next check looks again.
+        files::as_internal(self.commit(vec![BatchItem { key, op: WalOp::Put(doc), expected_seq: Some(seq) }])).await
     }
 
     /// Copy missing file content from other hexes: what replication brings,
     /// and a full check after a full sync and every 10 minutes.
     pub async fn run_file_sync(self: Arc<Self>, mut shutdown: watch::Receiver<()>) {
         let Some(mut rx) = self.file_sync.rx.lock().unwrap().take() else { return };
+        let started = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(600));
         loop {
             tokio::select! {
@@ -1060,6 +1142,11 @@ impl HexDBEngine {
                     if !self.is_writable() {
                         if let Err(e) = self.scan_for_missing_content().await {
                             debug!("Couldn't scan for missing file content: {:#}", e);
+                        }
+                    } else if started.elapsed() >= Duration::from_secs(60) {
+                        // Not right at startup: other hexes that have them may not be known yet.
+                        if let Err(e) = self.repair_thumbnails().await {
+                            warn!("⚠️ Couldn't check for missing thumbnails: {:#}", e);
                         }
                     }
                 }
@@ -1077,9 +1164,19 @@ impl HexDBEngine {
                             break;
                         }
                     }
-                    for manifest in batch {
-                        if let Err(e) = self.sync_manifest(manifest).await {
-                            debug!("Couldn't copy file content {}: {:#}", blobs::chunk_hex(&manifest), e);
+                    for item in batch {
+                        match item {
+                            SyncItem::Content(manifest) => {
+                                if let Err(e) = self.sync_manifest(manifest).await {
+                                    debug!("Couldn't copy file content {}: {:#}", blobs::chunk_hex(&manifest), e);
+                                }
+                            }
+                            SyncItem::Thumbnail(chunk) if !self.blobs.contains(&chunk) => {
+                                if let Err(e) = self.fetch_chunk(chunk).await {
+                                    debug!("Couldn't copy thumbnail {}: {:#}", blobs::chunk_hex(&chunk), e);
+                                }
+                            }
+                            SyncItem::Thumbnail(_) => {}
                         }
                     }
                 }
@@ -1225,7 +1322,11 @@ impl HexDBEngine {
             BatchItem { key: DocKey::new(tess, doc.id), op: WalOp::Put(doc.clone()), expected_seq: None },
         ];
         match files::as_internal(self.commit(items)).await {
-            Ok(true) => Ok(self.caller_scope(tess, Action::Read).mask(doc)),
+            Ok(true) => {
+                // Does nothing unless its metadata or thumbnail is out of date.
+                self.queue_extraction(tess, doc.id, false);
+                Ok(self.caller_scope(tess, Action::Read).mask(doc))
+            }
             Ok(false) => Err(EngineError::Conflict("The file changed while being restored; try again.".into()).into()),
             Err(e) if matches!(e.downcast_ref::<EngineError>(), Some(EngineError::Conflict(_))) => Err(EngineError::Conflict(format!(
                 "A file with the same name already exists in that folder. Restore it under another name (?name=) or folder (?path=). ({})",
@@ -1532,7 +1633,13 @@ impl HexDBEngine {
         };
         let store = self.blobs.clone();
         // A thumbnail the AI chose for this content is kept.
-        let kept_thumbnail = Self::kept_ai_thumbnail(&map);
+        let mut kept_thumbnail = Self::kept_ai_thumbnail(&map);
+        if let Some(chunk) = kept_thumbnail.as_ref().and_then(|_| thumbnail_of(&map)) {
+            // Unless no hex has it any more: then it's made again.
+            if self.read_file_chunk(chunk).await.is_err() {
+                kept_thumbnail = None;
+            }
+        }
         let thumbnail_px = (kept_thumbnail.is_none() && self.config.files.thumbnails && crate::extract::thumbnail::supported(&content_type, &name))
             .then_some(self.config.files.thumbnail_px.clamp(32, 2048));
         let file_type = content_type.clone();
@@ -1636,9 +1743,7 @@ impl HexDBEngine {
                 for doc in &page.documents {
                     let map = as_map(doc);
                     manifests.extend(manifests_of(&map));
-                    if let Some(thumb) = map.get("thumbnail").and_then(|t| t.get("chunk")).and_then(Value::as_str).and_then(blobs::parse_chunk_id) {
-                        thumbnails.insert(thumb);
-                    }
+                    thumbnails.extend(thumbnail_of(&map));
                 }
                 match page.next {
                     Some(next) => after = Some(next),
@@ -2240,5 +2345,64 @@ impl ToolJob {
             }
         }
         Ok(crate::tools::worth_keeping(&text).then_some((text, count)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thumbnail no hex has any more (its chunk is gone from the store) is made again from
+    /// the file's content; a trashed file's is made again once the file is restored.
+    #[tokio::test]
+    async fn thumbnails_lost_everywhere_are_made_again() {
+        let (engine, dir) = crate::engine::test_engine_with(|c| c.files.extract = true).await;
+        engine.create_tessellation("media", "files").unwrap();
+        let mut photo = Vec::new();
+        image::RgbImage::from_fn(800, 600, |x, y| image::Rgb([(x / 4) as u8, (y / 3) as u8, 90]))
+            .write_to(&mut std::io::Cursor::new(&mut photo), image::ImageFormat::Png)
+            .unwrap();
+        let body = futures::stream::iter([Ok::<_, String>(photo)]);
+        let id = engine.store_file("media", "a/photo.png", UploadOptions::default(), body).await.unwrap().document.id;
+        engine.extract_file("media", id, true).await.unwrap();
+        let text = id.to_string();
+        let (made, _, _) = engine.file_thumbnail("media", &text).await.unwrap();
+        assert_eq!(engine.repair_thumbnails().await.unwrap(), (0, 0));
+
+        let lose = || async {
+            let (manifests, thumbnails) = engine.file_references().await.unwrap();
+            assert_eq!(thumbnails.len(), 1);
+            let mut live = manifests.clone();
+            for m in manifests {
+                live.extend(Manifest::decode(&engine.read_local_chunk(m).await.unwrap()).unwrap().chunks.into_iter().map(|(id, _)| id));
+            }
+            let mark = engine.blobs.begin_mark();
+            engine.blobs.sweep(&live, mark).unwrap();
+            assert_eq!(engine.missing_file_chunks().await.unwrap(), 1);
+        };
+        // The jobs the queue holds, run here (no extraction task runs in this test).
+        let mut rx = engine.extract_queue.rx.lock().unwrap().take().unwrap();
+
+        lose().await;
+        assert!(engine.file_thumbnail("media", &text).await.is_err());
+        while rx.try_recv().is_ok() {}
+        assert_eq!(engine.repair_thumbnails().await.unwrap(), (0, 1));
+        let (tess, job, force) = rx.try_recv().unwrap();
+        engine.extract_file(&tess, job, force).await.unwrap();
+        assert_eq!(engine.file_thumbnail("media", &text).await.unwrap().0, made);
+        assert_eq!(engine.missing_file_chunks().await.unwrap(), 0);
+
+        // In the trash: the lost thumbnail is forgotten, so backups complete, and restoring queues it.
+        engine.delete_document("media", &text, None).await.unwrap();
+        lose().await;
+        assert_eq!(engine.repair_thumbnails().await.unwrap(), (0, 1));
+        assert_eq!(engine.missing_file_chunks().await.unwrap(), 0);
+        engine.restore_file("media", &text, None, None).await.unwrap();
+        let (tess, job, force) = rx.try_recv().unwrap();
+        engine.extract_file(&tess, job, force).await.unwrap();
+        assert_eq!(engine.file_thumbnail("media", &text).await.unwrap().0, made);
+
+        engine.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

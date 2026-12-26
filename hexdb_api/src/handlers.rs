@@ -356,7 +356,7 @@ async fn run_query(
             "indexes": page.indexes,
             "scanned": page.scanned,
             "index_entries": page.index_entries,
-            "path": page.path,
+            "path": (!page.path.is_empty()).then_some(page.path),
             "estimated_rows": page.estimated_rows,
             "millis": page.millis,
         },
@@ -1146,7 +1146,15 @@ pub async fn advice(
 pub async fn list_indexes(Path(name): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require(Permission::Read, &name)?;
     existing_tessellation(&engine, &name)?;
-    Ok(Json(json!({ "indexes": engine.list_indexes(&name) })).into_response())
+    let mut indexes = json!(engine.list_indexes(&name));
+    // The counts include rows (and values) a narrower role can't see.
+    if !engine.caller_sees_all(&name) {
+        for index in indexes.as_array_mut().into_iter().flatten() {
+            index["documents"] = Value::Null;
+            index["keys"] = Value::Null;
+        }
+    }
+    Ok(Json(json!({ "indexes": indexes })).into_response())
 }
 
 /// Create an index: `{"fields": ["status"], "name"?, "kind"?: "field" | "text", "unique"?: bool}`.

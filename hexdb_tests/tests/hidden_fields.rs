@@ -245,3 +245,63 @@ fn transactions_and_ids_dont_reveal_hidden_rows_or_fields() -> Result<()> {
     assert_eq!(other.as_u16(), 403);
     Ok(())
 }
+
+/// Query plans and index statistics don't count index entries of rows outside the row filter
+/// (reported by Adam Palmer, CWA Security).
+#[test]
+fn query_plans_and_index_counts_dont_reveal_hidden_rows() -> Result<()> {
+    let server = TestServer::start()?;
+    for (region, email, tags) in [("EU", "anna@eu.example", json!("one")), ("US", "walter@us.example", json!(["mm", "zz"]))] {
+        server.insert("customers", &json!({ "region": region, "email": email, "tags": tags }))?;
+    }
+    for field in ["email", "tags"] {
+        let res = server.request(Method::POST, "/tessellations/customers/indexes", Some(&json!({ "fields": [field] })), &[])?;
+        assert!(res.status.is_success(), "{}", res.body);
+    }
+    let role = json!({ "name": "regional", "permissions": ["read"], "restrictions": { "customers": { "filter": { "region": "EU" } } } });
+    assert!(server.request(Method::POST, "/roles", Some(&role), &[])?.status.is_success());
+    let eva = server.user_with_roles("eva", json!([{ "name": "regional", "tessellations": ["customers"] }]))?;
+    let q = "/customers/_query";
+
+    // The administrator sees the difference; the restricted role mustn't.
+    let admin = server.token().to_string();
+    let entries = |email: &str| answer(&server, &admin, Method::POST, q, Some(&json!({ "filter": { "email": email } }))).map(|a| a.1["plan"]["index_entries"].clone());
+    assert_eq!((entries("walter@us.example")?, entries("nobody@us.example")?), (json!(1), json!(0)));
+
+    for (real, fake) in [
+        (json!({ "filter": { "email": "walter@us.example" } }), json!({ "filter": { "email": "nobody@us.example" } })),
+        (json!({ "filter": { "email": { "$startsWith": "w" } } }), json!({ "filter": { "email": { "$startsWith": "q" } } })),
+        (json!({ "filter": { "email": { "$startsWith": "w" } }, "total": false }), json!({ "filter": { "email": { "$startsWith": "q" } }, "total": false })),
+        (
+            json!({ "filter": { "email": { "$gte": "w", "$lt": "x" } }, "sort": "email", "total": false }),
+            json!({ "filter": { "email": { "$gte": "q", "$lt": "r" } }, "sort": "email", "total": false }),
+        ),
+        // A hidden row's array makes a sorted query leave the index: the path would tell.
+        (
+            json!({ "filter": { "tags": { "$gte": "m", "$lt": "n" } }, "sort": "tags", "total": false }),
+            json!({ "filter": { "tags": { "$gte": "q", "$lt": "r" } }, "sort": "tags", "total": false }),
+        ),
+    ] {
+        let plan = |body: &Value| -> Result<Value> {
+            let (status, mut answer) = answer(&server, &eva, Method::POST, q, Some(body))?;
+            assert_eq!(status, 200, "{}", answer);
+            assert_eq!(answer["documents"], json!([]));
+            assert!(answer["plan"]["index_entries"].is_null() && answer["plan"]["millis"].is_null(), "{}", answer);
+            Ok(answer["plan"].take())
+        };
+        assert_eq!(plan(&real)?, plan(&fake)?, "{} against {}", real, fake);
+    }
+
+    // Index statistics count every row.
+    let (_, listed) = answer(&server, &eva, Method::GET, "/tessellations/customers/indexes", None)?;
+    let (_, all) = answer(&server, &admin, Method::GET, "/tessellations/customers/indexes", None)?;
+    let graph = gql(r#"{ tessellations { name indexes { name documents keys } } }"#);
+    let (_, graph) = answer(&server, &eva, Method::POST, "/graphql", Some(&graph))?;
+    assert!(graph["errors"].is_null(), "{}", graph);
+    let customers = graph["data"]["tessellations"].as_array().unwrap().iter().find(|t| t["name"] == "customers").unwrap();
+    for index in listed["indexes"].as_array().unwrap().iter().chain(customers["indexes"].as_array().unwrap()) {
+        assert!(index["name"].is_string() && index["documents"].is_null() && index["keys"].is_null(), "{}", index);
+    }
+    assert_eq!(all["indexes"][0]["documents"], 2, "{}", all);
+    Ok(())
+}

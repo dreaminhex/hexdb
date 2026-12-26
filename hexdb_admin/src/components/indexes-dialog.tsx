@@ -66,7 +66,7 @@ function IndexManager({ tessellation, onChanged }: { tessellation: string; onCha
       const vector =
         kind === "vector" ? { metric, source: sourceList, ...(dimensions.trim() ? { dimensions: Number(dimensions) } : {}), ...(compact ? { quantization: "int8" as const } : {}) } : {}
       const created = await api.createIndex(tessellation, { fields: fieldList, name: name.trim() || undefined, kind, unique: kind === "field" && unique, ...(kind === "text" ? { analyzer } : {}), ...vector })
-      toast.success(`Created index '${created.name}' over ${formatNumber(created.documents)} documents.`)
+      toast.success(`Created index '${created.name}' over ${formatNumber(created.documents ?? 0)} documents.`)
       setFields("")
       setName("")
       setUnique(false)
@@ -115,8 +115,9 @@ function IndexManager({ tessellation, onChanged }: { tessellation: string; onCha
                 {!index.ready && <Badge variant="secondary">building</Badge>}
               </div>
               <div className="text-muted-foreground truncate font-mono text-xs">
-                {index.fields.join(", ")} · {formatNumber(index.documents)} {index.kind === "vector" ? "vectors" : "docs"} · {formatNumber(index.keys)}{" "}
-                {index.kind === "text" ? "words" : index.kind === "vector" ? "dimensions" : "keys"}
+                {index.fields.join(", ")}
+                {index.documents !== null && ` · ${formatNumber(index.documents)} ${index.kind === "vector" ? "vectors" : "docs"}`}
+                {index.keys !== null && ` · ${formatNumber(index.keys)} ${index.kind === "text" ? "words" : index.kind === "vector" ? "dimensions" : "keys"}`}
               </div>
             </div>
             <Button
