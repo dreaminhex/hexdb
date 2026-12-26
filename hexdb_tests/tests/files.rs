@@ -507,7 +507,11 @@ fn files_replicate_stream_through_replicas_and_repair_from_peers() -> Result<()>
     let status = replica.request(Method::GET, "/status", None, &[])?;
     assert!(status.body["storage"]["files"]["fetched_from_peers"].as_u64().unwrap() >= 1, "{}", status.body["storage"]["files"]);
 
-    wait_until(60, "every chunk back on the replica", || Ok(chunks(&replica)? == chunks(&overseer)?))?;
+    // `chunks` counts damaged ones too: whole again means none is missing fragments.
+    wait_until(60, "every chunk whole again on the replica", || {
+        let status = replica.request(Method::GET, "/status", None, &[])?;
+        Ok(status.body["storage"]["files"]["degraded_chunks"] == 0)
+    })?;
     drop(overseer);
     let kept = replica.get_bytes(&format!("/media/{}/thumbnail", photo_id), &[])?;
     assert_eq!((kept.0, kept.2), (StatusCode::OK, made.2), "the replica has its own copy of the thumbnail");
