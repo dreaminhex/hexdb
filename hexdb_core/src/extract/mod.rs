@@ -82,12 +82,12 @@ pub trait ByteSource: Send {
 
 impl ByteSource for Vec<u8> {
     fn len(&self) -> u64 {
-        self.as_slice().len() as u64
+        self.len() as u64
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let start = (offset as usize).min(self.as_slice().len());
-        let n = buf.len().min(self.as_slice().len() - start);
+        let start = (offset as usize).min(self.len());
+        let n = buf.len().min(self.len() - start);
         buf[..n].copy_from_slice(&self[start..start + n]);
         Ok(n)
     }
