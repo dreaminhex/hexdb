@@ -480,6 +480,20 @@ fn files_replicate_stream_through_replicas_and_repair_from_peers() -> Result<()>
     wait_until(60, "the big file's document on the replica", || Ok(replica.get_doc("media", &big_id)?.is_some()))?;
     assert_eq!(sha256(&download(&replica, &format!("/media/{}/content", big_id))?), sha256(&big));
 
+    // A picture's thumbnail is copied too, without anyone viewing it through the replica: it
+    // still answers there once the Overseer is gone.
+    let mut photo = Vec::new();
+    image::RgbImage::from_fn(800, 600, |x, y| image::Rgb([(x / 4) as u8, (y / 3) as u8, 90]))
+        .write_to(&mut std::io::Cursor::new(&mut photo), image::ImageFormat::Jpeg)?;
+    let photo_id = upload(&overseer, "a/photo.jpg", &photo)?["id"].as_str().unwrap().to_string();
+    let chunks = |server: &TestServer| -> Result<u64> {
+        Ok(server.request(Method::GET, "/status", None, &[])?.body["storage"]["files"]["chunks"].as_u64().unwrap_or(0))
+    };
+    extracted(&overseer, &photo_id)?;
+    let made = overseer.get_bytes(&format!("/media/{}/thumbnail", photo_id), &[])?;
+    assert_eq!(made.0, StatusCode::OK);
+    wait_until(60, "the thumbnail on the replica", || Ok(chunks(&replica)? == chunks(&overseer)?))?;
+
     // A replica that lost three vertices gets the content back from the Overseer.
     replica.stop()?;
     for v in [0, 2, 3] {
@@ -492,6 +506,15 @@ fn files_replicate_stream_through_replicas_and_repair_from_peers() -> Result<()>
     assert_eq!(download(&replica, &format!("/media/{}/content", id))?, content);
     let status = replica.request(Method::GET, "/status", None, &[])?;
     assert!(status.body["storage"]["files"]["fetched_from_peers"].as_u64().unwrap() >= 1, "{}", status.body["storage"]["files"]);
+
+    // `chunks` counts damaged ones too: whole again means none is missing fragments.
+    wait_until(60, "every chunk whole again on the replica", || {
+        let status = replica.request(Method::GET, "/status", None, &[])?;
+        Ok(status.body["storage"]["files"]["degraded_chunks"] == 0)
+    })?;
+    drop(overseer);
+    let kept = replica.get_bytes(&format!("/media/{}/thumbnail", photo_id), &[])?;
+    assert_eq!((kept.0, kept.2), (StatusCode::OK, made.2), "the replica has its own copy of the thumbnail");
     Ok(())
 }
 

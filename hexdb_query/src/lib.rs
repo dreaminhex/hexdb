@@ -277,10 +277,10 @@ pub struct IndexObject {
     pub unique: bool,
     /// Text indexes: the analyzer ("standard" unless set).
     pub analyzer: Option<String>,
-    /// Documents indexed.
-    pub documents: usize,
-    /// Distinct keys (field index) or words (text index).
-    pub keys: usize,
+    /// Documents indexed (null for a caller who sees only some rows or fields).
+    pub documents: Option<usize>,
+    /// Distinct keys (field index) or words (text index); null like `documents`.
+    pub keys: Option<usize>,
     pub ready: bool,
 }
 
@@ -296,8 +296,8 @@ impl From<hexdb_core::IndexInfo> for IndexObject {
             fields: info.def.fields,
             unique: info.def.unique,
             analyzer: (info.def.kind == hexdb_core::IndexKind::Text).then(|| info.def.analyzer.clone().unwrap_or_else(|| "standard".into())),
-            documents: info.documents,
-            keys: info.keys,
+            documents: Some(info.documents),
+            keys: Some(info.keys),
             ready: info.ready,
         }
     }
@@ -328,7 +328,12 @@ impl TessellationObject {
     /// Secondary indexes.
     async fn indexes(&self, ctx: &Context<'_>) -> GqlResult<Vec<IndexObject>> {
         require(ctx, Permission::Read, &self.name)?;
-        Ok(engine(ctx).list_indexes(&self.name).into_iter().map(Into::into).collect())
+        let all = engine(ctx).caller_sees_all(&self.name);
+        let shown = |info: hexdb_core::IndexInfo| {
+            let index = IndexObject::from(info);
+            if all { index } else { IndexObject { documents: None, keys: None, ..index } }
+        };
+        Ok(engine(ctx).list_indexes(&self.name).into_iter().map(shown).collect())
     }
 
     /// Number of documents, optionally only those matching a filter.

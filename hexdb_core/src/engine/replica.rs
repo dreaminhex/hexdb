@@ -327,6 +327,7 @@ impl HexDBEngine {
         }
         let mut items = Vec::with_capacity(last.len() + 1);
         let mut manifests = Vec::new();
+        let mut thumbnails = Vec::new();
         for (i, w) in writes.into_iter().enumerate() {
             let key = w.key();
             if last.get(&key) != Some(&i) {
@@ -337,6 +338,7 @@ impl HexDBEngine {
                 ReplicaWrite::Put(doc) => {
                     if self.holds_files(&doc.tessellation) {
                         manifests.extend(super::files::manifests_of_doc(&doc));
+                        thumbnails.extend(super::files::thumbnail_of_doc(&doc));
                     }
                     WalOp::Put(doc)
                 }
@@ -373,6 +375,11 @@ impl HexDBEngine {
         }
         for manifest in manifests {
             self.queue_chunk_sync(manifest);
+        }
+        // Thumbnails too, though the content position doesn't wait for them (they can be made
+        // again): left to be fetched when viewed, they'd be lost with the hex that made them.
+        for chunk in thumbnails {
+            self.queue_thumbnail_sync(chunk);
         }
         Ok(())
     }

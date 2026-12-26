@@ -508,7 +508,7 @@ impl HexDBEngine {
             indexes.push(name);
         }
         let documents = documents.into_iter().skip(query.offset).take(query.limit).collect();
-        Ok(Some(crate::engine::QueryPage { documents, total, next: None, indexes, scanned, index_entries, path: "index order", ..Default::default() }))
+        Ok(Some(crate::engine::QueryPage { documents, total, next: None, indexes, scanned, index_entries: Some(index_entries), path: "index order", ..Default::default() }))
     }
 
     /// Bind `$text` to the tessellation's text index fields, and ask the
@@ -559,7 +559,7 @@ mod tests {
                 };
                 let page = engine.query_documents("players", &query).await.unwrap();
                 let ranks: Vec<Value> = page.documents.iter().map(|d| d.to_api_json()["rank"].clone()).collect();
-                (ranks, page.index_entries)
+                (ranks, page.index_entries.unwrap())
             }
         };
         let cases = [

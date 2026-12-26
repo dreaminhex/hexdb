@@ -218,10 +218,12 @@ pub struct QueryPage {
     /// Documents read to answer the query.
     pub scanned: usize,
     /// Index entries the query looked at (candidates from its indexes, or entries walked
-    /// in sort order), apart from the documents read: 0 without an index.
-    pub index_entries: usize,
+    /// in sort order), apart from the documents read: 0 without an index. None for a caller who
+    /// sees only some rows or fields: it counts entries of rows they can't see.
+    pub index_entries: Option<usize>,
     /// How the query was answered: "id order", "index lookup", "index order", "full scan",
-    /// "vector index".
+    /// "vector index". Empty (and `indexes` too) for a sorted query by a caller who sees only
+    /// some rows or fields: hidden rows can decide whether the sort's index is usable.
     pub path: &'static str,
     /// Matches expected from this query shape's history on this hex (None: not seen yet).
     pub estimated_rows: Option<u64>,
@@ -418,6 +420,15 @@ impl HexDBEngine {
             self.query_stats.record(tess, shape, page.scanned, matched, millis, &page.indexes);
         }
         page.millis = scope.is_full().then_some(millis);
+        if !scope.is_full() {
+            // Index entries are counted before the row filter is checked, so the count would
+            // answer whether a hidden row has a value.
+            page.index_entries = None;
+            if !query.sort.is_empty() {
+                page.indexes.clear();
+                page.path = "";
+            }
+        }
         Ok(page)
     }
 
@@ -445,7 +456,7 @@ impl HexDBEngine {
             }
             let next = if more { documents.last().map(|d| d.id) } else { None };
             let total = if query.with_total { Some(self.count_documents(tess).await?) } else { None };
-            return Ok(QueryPage { documents, total, next, indexes: Vec::new(), scanned, index_entries: 0, path: "id order", ..Default::default() });
+            return Ok(QueryPage { documents, total, next, indexes: Vec::new(), scanned, index_entries: Some(0), path: "id order", ..Default::default() });
         }
 
         let (filter, plan) = self.prepare_filter(tess, &query.filter);
@@ -481,7 +492,7 @@ impl HexDBEngine {
             let documents: Vec<Document> = matched.into_iter().skip(query.offset).take(query.limit).collect();
             let next = if more { documents.last().map(|d| d.id) } else { None };
             let path = if indexes.is_empty() { "full scan" } else { "index lookup" };
-            return Ok(QueryPage { documents, total: None, next, indexes, scanned, index_entries, path, ..Default::default() });
+            return Ok(QueryPage { documents, total: None, next, indexes, scanned, index_entries: Some(index_entries), path, ..Default::default() });
         }
 
         let indexes = plan.as_ref().map(|p| p.indexes.clone()).unwrap_or_default();
@@ -514,7 +525,7 @@ impl HexDBEngine {
             None
         };
         let path = if indexes.is_empty() { "full scan" } else { "index lookup" };
-        Ok(QueryPage { documents, total: Some(total), next, indexes, scanned, index_entries, path, ..Default::default() })
+        Ok(QueryPage { documents, total: Some(total), next, indexes, scanned, index_entries: Some(index_entries), path, ..Default::default() })
     }
 
     /// IDs to read for a query, in ID order: the planner's candidates, or
@@ -1750,7 +1761,7 @@ impl HexDBEngine {
     /// for internal work and system tessellations); see `crate::access`.
     /// True when the caller's role reads every row and field of `tess`: only then do plans
     /// carry estimates and times, which count what a narrower role can't see.
-    pub(crate) fn caller_sees_all(&self, tess: &str) -> bool {
+    pub fn caller_sees_all(&self, tess: &str) -> bool {
         self.caller_scope(tess, Action::Read).is_full()
     }
 

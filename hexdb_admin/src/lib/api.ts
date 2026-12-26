@@ -598,8 +598,9 @@ export interface IndexInfo {
   metric?: "cosine" | "dot"
   quantization?: "none" | "int8"
   source?: string[]
-  documents: number
-  keys: number
+  /** Null for a role that sees only some rows or fields. */
+  documents: number | null
+  keys: number | null
   ready: boolean
 }
 
