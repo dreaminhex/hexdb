@@ -270,3 +270,56 @@ fn demo_mode_lets_everyone_look_but_only_admins_change() -> Result<()> {
     }
     Ok(())
 }
+
+/// Visitors of a public demo see the settings, but not how to reach anyone: not in the newest
+/// version, an older one, the history, or the logs.
+#[test]
+fn demo_visitors_see_no_contact_details() -> Result<()> {
+    let server = TestServer::start_with(TestOptions { security_toml: "demo_mode = true".into(), ..Default::default() })?;
+    let owner = server.user_with_roles("owner@private.example", json!([{ "name": "admin" }]))?;
+    let save = |changes: Value, comment: &str| -> Result<()> {
+        let body = json!({ "changes": changes, "comment": comment });
+        let res = server.request_as(Some(&owner), Method::PUT, "/config", Some(&body), &[])?;
+        assert_eq!(res.status, 200, "{}", res.body);
+        Ok(())
+    };
+    save(
+        json!({
+            "security.digest.recipients": "ops@private.example",
+            "security.review.recipients": "sec@private.example",
+            "email.from": "HexDB <from@private.example>",
+            "alerts.twilio.to": "+15550001111",
+            "alerts.webhook.url": "https://hooks.private.example/t0k3n",
+            "ai.model": "some-model",
+        }),
+        "asked for by boss@private.example",
+    )?;
+    // Taking them out again leaves them in version 1.
+    save(json!({ "security.digest.recipients": null, "alerts.twilio.to": null }), "cleared")?;
+
+    server.request(Method::POST, "/roles", Some(&json!({ "name": "looker", "permissions": ["read", "logs"] })), &[])?;
+    let visitor = server.user_with_roles("visitor", json!([{ "name": "looker", "tessellations": ["*"] }]))?;
+    for path in ["/config", "/config/history", "/config/versions/1", "/config/versions/2", "/ai", "/logs?limit=1000"] {
+        let seen = server.request_as(Some(&visitor), Method::GET, path, None, &[])?;
+        assert_eq!(seen.status, 200, "{}: {}", path, seen.body);
+        let text = seen.body.to_string();
+        for private in ["private.example", "+15550001111", "t0k3n"] {
+            assert!(!text.contains(private), "{} shows a visitor {}: {}", path, private, text);
+        }
+    }
+    // The rest is still there, and so is the schema's own text.
+    let seen = server.request_as(Some(&visitor), Method::GET, "/config", None, &[])?.body;
+    assert_eq!(seen["lattice"]["ai.model"], "some-model");
+    assert_eq!(seen["lattice"]["security.review.recipients"], "[hidden]");
+    assert_eq!(seen["author"], "[hidden]");
+    let all = get_config(&server)?;
+    assert_eq!(seen["schema"], all["schema"]);
+    // Administrators see everything.
+    assert_eq!(all["lattice"]["security.review.recipients"], "sec@private.example");
+    assert_eq!(all["author"], "owner@private.example");
+    let first = server.request(Method::GET, "/config/versions/1", None, &[])?.body;
+    assert_eq!(first["lattice"]["alerts.twilio.to"], "+15550001111");
+    let logs = server.request(Method::GET, "/logs?limit=1000", None, &[])?.body.to_string();
+    assert!(logs.contains("owner@private.example"), "the log names who saved it: {}", logs);
+    Ok(())
+}

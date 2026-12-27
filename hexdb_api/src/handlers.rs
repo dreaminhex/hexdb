@@ -2709,12 +2709,13 @@ pub async fn logs(params: Result<Query<LogParams>, QueryRejection>, State(engine
         target: params.target.filter(|t| !t.is_empty()),
         limit: params.limit.unwrap_or(200).clamp(1, 1000),
     });
-    // On a public demo, visitors who can read the logs don't see each other's addresses.
-    if engine.config.security.demo_mode && !principal.is_admin() {
+    // On a public demo, visitors who can read the logs don't see each other's addresses,
+    // or anyone's email address.
+    if crate::demo::is_visitor(&engine, &principal) {
         for record in &mut records {
-            record.message = mask_addresses(&record.message);
+            record.message = mask_addresses(&crate::demo::mask_emails(&record.message));
             for value in record.fields.values_mut() {
-                *value = mask_addresses(value);
+                *value = mask_addresses(&crate::demo::mask_emails(value));
             }
         }
     }
