@@ -145,6 +145,8 @@ struct BlobSource {
     chunks: Vec<(ChunkId, u64, u32)>,
     size: u64,
     current: Option<(usize, Arc<Vec<u8>>)>,
+    /// Set when content couldn't be read: what was extracted then says nothing about the file.
+    unreadable: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BlobSource {
@@ -159,7 +161,12 @@ impl BlobSource {
                 entry
             })
             .collect();
-        BlobSource { store, chunks, size: offset, current: None }
+        BlobSource { store, chunks, size: offset, current: None, unreadable: Default::default() }
+    }
+
+    /// Report content that couldn't be read in `unreadable`.
+    fn reporting(self, unreadable: &Arc<std::sync::atomic::AtomicBool>) -> BlobSource {
+        BlobSource { unreadable: unreadable.clone(), ..self }
     }
 }
 
@@ -176,7 +183,10 @@ impl crate::extract::ByteSource for BlobSource {
         let data = match &self.current {
             Some((i, data)) if *i == index => data.clone(),
             _ => {
-                let data = self.store.get(&self.chunks[index].0).map_err(|e| std::io::Error::other(format!("{:#}", e)))?;
+                let data = self.store.get(&self.chunks[index].0).map_err(|e| {
+                    self.unreadable.store(true, std::sync::atomic::Ordering::Relaxed);
+                    std::io::Error::other(format!("{:#}", e))
+                })?;
                 self.current = Some((index, data.clone()));
                 data
             }
@@ -1671,7 +1681,11 @@ impl HexDBEngine {
             .and_then(Value::as_str)
             .and_then(blobs::parse_chunk_id)
             .ok_or_else(|| anyhow!("no content reference"))?;
+        // The parsers read this hex's copy, so all of it must be here first. A file whose content
+        // no hex can give now is left as it is: what an earlier extraction found stays.
+        self.sync_manifest(manifest_id).await?;
         let manifest = Manifest::decode(&self.read_file_chunk(manifest_id).await?)?;
+        let unreadable: Arc<std::sync::atomic::AtomicBool> = Default::default();
         let limits = crate::extract::Limits {
             max_read_bytes: self.config.files.extract_max_mb.max(1) * 1024 * 1024,
             timeout: Duration::from_secs(self.config.files.extract_timeout_seconds.max(1)),
@@ -1690,9 +1704,10 @@ impl HexDBEngine {
             .then_some(self.config.files.thumbnail_px.clamp(32, 2048));
         let file_type = content_type.clone();
         let (tool_store, tool_manifest, tool_name) = (store.clone(), manifest.chunks.clone(), name.clone());
+        let source = BlobSource::new(store, &manifest).reporting(&unreadable);
         // Parsed in the sandbox worker when it's on (see crate::extract::sandbox).
         let work = tokio::task::spawn_blocking(move || {
-            crate::extract::sandbox::extract(Box::new(BlobSource::new(store, &manifest)), &name, &content_type, &limits, thumbnail_px)
+            crate::extract::sandbox::extract(Box::new(source), &name, &content_type, &limits, thumbnail_px)
         });
         // The source stops reading at its deadline and the sandbox kills a stuck
         // worker; this is the last backstop (a stuck in-process parser).
@@ -1703,8 +1718,11 @@ impl HexDBEngine {
         };
         // What HexDB can't do itself, ffmpeg and Tesseract do when they're installed (see crate::tools).
         let thumbnail = self
-            .with_tools(ToolJob { store: tool_store, chunks: tool_manifest, name: tool_name, content_type: file_type.clone(), limits }, thumbnail_px, thumbnail, &mut extracted)
+            .with_tools(ToolJob { store: tool_store, chunks: tool_manifest, name: tool_name, content_type: file_type.clone(), limits, unreadable: unreadable.clone() }, thumbnail_px, thumbnail, &mut extracted)
             .await;
+        if unreadable.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(EngineError::Unavailable("The file's content can't all be read on this hex, so what was known about it is kept.".into()).into());
+        }
         let mut pins = Pins::new(self.blobs.clone());
         let mut thumbnail_field = kept_thumbnail;
         match thumbnail {
@@ -2310,11 +2328,12 @@ struct ToolJob {
     name: String,
     content_type: String,
     limits: crate::extract::Limits,
+    unreadable: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ToolJob {
     fn source(&self) -> BlobSource {
-        BlobSource::new(self.store.clone(), &Manifest { chunks: self.chunks.clone() })
+        BlobSource::new(self.store.clone(), &Manifest { chunks: self.chunks.clone() }).reporting(&self.unreadable)
     }
 
     fn ext(&self) -> String {
@@ -2462,6 +2481,42 @@ mod tests {
         engine.shutdown().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// Extracting a file again while its content can't be read changes nothing: the text,
+    /// metadata and thumbnail from before are all that's known about it.
+    #[tokio::test]
+    async fn extraction_without_the_content_keeps_what_was_found() {
+        let (engine, dir) = crate::engine::test_engine_with(|c| c.files.extract = true).await;
+        engine.create_tessellation("media", "files").unwrap();
+        let body = futures::stream::iter([Ok::<_, String>(b"The glacier lagoon at dusk.".repeat(50))]);
+        let id = engine.store_file("media", "a/notes.txt", UploadOptions::default(), body).await.unwrap().document.id;
+        engine.extract_file("media", id, true).await.unwrap();
+        let key = DocKey::new("media", id);
+        let (before, seq) = engine.read_latest(&key).await.unwrap();
+        let before = before.unwrap().data_json();
+        assert!(before["meta"]["text"].as_str().unwrap().contains("glacier lagoon"), "{}", before);
+
+        // The manifest is here, the content isn't.
+        let (manifests, thumbnails) = engine.file_references().await.unwrap();
+        let live: HashSet<ChunkId> = manifests.union(&thumbnails).copied().collect();
+        let mark = engine.blobs.begin_mark();
+        engine.blobs.sweep(&live, mark).unwrap();
+        assert!(engine.missing_file_chunks().await.unwrap() > 0);
+        assert!(engine.extract_file("media", id, true).await.is_err());
+        let (after, after_seq) = engine.read_latest(&key).await.unwrap();
+        assert_eq!((after.unwrap().data_json(), after_seq), (before, seq));
+
+        // Content that turns out unreadable while it's parsed is reported.
+        let manifest = Manifest::decode(&engine.read_local_chunk(*manifests.iter().next().unwrap()).await.unwrap()).unwrap();
+        let unreadable = Default::default();
+        let mut source = BlobSource::new(engine.blobs.clone(), &manifest).reporting(&unreadable);
+        assert!(crate::extract::ByteSource::read_at(&mut source, 0, &mut [0; 8]).is_err());
+        assert!(unreadable.load(std::sync::atomic::Ordering::Relaxed));
+
+        engine.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// With extraction off, a thumbnail no hex has keeps lattice backups waiting until an
     /// operator drops it; nothing is read from the file, and it's made again once extraction
     /// is on. Not dropped while a hex that may have it is away.
