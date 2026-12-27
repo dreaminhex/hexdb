@@ -168,6 +168,7 @@ pub const CONFIG: &[ConfigDef] = &[
     def("security.digest.enabled", ConfigKind::Boolean, "false", "Email administrators a summary of the last 24 hours every day: sign-ins with where and what from, failures, administrative changes, deletes, reads, and the audit trail's integrity. Needs outbound email (email.*)."),
     def("security.digest.hour", ConfigKind::Integer { min: 0, max: 23 }, "7", "The hour (UTC) the daily digest is sent."),
     text("security.digest.recipients", "Who gets the daily digest: email addresses, comma-separated (empty: every administrator with an email address)."),
+    text("security.digest.tables", "A tessellation whose documents are added to the daily digest as tables: { title, columns: [...], rows: [[...]], note }, at most 10, by title. Everyone who gets the digest sees them. Empty: none."),
     def("security.audit_archive.provider", ConfigKind::Choice { choices: &["none", "aws", "backblaze", "wasabi", "other"] }, "\"none\"", "Where the audit trail's write-once copy goes: AWS S3 (recommended), Backblaze B2, Wasabi, another S3-compatible store, or none. The bucket must have Object Lock in compliance mode."),
     def("security.audit_archive.endpoint", ConfigKind::Url, "\"\"", "The store's endpoint, e.g. https://s3.us-east-1.amazonaws.com, https://s3.us-west-004.backblazeb2.com or https://s3.wasabisys.com."),
     text("security.audit_archive.bucket", "Bucket for the audit archive, with Object Lock in compliance mode."),

@@ -14,6 +14,7 @@ export function DigestCard({ readOnly }: { readOnly: boolean }) {
   const [enabled, setEnabled] = useState(false)
   const [hour, setHour] = useState("7")
   const [recipients, setRecipients] = useState("")
+  const [tables, setTables] = useState("")
   const [loaded, setLoaded] = useState(false)
   const [busy, setBusy] = useState<"save" | "send" | null>(null)
 
@@ -23,6 +24,7 @@ export function DigestCard({ readOnly }: { readOnly: boolean }) {
     setEnabled(v["security.digest.enabled"] === true)
     setHour(String(typeof v["security.digest.hour"] === "number" ? v["security.digest.hour"] : 7))
     setRecipients(typeof v["security.digest.recipients"] === "string" ? v["security.digest.recipients"] : "")
+    setTables(typeof v["security.digest.tables"] === "string" ? v["security.digest.tables"] : "")
     setLoaded(true)
   }, [])
 
@@ -38,7 +40,7 @@ export function DigestCard({ readOnly }: { readOnly: boolean }) {
     }
     setBusy("save")
     try {
-      await api.saveConfig({ "security.digest.enabled": enabled, "security.digest.hour": h, "security.digest.recipients": recipients.trim() }, { comment: "Daily digest" })
+      await api.saveConfig({ "security.digest.enabled": enabled, "security.digest.hour": h, "security.digest.recipients": recipients.trim(), "security.digest.tables": tables.trim() }, { comment: "Daily digest" })
       toast.success("Daily digest saved.")
       await load()
     } catch (e) {
@@ -67,7 +69,7 @@ export function DigestCard({ readOnly }: { readOnly: boolean }) {
           <IconMail className="text-muted-foreground size-5" /> Daily digest
         </CardTitle>
         <CardDescription>
-          An email each day with the last 24 hours: sign-ins with where and what they came from, failed sign-ins, administrative changes, deletes, reads, the audit trail's integrity and the latest security review. Needs outbound email.
+          An email each day with the last 24 hours: sign-ins with where and what they came from, the programs that connected, failed sign-ins, administrative changes, deletes, reads, the audit trail's integrity and the latest security review. Needs outbound email.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-3 text-sm">
@@ -88,6 +90,12 @@ export function DigestCard({ readOnly }: { readOnly: boolean }) {
             </Label>
             <Input id="digest-to" className="h-8" placeholder="security@example.com, ops@example.com" value={recipients} onChange={(e) => setRecipients(e.target.value)} disabled={!loaded || readOnly} />
           </div>
+        </div>
+        <div className="flex flex-col gap-1">
+          <Label htmlFor="digest-tables" className="text-xs">
+            Tessellation with tables of your own to include (optional)
+          </Label>
+          <Input id="digest-tables" className="h-8" placeholder="daily_report" value={tables} onChange={(e) => setTables(e.target.value)} disabled={!loaded || readOnly} />
         </div>
         {!readOnly && (
           <div className="flex gap-2">

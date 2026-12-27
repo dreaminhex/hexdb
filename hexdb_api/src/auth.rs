@@ -196,15 +196,22 @@ pub async fn authenticate(State(engine): State<Arc<HexDBEngine>>, mut request: R
                 }
                 let login = principal.login.clone();
                 if let Some(crate::client::ClientIp(ip)) = request.extensions().get::<crate::client::ClientIp>() {
-                    if !forwarded && principal.trigger.is_none() && engine.first_from_address_today(&login, ip) {
-                        let auth = match &principal.credential {
-                            core_auth::Credential::Session { .. } => "session",
-                            core_auth::Credential::ApiKey { .. } => "api_key",
-                            core_auth::Credential::OAuth { .. } => "oauth",
-                        };
-                        let entry = access_entry(request.headers(), &login, auth, "ok", "new_address", ip);
+                    let (auth, key_id) = match &principal.credential {
+                        core_auth::Credential::Session { .. } => ("session", None),
+                        core_auth::Credential::ApiKey { key_id } => ("api_key", Some(key_id.clone())),
+                        core_auth::Credential::OAuth { .. } => ("oauth", None),
+                    };
+                    // Each of a login's API keys counts by itself: they're different programs.
+                    let who = key_id.as_ref().map_or_else(|| login.clone(), |id| format!("{}\n{}", login, id));
+                    if !forwarded && principal.trigger.is_none() && engine.first_from_address_today(&who, ip) {
+                        let mut entry = access_entry(request.headers(), &login, auth, "ok", "new_address", ip);
                         let logging = engine.clone();
-                        tokio::spawn(async move { logging.record_access(entry).await });
+                        tokio::spawn(async move {
+                            if let Some(id) = key_id {
+                                entry.key = core_auth::api_key_name(&logging, &id).await.unwrap_or_default();
+                            }
+                            logging.record_access(entry).await
+                        });
                     }
                 }
                 let caller = std::sync::Arc::new(principal.clone());

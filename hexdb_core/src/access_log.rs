@@ -32,6 +32,9 @@ pub struct AccessEntry {
     pub login: String,
     /// `password`, `session`, `api_key` or `oauth`.
     pub auth: String,
+    /// The API key's name, for `api_key`: a login may have several, for different programs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
     /// `ok` or `failed`.
     pub outcome: String,
     /// `sign_in`, or `new_address` (a credential's first request of the day from an address).
@@ -104,7 +107,6 @@ pub fn parse_user_agent(ua: &str) -> Agent {
         ("undici", "Node.js"),
         ("Java/", "Java"),
         ("reqwest", "reqwest"),
-        ("hexdb", "HexDB client"),
     ] {
         if lower.contains(&token.to_ascii_lowercase()) {
             agent.browser = name.into();
@@ -143,6 +145,18 @@ pub fn parse_user_agent(ua: &str) -> Agent {
     };
     agent.os = os.into();
     agent.os_version = version;
+    // Anything else that doesn't claim to be a browser is a program, by the name it gives
+    // ("backup-job/2.1 (nightly)", "node").
+    if agent.browser.is_empty() && agent.os.is_empty() && !lower.starts_with("mozilla/") {
+        let product = ua.split_whitespace().next().unwrap_or_default();
+        let (name, version) = product.split_once('/').unwrap_or((product, ""));
+        agent.browser = name.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.+".contains(*c)).take(40).collect();
+        if !agent.browser.is_empty() {
+            agent.browser_version = version.chars().take_while(|c| c.is_ascii_digit() || *c == '.').take(20).collect();
+            agent.device = "program".into();
+        }
+        return agent;
+    }
     agent.device = if lower.contains("ipad") || lower.contains("tablet") || (lower.contains("android") && !lower.contains("mobile")) {
         "tablet"
     } else if lower.contains("mobi") || lower.contains("iphone") {
@@ -280,6 +294,11 @@ mod tests {
             ("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36", ("Chrome", "131.0.0.0", "Android", "mobile")),
             ("curl/8.5.0", ("curl", "8.5.0", "", "program")),
             ("python-requests/2.32.3", ("Python requests", "2.32.3", "", "program")),
+            ("node", ("node", "", "", "program")),
+            ("Python-urllib/3.14", ("Python-urllib", "3.14", "", "program")),
+            ("hexdb-website/1.0 (playground upkeep)", ("hexdb-website", "1.0", "", "program")),
+            ("<b>job</b>/2 x", ("bjob", "", "", "program")),
+            ("Mozilla/5.0", ("", "", "", "")),
             ("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", ("Googlebot", "", "", "bot")),
         ];
         for (ua, (browser, version, os, device)) in cases {

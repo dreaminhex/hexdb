@@ -1,0 +1,54 @@
+name: Download counts
+
+# Once a day, records how often HexDB was downloaded from each place it's
+# published (scripts/downloads/downloads.py: the registries' own public
+# counters; HexDB itself reports nothing) on the `metrics` branch:
+# downloads.json has each day's totals, report.json the latest table. The
+# website passes the table to the playground lattice for its daily digest.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: downloads
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Test the script
+        working-directory: scripts/downloads
+        run: python3 test_downloads.py
+      - name: Get the metrics branch
+        run: |
+          # Told apart from "no such branch": a failed fetch must not start the history over.
+          status=0
+          git ls-remote --exit-code --heads origin metrics || status=$?
+          if [ "$status" = 0 ]; then
+            git fetch --depth 1 origin metrics
+            git worktree add -B metrics "$RUNNER_TEMP/metrics" FETCH_HEAD
+          elif [ "$status" = 2 ]; then
+            git worktree add --orphan -b metrics "$RUNNER_TEMP/metrics"
+          else
+            exit "$status"
+          fi
+      - name: Count
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/downloads/downloads.py "$RUNNER_TEMP/metrics"
+      - name: Record
+        working-directory: ${{ runner.temp }}/metrics
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add downloads.json report.json
+          git diff --cached --quiet && exit 0
+          git commit -q -m "Download counts for $(date -u +%F)"
+          git push origin HEAD:metrics

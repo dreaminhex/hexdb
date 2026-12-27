@@ -184,7 +184,7 @@ export function AccessPage() {
                     )}
                   </TableCell>
                   <TableCell className="text-xs">
-                    {e.outcome === "failed" ? <span className="text-amber-600 dark:text-amber-400" title={e.error}>failed {e.auth}</span> : e.reason === "sign_in" ? `signed in (${e.auth})` : `new address (${e.auth})`}
+                    {e.outcome === "failed" ? <span className="text-amber-600 dark:text-amber-400" title={e.error}>failed {e.auth}</span> : e.reason === "sign_in" ? `signed in (${e.auth})` : `new address (${e.key ? `key ${e.key}` : e.auth})`}
                   </TableCell>
                   <TableCell className="font-mono text-xs">{e.ip}</TableCell>
                   <TableCell className="text-xs">{place(e)}</TableCell>

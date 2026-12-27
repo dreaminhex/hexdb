@@ -593,6 +593,13 @@ pub async fn create_api_key(engine: &HexDBEngine, owner: &Principal, name: &str,
     Ok((format!("{}{}_{}", API_KEY_PREFIX, id, secret), info))
 }
 
+/// An API key's name, while the key exists.
+pub async fn api_key_name(engine: &HexDBEngine, key_id: &str) -> Option<String> {
+    let id = Ulid::from_string(key_id).ok()?;
+    let doc = engine.get_system_document(API_KEYS_TESSELLATION, id).await.ok()??;
+    Some(serde_json::from_value::<StoredApiKey>(doc.data_json()).ok()?.name)
+}
+
 /// API keys, all of them or one user's.
 pub async fn list_api_keys(engine: &HexDBEngine, user_id: Option<&str>) -> Result<Vec<ApiKeyInfo>> {
     if !engine.tessellation_exists(API_KEYS_TESSELLATION) {
