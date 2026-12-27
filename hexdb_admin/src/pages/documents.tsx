@@ -30,6 +30,7 @@ import { usePoll } from "@/hooks/use-poll"
 import { can, useAuth } from "@/lib/auth"
 import { api, type ApiDocument, errorMessage } from "@/lib/api"
 import { formatNumber, formatTimestamp } from "@/lib/format"
+import { planLabel } from "@/lib/plan-label"
 import { setQueryParam, useQueryParam } from "@/lib/router"
 import { toastDeleted } from "@/lib/deletes"
 import { tokensIn } from "@/lib/tokens"
@@ -430,9 +431,7 @@ export function DocumentsPage() {
           </span>
           {page.data?.plan && (
             <span className="hidden text-xs md:inline" title="How the query ran">
-              {page.data.plan.indexes.length
-                ? `via ${page.data.plan.indexes.join(", ")} · read ${formatNumber(page.data.plan.scanned)}`
-                : `full scan · read ${formatNumber(page.data.plan.scanned)}`}
+              {planLabel(page.data.plan)}
             </span>
           )}
           <div className="ml-auto flex items-center gap-2">

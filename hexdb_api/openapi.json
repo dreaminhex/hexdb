@@ -7757,8 +7757,19 @@
         "tags": [
           "Maintenance"
         ],
-        "summary": "Verify every stored file fragment now and repair bad ones",
+        "summary": "Verify every stored file fragment now and repair bad ones; on the Overseer, missing thumbnails too (?drop_lost_thumbnails=true drops those no hex has)",
         "operationId": "post_scrub",
+        "parameters": [
+          {
+            "name": "drop_lost_thumbnails",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "OK",

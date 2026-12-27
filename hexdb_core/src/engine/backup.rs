@@ -375,7 +375,7 @@ impl HexDBEngine {
         let missing_file_chunks = self.missing_file_chunks().await?;
         if scope != BackupScope::Hex && missing_file_chunks > 0 {
             return Err(crate::engine::EngineError::Unavailable(format!(
-                "{} chunk(s) of file content aren't on this hex yet, so a lattice backup here would miss them. Try again shortly.",
+                "{} chunk(s) of file content aren't on this hex yet, so a lattice backup here would miss them. Try again shortly; POST /scrub says whether they are thumbnails no hex has.",
                 missing_file_chunks
             ))
             .into());

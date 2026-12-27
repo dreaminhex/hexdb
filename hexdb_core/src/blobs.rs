@@ -310,6 +310,14 @@ pub struct ScrubReport {
     /// Chunks that couldn't be rebuilt here but were copied from another hex.
     pub repaired_from_peers: usize,
     pub unrecoverable: usize,
+    /// On the Overseer: thumbnails this hex didn't have, copied from another hex.
+    pub thumbnails_copied: usize,
+    /// Thumbnails no reachable hex has, queued to be made again from their files.
+    pub thumbnails_queued: usize,
+    /// Lost thumbnails dropped from their files (`drop_lost_thumbnails`).
+    pub thumbnails_dropped: usize,
+    /// Thumbnails still missing, which keep a lattice backup from being taken.
+    pub thumbnails_missing: usize,
 }
 
 /// Outcome of a sweep.

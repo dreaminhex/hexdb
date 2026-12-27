@@ -1,3 +1,4 @@
+import type { DocumentPlan } from "@/lib/plan-label"
 // Typed client for the HexDB REST API. Errors come back as ApiError, built
 // from the server's `{"error": {"code", "message"}}` responses.
 
@@ -950,8 +951,8 @@ export interface DocumentPage {
   documents: ApiDocument[]
   total: number
   next: string | null
-  /** How the query ran: indexes used (empty = full scan) and documents read. */
-  plan?: { indexes: string[]; scanned: number }
+  /** How the query ran (see `planLabel`). */
+  plan?: DocumentPlan
 }
 
 export interface SortKey {

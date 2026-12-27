@@ -303,5 +303,46 @@ fn query_plans_and_index_counts_dont_reveal_hidden_rows() -> Result<()> {
         assert!(index["name"].is_string() && index["documents"].is_null() && index["keys"].is_null(), "{}", index);
     }
     assert_eq!(all["indexes"][0]["documents"], 2, "{}", all);
+
+    // A role that sees every row but not every field is restricted too; one with neither isn't.
+    // A restricted role's own `manage` doesn't count, but a second role may grant it whole:
+    // creating an index then mustn't answer the counts reading refuses.
+    assert!(server.request(Method::POST, "/roles", Some(&json!({ "name": "indexer", "permissions": ["manage"] })), &[])?.status.is_success());
+    for (name, restrictions) in [
+        ("no_tags", json!({ "customers": { "hide": ["tags"] } })),
+        ("masked_tags", json!({ "customers": { "mask": { "tags": {} } } })),
+        ("everything", json!({})),
+    ] {
+        let role = json!({ "name": name, "permissions": ["read"], "restrictions": restrictions });
+        assert!(server.request(Method::POST, "/roles", Some(&role), &[])?.status.is_success());
+        let key = server.user_with_roles(name, json!([{ "name": name, "tessellations": ["customers"] }, { "name": "indexer", "tessellations": ["customers"] }]))?;
+        let withheld = name != "everything";
+        let ask = |body: Value| answer(&server, &key, Method::POST, q, Some(&body));
+        let looked_up = ask(json!({ "filter": { "email": "walter@us.example" } }))?.1["plan"].take();
+        let sorted = ask(json!({ "sort": "email", "total": false }))?.1["plan"].take();
+        for plan in [&looked_up, &sorted] {
+            for field in ["index_entries", "millis"] {
+                assert_eq!(plan[field].is_null(), withheld, "{} {}: {}", name, field, plan);
+            }
+        }
+        let expected = if withheld { json!([null, []]) } else { json!(["index order", ["email"]]) };
+        assert_eq!(json!([sorted["path"], sorted["indexes"]]), expected, "{}", name);
+
+        // Counts: listed and just created, over REST and GraphQL.
+        let fields = format!("made_for_{}", name);
+        let mut counts = answer(&server, &key, Method::GET, "/tessellations/customers/indexes", None)?.1["indexes"].as_array().cloned().unwrap();
+        counts.push(answer(&server, &key, Method::POST, "/tessellations/customers/indexes", Some(&json!({ "fields": [fields] })))?.1);
+        let graph = |query: String| answer(&server, &key, Method::POST, "/graphql", Some(&gql(&query))).map(|a| a.1);
+        counts.extend(graph(r#"{ tessellation(name: "customers") { indexes { name documents keys } } }"#.into())?["data"]["tessellation"]["indexes"].as_array().cloned().unwrap());
+        counts.push(graph(format!(r#"mutation {{ createIndex(tessellation: "customers", fields: ["g_{}"]) {{ name documents keys }} }}"#, fields))?["data"]["createIndex"].take());
+        assert!(counts.len() >= 7, "{:?}", counts);
+        for index in &counts {
+            assert!(index["name"].is_string(), "{}", index);
+            assert_eq!((index["documents"].is_null(), index["keys"].is_null()), (withheld, withheld), "{}: {}", name, index);
+            if !withheld {
+                assert_eq!(index["documents"], 2, "{}", index);
+            }
+        }
+    }
     Ok(())
 }

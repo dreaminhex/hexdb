@@ -518,6 +518,62 @@ fn files_replicate_stream_through_replicas_and_repair_from_peers() -> Result<()>
     Ok(())
 }
 
+/// While an Overseer lacks file content, a lattice backup is refused and one of the hex alone
+/// says it's incomplete; once a peer has given the content back, a lattice backup is whole.
+#[test]
+fn lattice_backups_wait_for_content_recovered_from_a_peer() -> Result<()> {
+    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let mut overseer = TestServer::start_with(pair(ports, 0, 4096))?;
+    let mut replica = TestServer::start_with(pair(ports, 1, 1024))?;
+    let files = |server: &TestServer| -> Result<Value> { Ok(server.request(Method::GET, "/status", None, &[])?.body["storage"]["files"].take()) };
+    let res = overseer.request(Method::POST, "/tessellations", Some(&json!({ "name": "media", "kind": "files" })), &[])?;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.body);
+    let mut photo = Vec::new();
+    image::RgbImage::from_fn(800, 600, |x, y| image::Rgb([(x / 4) as u8, (y / 3) as u8, 90]))
+        .write_to(&mut std::io::Cursor::new(&mut photo), image::ImageFormat::Jpeg)?;
+    let id = upload(&overseer, "a/photo.jpg", &photo)?["id"].as_str().unwrap().to_string();
+    extracted(&overseer, &id)?;
+    let thumbnail = overseer.get_bytes(&format!("/media/{}/thumbnail", id), &[])?.2;
+    wait_until(60, "content and thumbnail on the replica", || {
+        let (a, b) = (files(&overseer)?, files(&replica)?);
+        Ok(a["chunks"] == b["chunks"] && b["degraded_chunks"] == 0)
+    })?;
+
+    // The Overseer comes back alone, without half of its vertices.
+    replica.stop()?;
+    overseer.stop()?;
+    for v in [0, 2, 3] {
+        std::fs::remove_dir_all(overseer.data_dir().join("blobs").join(format!("vertex-{}", v)))?;
+    }
+    overseer.launch()?;
+    let status = |server: &TestServer| -> Result<Value> { Ok(server.request(Method::GET, "/status", None, &[])?.body) };
+    wait_until(60, "the Overseer alone", || Ok(status(&overseer)?["hex_type"] == "Overseer"))?;
+    let refused = overseer.request(Method::POST, "/backup", Some(&json!({ "name": "refused" })), &[])?;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE, "{}", refused.body);
+    let partial = overseer.request(Method::POST, "/backup?scope=hex", Some(&json!({ "name": "partial" })), &[])?;
+    assert_eq!(partial.status, StatusCode::CREATED, "{}", partial.body);
+    assert_eq!(partial.body["complete"], false, "{}", partial.body);
+    assert!(partial.body["missing_file_chunks"].as_u64().unwrap() >= 2, "{}", partial.body);
+
+    // The peer returns and gives everything back: nothing dropped, nothing made again.
+    replica.launch()?;
+    wait_until(60, "the replica to rejoin", || Ok(status(&replica)?["replication"]["state"] == "streaming"))?;
+    wait_until(60, "the content back on the Overseer", || {
+        let report = overseer.request(Method::POST, "/scrub", None, &[])?;
+        assert_eq!(report.status, StatusCode::OK, "{}", report.body);
+        assert_eq!((&report.body["thumbnails_queued"], &report.body["thumbnails_dropped"]), (&json!(0), &json!(0)), "{}", report.body);
+        Ok(report.body["unrecoverable"] == 0 && report.body["thumbnails_missing"] == 0 && files(&overseer)?["degraded_chunks"] == 0)
+    })?;
+    let whole = overseer.request(Method::POST, "/backup", Some(&json!({ "name": "whole" })), &[])?;
+    assert_eq!(whole.status, StatusCode::CREATED, "{}", whole.body);
+    assert_eq!((&whole.body["complete"], &whole.body["missing_file_chunks"]), (&json!(true), &json!(0)), "{}", whole.body);
+    assert_eq!(overseer.get_bytes(&format!("/media/{}/thumbnail", id), &[])?.2, thumbnail);
+    // Dropping lost thumbnails changes files, so only the Overseer does it.
+    let res = replica.request(Method::POST, "/scrub?drop_lost_thumbnails=true", None, &[])?;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+    Ok(())
+}
+
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {

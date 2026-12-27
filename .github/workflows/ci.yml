@@ -232,6 +232,7 @@ jobs:
           cache-dependency-path: hexdb_admin/package-lock.json
       - run: npm ci
       - run: npm run lint
+      - run: npm test
       - name: Build
         run: npm run build
         timeout-minutes: 5
