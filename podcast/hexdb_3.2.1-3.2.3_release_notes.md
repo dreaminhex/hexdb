@@ -1,4 +1,4 @@
-# HexDB 3.2.1 to 3.2.3 | The number that said too much
+# HexDB 3.2.1 to 3.2.3 | Responsible Disclosure, Rapid Response, and Security by Design
 
 Source notes for the HexDB Podcast. Three small releases with one theme: what a database gives away, and what it quietly loses, when every answer it returns is correct.
 

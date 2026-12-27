@@ -2693,14 +2693,14 @@ Each event holds the actor, the action, the target, the outcome, the client addr
 - the address, its location (country, region, city, coordinates to about 10 km) and network (ISP, cloud provider or VPN, with its AS number);
 - the browser as the request describes it: the User-Agent and what it says (browser, version, operating system, device: desktop, mobile, tablet, bot, or a program such as curl), the client hints browsers send when asked (HexDB asks with `Accept-CH`), `Accept-Language`, `Origin` and `Referer`;
 - from the admin UI's sign-in: the browser's time zone, screen size, pixel ratio, languages, and whether cookies are on. No canvas, font or audio fingerprinting;
-- the login, how it authenticated (with an API key, the key's name), and why a sign-in failed.
+- the login, how it authenticated (with an API key, the key's name and ID), and why a sign-in failed.
 
 The admin UI's **Access** page (administrators) shows the entries on a world map and in a table, filtered by login, outcome and period, with each login's first use of a country or network in the period marked. `GET /audit/access?login=&outcome=&country=&since=&until=&limit=&offset=` (administrators) returns them. Entries are kept `security.access_log_days` (30; 7 to 90, on the Settings page). Addresses, locations and browser details are personal data: tell your users, and shorten the period if you need to. Entries are written like audit events (on the Overseer; on a split lattice, by each hex).
 
 **The daily digest.** With `security.digest.enabled` (the Configuration page's Daily digest card, or `hexdb config set security.digest.enabled true`), the Overseer emails a plain-text summary of the last 24 hours every day at `security.digest.hour` (UTC, default 7) to `security.digest.recipients` (empty: every administrator with an email address). It needs outbound email (`email.smtp_url` and `email.from`). It has, in this order:
 - the audit trail: whether the hash chain verifies, the archive's state (or a warning that there's none), tampering and retention events, and any long stretch without audit events;
 - sign-ins and new addresses from browsers, by login, each with the address, place, network, browser and operating system, and the countries and networks a login used for the first time since the week before;
-- programs and services, one line for each login, API key, program and network, with how often and from how many addresses, however many addresses a cloud service uses. The program is the name its `User-Agent` gives, so give your own services one (`billing-sync/1.2`) and an API key each;
+- programs and services, one line for each login, API key (told apart by ID when two share a name), program and network, with how often and from how many addresses, however many addresses a cloud service uses. The program is the name its `User-Agent` gives, so give your own services one (`billing-sync/1.2`) and an API key each;
 - failed sign-ins by address, lockouts, password and MFA changes;
 - administrative changes (users, roles, keys, configuration, settings, tessellations, indexes, schemas, plugins, functions, triggers, the blocklist, queues, shares);
 - deletes and purges, by user;
@@ -2712,7 +2712,7 @@ The admin UI's **Access** page (administrators) shows the entries on a world map
   { "title": "Signups", "columns": ["Plan", "Yesterday", "Total"], "rows": [["Free", 41, 1920], ["Pro", 3, 118]], "note": "Counts to 26 December." }
   ```
 
-  Values are shown as plain text. Whoever can write to that tessellation decides what the email says, and everyone who gets the email sees it. A tessellation that can't be read is mentioned in the digest, which is sent anyway. System tessellations and [split lattices](#partitioning) aren't supported.
+  Values are shown as plain text on one line. Whoever can write to that tessellation decides what the email says, and everyone who gets the email sees it. A tessellation that can't be read is mentioned in the digest, which is sent anyway. System tessellations and [split lattices](#partitioning) aren't supported.
 
 "Send one now" on the card (`POST /audit/digest`, administrators) sends it at once. Each digest is audited as `security.digest`.
 

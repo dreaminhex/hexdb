@@ -499,9 +499,11 @@ fn re_checking_a_password_is_throttled_like_sign_in() -> Result<()> {
 #[test]
 fn the_access_log_names_api_keys_and_programs() -> Result<()> {
     let server = TestServer::start()?;
+    let mut ids = Vec::new();
     for name in ["website", "backups"] {
         let made = server.request(Method::POST, "/auth/keys", Some(&json!({ "name": name })), &[])?;
         let key = made.body["key"].as_str().expect("the new key").to_string();
+        ids.push(made.body["info"]["id"].clone());
         let agent = format!("{}-job/2.1 (nightly)", name);
         for _ in 0..2 {
             assert_eq!(server.request_as(Some(&key), Method::GET, "/health", None, &[("user-agent", &agent)])?.status, StatusCode::OK);
@@ -523,6 +525,9 @@ fn the_access_log_names_api_keys_and_programs() -> Result<()> {
         if seen.len() >= 2 || std::time::Instant::now() > deadline {
             let entry = |a: &str, b: &str| (a.to_string(), b.to_string(), "2.1".to_string());
             assert_eq!(seen, [entry("backups", "backups-job"), entry("website", "website-job")], "one entry each");
+            for id in &ids {
+                assert!(log["entries"].as_array().unwrap().iter().any(|e| e["key_id"] == *id), "no entry has the key's ID {}", id);
+            }
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(200));

@@ -35,6 +35,9 @@ pub struct AccessEntry {
     /// The API key's name, for `api_key`: a login may have several, for different programs.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
+    /// The API key's ID, for `api_key`: names needn't be unique.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_id: String,
     /// `ok` or `failed`.
     pub outcome: String,
     /// `sign_in`, or `new_address` (a credential's first request of the day from an address).
@@ -72,6 +75,24 @@ pub struct AccessEntry {
     pub client: Value,
     #[serde(default)]
     pub hex: String,
+}
+
+/// `text` on one line, with nothing that hides or reorders it: control characters, line
+/// separators and bidirectional marks become spaces. For text people choose (logins, API key
+/// names) where a line of its own would pass for HexDB's, as in an email or a log.
+pub fn one_line(text: &str) -> String {
+    let hides = |c: char| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+    text.chars().map(|c| if hides(c) { ' ' } else { c }).collect()
+}
+
+/// `one_line` for every string in `value`.
+pub(crate) fn one_line_values(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = one_line(s),
+        Value::Array(items) => items.iter_mut().for_each(one_line_values),
+        Value::Object(fields) => fields.values_mut().for_each(one_line_values),
+        _ => {}
+    }
 }
 
 /// A User-Agent, read.
@@ -240,6 +261,30 @@ impl HexDBEngine {
             self.ensure_internal_index(ACCESS_TESSELLATION, time_index()).await?;
         }
         Ok(())
+    }
+
+    /// Every entry in `from..to`, in the order they were stored, read a page at a time: a day
+    /// of a busy service is more than one answer of `access_entries` holds, and what's left out
+    /// could be the sign-in that matters. Their text is on one line (see `one_line`).
+    pub(crate) async fn each_access(&self, from: i64, to: i64, mut each: impl FnMut(Value) + Send) -> Result<()> {
+        if !self.tessellation_exists(ACCESS_TESSELLATION) {
+            return Ok(());
+        }
+        let filter = Filter::parse(&json!({ "time": { "$gte": from, "$lt": to } }))?;
+        let mut after = None;
+        loop {
+            let query = DocumentQuery { filter: filter.clone(), sort: Vec::new(), offset: 0, limit: 1000, after, with_total: false };
+            let page = self.query_documents(ACCESS_TESSELLATION, &query).await?;
+            for doc in &page.documents {
+                let mut entry = doc.data_json();
+                one_line_values(&mut entry);
+                each(entry);
+            }
+            after = page.next;
+            if after.is_none() {
+                return Ok(());
+            }
+        }
     }
 
     /// Entries matching `query`, newest first, and how many match in all.

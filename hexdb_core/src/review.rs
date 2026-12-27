@@ -280,39 +280,53 @@ impl HexDBEngine {
     /// Sign-ins in the window by country, and each login's countries and networks it
     /// hadn't used in the week before.
     pub(crate) async fn access_summary(&self, from: i64, to: i64) -> Value {
-        use crate::access_log::AccessQuery;
-        let window = self.access_entries(&AccessQuery { since: Some(from), until: Some(to), limit: Some(1000), ..Default::default() }).await.map(|(e, _)| e).unwrap_or_default();
-        let before = self
-            .access_entries(&AccessQuery { since: Some(from - BASELINE_DAYS * 24 * HOUR_MS), until: Some(from), limit: Some(1000), ..Default::default() })
-            .await
-            .map(|(e, _)| e)
-            .unwrap_or_default();
+        // Every entry is read, not the newest thousand: a busy service would push a login's
+        // earlier places out of the baseline (and report them as new), and a new place out of
+        // the window (and not report it).
         let key = |e: &Value, field: &str| e["location"][field].as_str().map(str::to_string).or_else(|| e["location"][field].as_u64().map(|n| n.to_string())).unwrap_or_default();
-        let known: std::collections::HashSet<(String, String, String)> =
-            before.iter().flat_map(|e| [(e["login"].as_str().unwrap_or_default().to_string(), "country".to_string(), key(e, "country")), (e["login"].as_str().unwrap_or_default().to_string(), "network".to_string(), key(e, "org"))]).collect();
+        let login_of = |e: &Value| e["login"].as_str().unwrap_or_default().to_string();
+        let mut known: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
+        let baseline = self
+            .each_access(from - BASELINE_DAYS * 24 * HOUR_MS, from, |e| {
+                known.insert((login_of(&e), "country".to_string(), key(&e, "country")));
+                known.insert((login_of(&e), "network".to_string(), key(&e, "org")));
+            })
+            .await;
+        let mut entries = 0usize;
         let mut by_country: std::collections::BTreeMap<String, (usize, usize)> = std::collections::BTreeMap::new();
         let mut new_places: Vec<Value> = Vec::new();
         let mut reported = std::collections::HashSet::new();
-        for e in window.iter().rev() {
-            let login = e["login"].as_str().unwrap_or_default().to_string();
-            let entry = by_country.entry(key(e, "country")).or_default();
-            if e["outcome"] == "failed" {
-                entry.1 += 1;
-            } else {
+        let window = self
+            .each_access(from, to, |e| {
+                entries += 1;
+                let entry = by_country.entry(key(&e, "country")).or_default();
+                if e["outcome"] == "failed" {
+                    entry.1 += 1;
+                    return;
+                }
                 entry.0 += 1;
-            }
-            for (kind, value) in [("country", key(e, "country")), ("network", key(e, "org"))] {
-                if value.is_empty() || value == "local" || e["outcome"] == "failed" {
-                    continue;
+                for (kind, value) in [("country", key(&e, "country")), ("network", key(&e, "org"))] {
+                    if value.is_empty() || value == "local" {
+                        continue;
+                    }
+                    let k = (login_of(&e), kind.to_string(), value.clone());
+                    if !known.contains(&k) && reported.insert(k) {
+                        new_places.push(json!({ "login": login_of(&e), kind: value, "ip": e["ip"], "time": e["time"], "browser": e["browser"], "os": e["os"], "auth": e["auth"] }));
+                    }
                 }
-                let k = (login.clone(), kind.to_string(), value.clone());
-                if !known.contains(&k) && reported.insert(k) {
-                    new_places.push(json!({ "login": login, kind: value, "ip": e["ip"], "time": e["time"], "browser": e["browser"], "os": e["os"], "auth": e["auth"] }));
-                }
-            }
+            })
+            .await;
+        let incomplete = baseline.is_err() || window.is_err();
+        if let Err(e) = baseline.as_ref().and(window.as_ref()) {
+            tracing::warn!("⚠️ Couldn't read the whole access log: {:#}", e);
+        }
+        if baseline.is_err() {
+            // Without the week before, every place would look new.
+            new_places.clear();
         }
         json!({
-            "entries": window.len(),
+            "entries": entries,
+            "incomplete": incomplete,
             "by_country": by_country.into_iter().map(|(c, (ok, failed))| json!({ "country": c, "ok": ok, "failed": failed })).collect::<Vec<_>>(),
             "new_for_login": new_places.into_iter().take(40).collect::<Vec<_>>(),
         })

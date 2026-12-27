@@ -209,6 +209,7 @@ pub async fn authenticate(State(engine): State<Arc<HexDBEngine>>, mut request: R
                         tokio::spawn(async move {
                             if let Some(id) = key_id {
                                 entry.key = core_auth::api_key_name(&logging, &id).await.unwrap_or_default();
+                                entry.key_id = id;
                             }
                             logging.record_access(entry).await
                         });

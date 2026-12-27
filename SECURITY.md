@@ -117,6 +117,7 @@ These are selected security and data integrity changes. See [release notes](http
 
 | Version | What changed |
 | --- | --- |
+| 3.2.4 | Line breaks in a login name typed at sign-in, or in an API key's name, could add lines to the daily digest's plain-text version. The digest and the security review could miss sign-ins and new places on a busy lattice, and the digest left out API keys created and revoked. |
 | [3.2.3](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.2.1-3.2.3_release_notes.md) | Creating an index gives null `documents` and `keys` to a caller whose reads are restricted, as listing indexes does since 3.2.2. |
 | [3.2.2](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.2.1-3.2.3_release_notes.md) | A role with a row filter could recover indexed values of rows it can't see from `plan.index_entries` in query answers (2.5.6 to 3.2.1). Index statistics also counted hidden rows. Reported by Adam Palmer (CWA Security). |
 | [3.2.1](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.2.1-3.2.3_release_notes.md) | wasmtime 48.0.12 for RUSTSEC-2026-0691, RUSTSEC-2026-0692 and RUSTSEC-2026-0693 in the engine YARA-X uses to run malware-scanning rules. The Helm chart schedules ClamAV on amd64 nodes, where its image is published and scanned. |

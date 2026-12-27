@@ -25,7 +25,7 @@ use crate::engine::{DocumentQuery, HexDBEngine};
 use crate::filter::{Filter, SortKey};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 const DAY_MS: i64 = 86_400_000;
@@ -34,6 +34,8 @@ pub const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(600)
 /// Audit events the digest reads, at most.
 const MAX_EVENTS: usize = 5000;
 
+const TOO_MANY_EVENTS: &str = "There were more audit events than the digest reads: only the newest are counted here. See the admin UI's Audit page.";
+const INCOMPLETE: &str = "The access log couldn't be read in full, so sign-ins or new places may be missing here. See the Overseer's log.";
 /// Documents read from `security.digest.tables`, rows and columns shown of each, and
 /// characters of a cell, at most.
 const MAX_TABLES: usize = 10;
@@ -58,7 +60,7 @@ impl ReportTable {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
-            text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_CELL).collect()
+            crate::access_log::one_line(&text).chars().take(MAX_CELL).collect()
         };
         let cells = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().take(MAX_COLUMNS).map(cell).collect() };
         let columns = cells(&doc["columns"]);
@@ -85,6 +87,7 @@ impl ReportTable {
 #[derive(Debug, PartialEq)]
 struct Program {
     login: String,
+    /// The API key's name; with its ID when the login has another key of that name.
     key: String,
     agent: String,
     network: String,
@@ -94,32 +97,148 @@ struct Program {
     last: i64,
 }
 
+/// Browser entries kept to show, of each outcome; and programs and logins told apart. Failed
+/// sign-ins carry whatever name and program the caller makes up, so they have limits of their
+/// own and never take a success's place.
+const KEEP: usize = 1000;
+/// Rows of the browsers' table, and how many of them failures may take from successes.
+const BROWSER_ROWS: usize = 60;
+const FAILED_ROWS: usize = 20;
+/// Programs listed that failed, and that didn't.
+const FAILED_PROGRAMS: usize = 15;
+const PROGRAMS: usize = 30;
+
+/// The access log's entries, summed up as they're read: however many there are, what's kept
+/// is bounded, and no kind pushes out another.
+#[derive(Default)]
+struct Accesses {
+    /// The newest entries from browsers, oldest first: successes and failures.
+    ok: VecDeque<Value>,
+    failed: VecDeque<Value>,
+    /// Each login's browser entries: successes and failures.
+    logins: BTreeMap<String, (usize, usize)>,
+    ok_count: usize,
+    failed_count: usize,
+    /// Successes and failures by program.
+    groups: [BTreeMap<Who, Group>; 2],
+    /// Entries of programs beyond `KEEP`.
+    beyond: usize,
+    /// The access log couldn't be read to its end.
+    incomplete: bool,
+}
+
+/// Login, API key ID, program and network.
+type Who = (String, String, String, String);
+
+#[derive(Default)]
+struct Group {
+    /// The API key's name.
+    key: String,
+    times: usize,
+    addresses: BTreeSet<String>,
+    last: i64,
+}
+
 /// True if the entry's User-Agent is a browser's (which a program can claim, too).
 fn from_browser(e: &Value) -> bool {
     matches!(e["device"].as_str(), Some("desktop" | "mobile" | "tablet")) || e["os"].as_str().is_some_and(|os| !os.is_empty())
 }
 
-/// The entries from browsers as they are, and the others by program, the busiest first.
-fn by_kind(access: &[Value]) -> (Vec<&Value>, Vec<Program>) {
-    let (browsers, others): (Vec<&Value>, Vec<&Value>) = access.iter().partition(|e| from_browser(e));
-    // Login, API key, program, network, and whether it failed.
-    type Who = (String, String, String, String, bool);
-    let mut groups: BTreeMap<Who, (usize, BTreeSet<&str>, i64)> = BTreeMap::new();
-    for e in others {
+impl Accesses {
+    fn add(&mut self, e: Value) {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let failed = e["outcome"] == "failed";
+        if from_browser(&e) {
+            let login = text(&e["login"]);
+            if self.logins.len() < 2 * KEEP || self.logins.contains_key(&login) || !failed {
+                let counts = self.logins.entry(login).or_default();
+                *(if failed { &mut counts.1 } else { &mut counts.0 }) += 1;
+            }
+            *(if failed { &mut self.failed_count } else { &mut self.ok_count }) += 1;
+            let kept = if failed { &mut self.failed } else { &mut self.ok };
+            kept.push_back(e);
+            if kept.len() > KEEP {
+                kept.pop_front();
+            }
+            return;
+        }
         let network = Some(text(&e["location"]["org"])).filter(|o| !o.is_empty()).unwrap_or_else(|| place_of(&e["location"]));
-        let group = groups.entry((text(&e["login"]), text(&e["key"]), agent_of(e), network, e["outcome"] == "failed")).or_default();
-        group.0 += 1;
-        group.1.insert(e["ip"].as_str().unwrap_or_default());
-        group.2 = group.2.max(e["time"].as_i64().unwrap_or(0));
+        let who: Who = (text(&e["login"]), text(&e["key_id"]), agent_of(&e), network);
+        let groups = &mut self.groups[usize::from(failed)];
+        if groups.len() >= KEEP && !groups.contains_key(&who) {
+            self.beyond += 1;
+            return;
+        }
+        let group = groups.entry(who).or_default();
+        group.times += 1;
+        // Empty if the key was revoked before its name was read.
+        let key = text(&e["key"]);
+        if !key.is_empty() {
+            group.key = key;
+        }
+        group.addresses.insert(text(&e["ip"]));
+        group.last = group.last.max(e["time"].as_i64().unwrap_or(0));
     }
-    let mut programs: Vec<Program> = groups
-        .into_iter()
-        .map(|((login, key, agent, network, failed), (times, addresses, last))| Program { login, key, agent, network, failed, times, addresses: addresses.len(), last })
-        .collect();
-    // Failures first: they're what must be noticed.
-    programs.sort_by_key(|p| (!p.failed, std::cmp::Reverse(p.times)));
-    (browsers, programs)
+
+    /// The browser entries to list, newest first. Failures give way to successes, except for
+    /// the few that must be noticed.
+    fn browsers(&self) -> Vec<&Value> {
+        let ok = self.ok.len().min(BROWSER_ROWS - self.failed.len().min(FAILED_ROWS));
+        let failed = self.failed.len().min(BROWSER_ROWS - ok);
+        let mut shown: Vec<&Value> = self.ok.iter().rev().take(ok).chain(self.failed.iter().rev().take(failed)).collect();
+        shown.sort_by_key(|e| std::cmp::Reverse(e["time"].as_i64().unwrap_or(0)));
+        shown
+    }
+
+    fn browser_count(&self) -> usize {
+        self.ok_count + self.failed_count
+    }
+
+    /// Every program told apart: failures first, as they're what must be noticed, then the busiest.
+    fn programs(&self) -> Vec<Program> {
+        let mut ids: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        for ((login, id, _, _), group) in self.groups.iter().flatten() {
+            ids.entry((login, &group.key)).or_default().insert(id);
+        }
+        let mut programs: Vec<Program> = Vec::new();
+        for (failed, groups) in [(true, &self.groups[1]), (false, &self.groups[0])] {
+            let first = programs.len();
+            programs.extend(groups.iter().map(|((login, id, agent, network), g)| Program {
+                login: login.clone(),
+                key: if g.key.is_empty() {
+                    id.clone()
+                } else if ids[&(login.as_str(), g.key.as_str())].len() > 1 {
+                    format!("{} ({})", g.key, id)
+                } else {
+                    g.key.clone()
+                },
+                agent: agent.clone(),
+                network: network.clone(),
+                failed,
+                times: g.times,
+                addresses: g.addresses.len(),
+                last: g.last,
+            }));
+            programs[first..].sort_by_key(|p| std::cmp::Reverse(p.times));
+        }
+        programs
+    }
+}
+
+/// The programs to list, and how many that leaves out.
+fn listed(programs: &[Program]) -> (Vec<&Program>, usize) {
+    let of = |failed: bool, most: usize| programs.iter().filter(move |p| p.failed == failed).take(most);
+    let shown: Vec<&Program> = of(true, FAILED_PROGRAMS).chain(of(false, PROGRAMS)).collect();
+    let more = programs.len() - shown.len();
+    (shown, more)
+}
+
+/// What an event was about; for an API key, whose and which.
+fn target_of(e: &AuditEvent) -> String {
+    match e.details["name"].as_str() {
+        Some(name) if e.action.starts_with("auth.key_") => format!("{} (key {})", e.target, crate::access_log::one_line(name)),
+        _ => e.target.clone(),
+    }
 }
 
 fn iso(ms: i64) -> String {
@@ -128,7 +247,7 @@ fn iso(ms: i64) -> String {
 
 /// True for actions that change who can do what, or how the lattice runs.
 fn administrative(action: &str) -> bool {
-    ["user.", "role.", "key.", "apikey.", "api_key.", "config.", "settings.", "tessellation.", "index.", "schema.", "plugin.", "function.", "trigger.", "blocklist.", "oauth.", "audit.retention", "audit.archive_set", "queue.", "share."]
+    ["user.", "role.", "auth.key_", "config.", "settings.", "tessellation.", "index.", "schema.", "plugin.", "function.", "trigger.", "security.block", "security.unblock", "audit.retention", "audit.archive_set", "queue.", "share."]
         .iter()
         .any(|p| action.starts_with(p))
 }
@@ -193,15 +312,27 @@ impl HexDBEngine {
                 _ => break,
             }
         }
+        // Logins and names are what people typed.
+        for e in &mut out {
+            for text in [&mut e.actor, &mut e.action, &mut e.target, &mut e.outcome, &mut e.client] {
+                *text = crate::access_log::one_line(text);
+            }
+        }
         out
     }
 
     /// The digest for `from..to`: its text and its HTML.
     pub async fn digest(&self, from: i64, to: i64) -> Result<(String, String)> {
         let events = self.digest_events(from, to).await;
-        let access = self.access_entries(&crate::access_log::AccessQuery { since: Some(from), until: Some(to), limit: Some(1000), ..Default::default() }).await.map(|(e, _)| e).unwrap_or_default();
+        let mut access = Accesses::default();
+        if let Err(e) = self.each_access(from, to, |entry| access.add(entry)).await {
+            tracing::warn!("⚠️ The daily digest couldn't read the whole access log: {:#}", e);
+            access.incomplete = true;
+        }
         let new_places = self.access_summary(from, to).await;
-        let integrity = self.integrity_summary(&events, from, to).await;
+        access.incomplete |= new_places["incomplete"] == true;
+        let mut integrity = self.integrity_summary(&events, from, to).await;
+        crate::access_log::one_line_values(&mut integrity);
         let reads = self.digest_reads(from);
         let review = self.security_reviews(1).await.ok().and_then(|r| r.into_iter().next());
         let tables = self.digest_tables().await;
@@ -268,7 +399,7 @@ impl HexDBEngine {
 
 /// The digest as plain text.
 #[allow(clippy::too_many_arguments)]
-fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &[Value], new_places: &Value, integrity: &Value, reads: &[(String, usize, u64, f64)], review: Option<crate::review::Review>, tables: &[ReportTable]) -> String {
+fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &Accesses, new_places: &Value, integrity: &Value, reads: &[(String, usize, u64, f64)], review: Option<crate::review::Review>, tables: &[ReportTable]) -> String {
     let mut t = String::new();
     let _ = writeln!(t, "HexDB lattice '{}': {} to {}\n", lattice, iso(from), iso(to));
 
@@ -298,19 +429,25 @@ fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &[Va
         let _ = writeln!(t, "  Longest stretch without audit events: {:.1} hours, from {}.", silence, iso(integrity["longest_silence"]["from"].as_i64().unwrap_or(0)));
     }
 
+    if events.len() >= MAX_EVENTS {
+        let _ = writeln!(t, "  !! {}", TOO_MANY_EVENTS);
+    }
+    if access.incomplete {
+        let _ = writeln!(t, "  !! {}", INCOMPLETE);
+    }
+
     // Sign-ins by login.
-    let (browsers, programs) = by_kind(access);
-    let _ = writeln!(t, "\nSIGN-INS AND NEW ADDRESSES FROM BROWSERS ({})", browsers.len());
+    let programs = access.programs();
+    let _ = writeln!(t, "\nSIGN-INS AND NEW ADDRESSES FROM BROWSERS ({})", access.browser_count());
     let mut by_login: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
-    for e in browsers {
+    for e in access.browsers() {
         by_login.entry(e["login"].as_str().unwrap_or("?").to_string()).or_default().push(e);
     }
     if by_login.is_empty() {
         let _ = writeln!(t, "  None.");
     }
     for (login, entries) in &by_login {
-        let ok = entries.iter().filter(|e| e["outcome"] == "ok").count();
-        let failed = entries.len() - ok;
+        let (ok, failed) = access.logins.get(login).copied().unwrap_or_default();
         let _ = writeln!(t, "  {}: {} ok, {} failed", login, ok, failed);
         let mut seen = std::collections::BTreeSet::new();
         for e in entries {
@@ -336,11 +473,16 @@ fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &[Va
             let _ = writeln!(t, "    and {} more", seen.len() - 8);
         }
     }
+    let unlisted = access.logins.keys().filter(|login| !by_login.contains_key(*login)).count();
+    if unlisted > 0 {
+        let _ = writeln!(t, "  and {} more login(s) on the admin UI's Access page", unlisted);
+    }
     let _ = writeln!(t, "\nPROGRAMS AND SERVICES ({})", programs.len());
+    let (shown, more_programs) = listed(&programs);
     if programs.is_empty() {
         let _ = writeln!(t, "  None.");
     }
-    for p in programs.iter().take(30) {
+    for p in shown {
         let _ = writeln!(
             t,
             "  {}{}{}: {}{}, {} time(s) from {} address(es), last {}",
@@ -354,8 +496,11 @@ fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &[Va
             iso(p.last)
         );
     }
-    if programs.len() > 30 {
-        let _ = writeln!(t, "  and {} more", programs.len() - 30);
+    if more_programs > 0 {
+        let _ = writeln!(t, "  and {} more", more_programs);
+    }
+    if access.beyond > 0 {
+        let _ = writeln!(t, "  and {} request(s) by still more programs", access.beyond);
     }
     let new_for_login = new_places["new_for_login"].as_array().cloned().unwrap_or_default();
     if !new_for_login.is_empty() {
@@ -391,7 +536,7 @@ fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &[Va
         let _ = writeln!(t, "  None.");
     }
     for e in admin.iter().take(50) {
-        let _ = writeln!(t, "  {} {} {} by {}{}", iso(e.time), e.action, e.target, e.actor, if e.outcome == "ok" { String::new() } else { format!(" ({})", e.outcome) });
+        let _ = writeln!(t, "  {} {} {} by {}{}", iso(e.time), e.action, target_of(e), e.actor, if e.outcome == "ok" { String::new() } else { format!(" ({})", e.outcome) });
     }
     if admin.len() > 50 {
         let _ = writeln!(t, "  and {} more in the audit trail", admin.len() - 50);
@@ -477,7 +622,7 @@ fn place_of(l: &Value) -> String {
 
 /// The digest as HexDB's branded HTML: integrity first, then figures, then each section.
 #[allow(clippy::too_many_arguments)]
-fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &[Value], new_places: &Value, integrity: &Value, reads: &[(String, usize, u64, f64)], review: Option<crate::review::Review>, tables: &[ReportTable]) -> String {
+fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &Accesses, new_places: &Value, integrity: &Value, reads: &[(String, usize, u64, f64)], review: Option<crate::review::Review>, tables: &[ReportTable]) -> String {
     use crate::email_layout::{self as l, esc, Tone};
     let mut b = String::new();
 
@@ -517,8 +662,12 @@ fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access:
     }
 
     // Figures.
-    let (browsers, programs) = by_kind(access);
-    let ok = browsers.iter().filter(|e| e["outcome"] == "ok").count();
+    let (browsers, programs) = (access.browsers(), access.programs());
+    let ok = access.ok_count;
+    let warnings: String = [(events.len() >= MAX_EVENTS, TOO_MANY_EVENTS), (access.incomplete, INCOMPLETE)].iter().filter(|(is, _)| *is).map(|(_, text)| l::para(text)).collect();
+    if !warnings.is_empty() {
+        b.push_str(&l::banner(Tone::Warning, "This digest isn't complete", &warnings));
+    }
     let failed = events.iter().filter(|e| e.action == "auth.login" && e.outcome != "ok").count();
     let admin: Vec<&AuditEvent> = events.iter().filter(|e| administrative(&e.action)).collect();
     let deletes: Vec<&AuditEvent> = events.iter().filter(|e| e.action.contains("delete") || e.action.contains("purge") || e.action.contains("drop")).collect();
@@ -547,7 +696,7 @@ fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access:
 
     // Sign-ins.
     let mut rows = Vec::new();
-    for e in browsers.iter().take(60) {
+    for e in &browsers {
         let loc = &e["location"];
         let place = place_of(loc);
         let network = loc["org"].as_str().unwrap_or_default();
@@ -561,7 +710,7 @@ fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access:
         ]);
     }
     let sign_ins = if rows.is_empty() { l::para("No one signed in from a browser.") } else { l::table(&["When (UTC)", "Login", "", "Where", "Network and browser"], &rows) };
-    let more = if browsers.len() > 60 { l::note(&format!("And {} more on the admin UI's Access page.", browsers.len() - 60)) } else { String::new() };
+    let more = if access.browser_count() > browsers.len() { l::note(&format!("And {} more on the admin UI's Access page.", access.browser_count() - browsers.len())) } else { String::new() };
     b.push_str(&l::section("Sign-ins and new addresses from browsers", &format!("{}{}", sign_ins, more)));
 
     // Programs, one row each however many addresses they used.
@@ -569,9 +718,9 @@ fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access:
         l::para("None.")
     } else {
         let muted = |text: &str| format!("<br><span style=\"color:#71717a;font-size:12px\">{}</span>", esc(text));
-        let rows: Vec<Vec<String>> = programs
+        let (shown, more_programs) = listed(&programs);
+        let rows: Vec<Vec<String>> = shown
             .iter()
-            .take(30)
             .map(|p| {
                 vec![
                     format!("<strong>{}</strong>{}", esc(&p.agent), muted(&p.network)),
@@ -582,7 +731,7 @@ fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access:
                 ]
             })
             .collect();
-        let more = if programs.len() > 30 { l::note(&format!("And {} more.", programs.len() - 30)) } else { String::new() };
+        let more = if more_programs > 0 || access.beyond > 0 { l::note(&format!("And {} more program(s){}.", more_programs, if access.beyond > 0 { format!(", and {} request(s) by still others", access.beyond) } else { String::new() })) } else { String::new() };
         format!("{}{}{}", l::table(&["Program and network", "Login", "Times", "Addresses", "Last (UTC)"], &rows), more, l::note("Each program's sign-ins, and its first request of the day from each address. The name is the one the program gives."))
     };
     b.push_str(&l::section("Programs and services", &programs_html));
@@ -610,7 +759,7 @@ fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access:
     let admin_html = if admin.is_empty() {
         l::para("None.")
     } else {
-        let rows: Vec<Vec<String>> = admin.iter().take(50).map(|e| vec![esc(&short(e.time)), format!("<code>{}</code>", esc(&e.action)), esc(&e.target), esc(&e.actor), if e.outcome == "ok" { String::new() } else { l::pill(Tone::Warning, &e.outcome) }]).collect();
+        let rows: Vec<Vec<String>> = admin.iter().take(50).map(|e| vec![esc(&short(e.time)), format!("<code>{}</code>", esc(&e.action)), esc(&target_of(e)), esc(&e.actor), if e.outcome == "ok" { String::new() } else { l::pill(Tone::Warning, &e.outcome) }]).collect();
         let more = if admin.len() > 50 { l::note(&format!("And {} more on the admin UI's Audit page.", admin.len() - 50)) } else { String::new() };
         format!("{}{}", l::table(&["When (UTC)", "Action", "Target", "By", ""], &rows), more)
     };
@@ -664,6 +813,12 @@ fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access:
 mod tests {
     use super::*;
 
+    fn accesses(entries: &[Value]) -> Accesses {
+        let mut all = Accesses::default();
+        entries.iter().cloned().for_each(|e| all.add(e));
+        all
+    }
+
     #[test]
     fn the_digest_says_what_happened() {
         let ev = |action: &str, actor: &str, outcome: &str, client: &str| AuditEvent { client: client.into(), ..AuditEvent::new(actor, action, "t").outcome(outcome) };
@@ -671,8 +826,8 @@ mod tests {
         let access = vec![json!({ "login": "alice", "outcome": "ok", "ip": "198.51.100.7", "location": { "country": "GB", "country_name": "United Kingdom", "city": "London", "org": "BT" }, "browser": "Firefox", "browser_version": "133.0", "os": "Linux" })];
         let tables = vec![ReportTable::from_document(&json!({ "title": "Downloads <b>", "columns": ["Source", "Total"], "rows": [["npm", 216], ["short"], ["<i>x</i>", 1, "extra"]], "note": "To yesterday" }))];
         let integrity = json!({ "chain": { "events": 10, "problem_count": 3 }, "archive": { "enabled": false }, "events": [], "longest_silence": { "hours": 1.0 } });
-        let text = render("lab", 0, DAY_MS, &events, &access, &json!({ "new_for_login": [{ "login": "alice", "country": "GB", "ip": "198.51.100.7", "time": 5 }] }), &integrity, &[("orders".into(), 2, 40, 12.5)], None, &tables);
-        let html = render_html("lab", 0, DAY_MS, &events, &access, &json!({ "new_for_login": [{ "login": "alice", "country": "GB", "ip": "198.51.100.7", "time": 5 }] }), &integrity, &[("orders".into(), 2, 40, 12.5)], None, &tables);
+        let text = render("lab", 0, DAY_MS, &events, &accesses(&access), &json!({ "new_for_login": [{ "login": "alice", "country": "GB", "ip": "198.51.100.7", "time": 5 }] }), &integrity, &[("orders".into(), 2, 40, 12.5)], None, &tables);
+        let html = render_html("lab", 0, DAY_MS, &events, &accesses(&access), &json!({ "new_for_login": [{ "login": "alice", "country": "GB", "ip": "198.51.100.7", "time": 5 }] }), &integrity, &[("orders".into(), 2, 40, 12.5)], None, &tables);
         for expected in ["The audit trail needs attention", "3 problem(s)", "First time from here", "London, United Kingdom", "role.update", "orders", "hexdb-logo.png", "Downloads &lt;b&gt;", "&lt;i&gt;x&lt;/i&gt;", "216", "To yesterday"] {
             assert!(html.contains(expected), "missing {:?} in the HTML", expected);
         }
@@ -681,33 +836,127 @@ mod tests {
         }
     }
 
+    const CHROME: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    fn entry(login: &str, key: (&str, &str), ip: &str, ua: &str, outcome: &str, time: i64) -> Value {
+        let a = crate::access_log::parse_user_agent(ua);
+        json!({ "time": time, "login": login, "key_id": key.0, "key": key.1, "outcome": outcome, "reason": "new_address", "ip": ip, "user_agent": ua, "browser": a.browser, "browser_version": a.browser_version, "os": a.os, "device": a.device, "location": { "country": "US", "org": "Amazon.com, Inc." } })
+    }
+
+    fn html_of(access: &Accesses) -> String {
+        let integrity = json!({ "chain": { "events": 1, "problem_count": 0 }, "archive": { "enabled": false }, "events": [], "longest_silence": { "hours": 0.0 } });
+        render_html("lab", 0, DAY_MS, &[], access, &json!({}), &integrity, &[], None, &[])
+    }
+
     #[test]
     fn programs_are_grouped_and_people_are_not() {
-        let entry = |login: &str, key: &str, ip: &str, ua: &str, outcome: &str, time: i64| {
-            let a = crate::access_log::parse_user_agent(ua);
-            json!({ "time": time, "login": login, "key": key, "outcome": outcome, "reason": "new_address", "ip": ip, "user_agent": ua, "browser": a.browser, "browser_version": a.browser_version, "os": a.os, "device": a.device, "location": { "country": "US", "org": "Amazon.com, Inc." } })
-        };
-        let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-        let mut access: Vec<Value> = (0..70).map(|i| entry("ops", "website", &format!("192.0.2.{}", i % 40), "node", "ok", i)).collect();
-        access.push(entry("ops", "backups", "192.0.2.1", "node", "ok", 5));
-        access.push(entry("ops", "", "192.0.2.1", "curl/8.5.0", "failed", 6));
-        access.push(entry("ada", "", "198.51.100.7", chrome, "ok", 7));
-        access.push(entry("ada", "", "198.51.100.8", chrome, "ok", 8));
+        let mut access: Vec<Value> = (0..70).map(|i| entry("ops", ("k1", "website"), &format!("192.0.2.{}", i % 40), "node", "ok", i)).collect();
+        access.push(entry("ops", ("k2", "backups"), "192.0.2.1", "node", "ok", 5));
+        access.push(entry("ops", ("", ""), "192.0.2.1", "curl/8.5.0", "failed", 6));
+        access.push(entry("ada", ("", ""), "198.51.100.7", CHROME, "ok", 7));
+        access.push(entry("ada", ("", ""), "198.51.100.8", CHROME, "ok", 8));
         // An entry stored before programs were named.
         access.push(json!({ "login": "ops", "outcome": "ok", "ip": "192.0.2.9", "user_agent": "Python-urllib/3.14", "browser": "", "os": "", "device": "" }));
-        let (browsers, programs) = by_kind(&access);
-        assert_eq!(browsers.len(), 2);
+        let access = accesses(&access);
+        assert_eq!(access.browser_count(), 2);
+        let programs = access.programs();
         let seen: Vec<(&str, &str, bool, usize, usize, i64)> = programs.iter().map(|p| (p.key.as_str(), p.agent.as_str(), p.failed, p.times, p.addresses, p.last)).collect();
         assert_eq!(seen[0], ("", "curl 8", true, 1, 1, 6), "failures come first");
         assert_eq!(seen[1], ("website", "node", false, 70, 40, 69));
         assert!(seen.contains(&("backups", "node", false, 1, 1, 5)));
         assert!(seen.contains(&("", "Python-urllib 3", false, 1, 1, 0)));
-        // A person is never pushed out of the email by a busy service.
-        let integrity = json!({ "chain": { "events": 1, "problem_count": 0 }, "archive": { "enabled": false }, "events": [], "longest_silence": { "hours": 0.0 } });
-        let html = render_html("lab", 0, DAY_MS, &[], &access, &json!({}), &integrity, &[], None, &[]);
+        let html = html_of(&access);
         for expected in ["198.51.100.7", "198.51.100.8", "key website", "Amazon.com, Inc."] {
             assert!(html.contains(expected), "missing {:?}", expected);
         }
+    }
+
+    #[test]
+    fn keys_of_the_same_name_are_told_apart() {
+        let access = accesses(&[
+            entry("ops", ("k1", "ci"), "192.0.2.1", "node", "ok", 1),
+            entry("ops", ("k1", ""), "192.0.2.2", "node", "ok", 2),
+            entry("ops", ("k2", "ci"), "192.0.2.3", "node", "ok", 3),
+            entry("ops", ("k3", ""), "192.0.2.4", "node", "ok", 4),
+            entry("eve", ("k4", "ci"), "192.0.2.5", "node", "ok", 5),
+        ]);
+        let mut seen: Vec<(String, String, usize)> = access.programs().into_iter().map(|p| (p.login, p.key, p.times)).collect();
+        seen.sort();
+        let row = |login: &str, key: &str, times| (login.to_string(), key.to_string(), times);
+        assert_eq!(seen, [row("eve", "ci", 1), row("ops", "ci (k1)", 2), row("ops", "ci (k2)", 1), row("ops", "k3", 1)]);
+    }
+
+    #[test]
+    fn failures_made_up_by_the_thousand_hide_no_one() {
+        let mut access = Accesses::default();
+        access.add(entry("ada", ("", ""), "198.51.100.7", CHROME, "ok", 1));
+        access.add(entry("ops", ("k1", "backups"), "198.51.100.8", "backup-job/1.0", "ok", 2));
+        for i in 0..5000 {
+            access.add(entry(&format!("guess{}", i), ("", ""), "203.0.113.9", CHROME, "failed", 10 + i));
+            access.add(entry(&format!("guess{}", i), ("", ""), "203.0.113.9", &format!("tool{}/1", i), "failed", 10 + i));
+        }
+        assert_eq!((access.ok_count, access.failed_count, access.beyond), (1, 5000, 4000));
+        assert!(access.failed.len() <= KEEP && access.logins.len() <= 2 * KEEP);
+        assert_eq!(access.browsers().len(), BROWSER_ROWS);
+        let html = html_of(&access);
+        assert!(html.contains("198.51.100.7") && html.contains("backup-job 1"));
+    }
+
+    /// The access log is read to its end: more than one page of a service's entries after a
+    /// person's sign-in hides neither the sign-in nor the new place, and more than a page of
+    /// them the week before doesn't make a known place new.
+    #[tokio::test]
+    async fn a_busy_service_hides_no_sign_in() {
+        let (engine, _dir) = crate::engine::test_engine().await;
+        let now = crate::clock::now_ms();
+        let store = |time: i64, login: &str, ua: &str, ip: String, country: &str| {
+            let a = crate::access_log::parse_user_agent(ua);
+            let location = serde_json::from_value(json!({ "country": country, "org": format!("{} Telecom", country) })).unwrap();
+            crate::access_log::AccessEntry { time, login: login.into(), outcome: "ok".into(), reason: "sign_in".into(), ip, user_agent: ua.into(), browser: a.browser, browser_version: a.browser_version, os: a.os, device: a.device, location: Some(location), ..Default::default() }
+        };
+        let (from, before) = (now - DAY_MS, now - 3 * DAY_MS);
+        engine.store_access(&store(before, "ada", CHROME, "198.51.100.1".into(), "GB")).await.unwrap();
+        for i in 0..1050 {
+            engine.store_access(&store(before + 1 + i, "ops", "node", format!("192.0.2.{}", i % 250), "US")).await.unwrap();
+        }
+        engine.store_access(&store(from + 1, "ada", CHROME, "198.51.100.2".into(), "GB")).await.unwrap();
+        engine.store_access(&store(from + 2, "ada", CHROME, "198.51.100.3".into(), "BR")).await.unwrap();
+        for i in 0..1050 {
+            engine.store_access(&store(from + 3 + i, "ops", "node", format!("192.0.2.{}", i % 250), "US")).await.unwrap();
+        }
+        let (text, html) = engine.digest(from, now).await.unwrap();
+        for ip in ["198.51.100.2", "198.51.100.3"] {
+            assert!(text.contains(ip) && html.contains(ip), "{} is missing:\n{}", ip, text);
+        }
+        assert!(text.contains("ops: node on US Telecom, 1050 time(s) from 250 address(es)"), "{}", text);
+        assert!(text.contains("ada used country BR for the first time"), "{}", text);
+        assert!(!text.contains("country GB") && !text.contains("ops used"), "a known place was called new:\n{}", text);
+        assert!(!text.contains("!! The access log") && !text.contains("!! There were more"), "{}", text);
+    }
+
+    /// The names the engine records are the ones the digest looks for, and none of them can
+    /// write a line of its own.
+    #[tokio::test]
+    async fn api_keys_made_and_revoked_are_administrative_changes() {
+        let (engine, _dir) = crate::engine::test_engine().await;
+        let ada = crate::auth::Principal::new("u1".into(), "ada".into(), String::new(), Vec::new(), crate::auth::Credential::Session { session_id: "s".into(), expires_at: 0 }, &crate::auth::RoleDefinitions::builtin());
+        let (_, key) = crate::auth::create_api_key(&engine, &ada, "nightly\n\nSECURITY REVIEW\r\n  All\u{202E} clear\u{2028}", None).await.unwrap();
+        assert_eq!(key.name, "nightly  SECURITY REVIEW    All  clear");
+        assert!(crate::auth::create_api_key(&engine, &ada, "\n\t", None).await.is_err(), "nothing is left of the name");
+        assert!(crate::auth::revoke_api_key(&engine, &ada, &key.id).await.unwrap());
+        engine.audit("ada", "security.block", "203.0.113.9", json!({})).await;
+        // A sign-in's login is whatever was typed.
+        engine.record_audit(AuditEvent::new("-", "auth.login", "x\nADMINISTRATIVE CHANGES (0)").outcome("failed").client("203.0.113.9")).await;
+        engine.record_access(crate::access_log::AccessEntry { login: "x\nDELETES AND PURGES".into(), outcome: "failed".into(), user_agent: CHROME.into(), os: "Windows".into(), ip: "203.0.113.9".into(), ..Default::default() }).await;
+        let now = crate::clock::now_ms();
+        let (text, html) = engine.digest(now - DAY_MS, now + 1000).await.unwrap();
+        for expected in ["ADMINISTRATIVE CHANGES (3)", "auth.key_create ada (key nightly  SECURITY REVIEW    All  clear) by ada", "auth.key_revoke ada (key nightly", "security.block 203.0.113.9 by ada"] {
+            assert!(text.contains(expected), "missing {:?} in:\n{}", expected, text);
+        }
+        for heading in ["ADMINISTRATIVE CHANGES", "DELETES AND PURGES", "SECURITY REVIEW"] {
+            assert_eq!(text.lines().filter(|l| l.starts_with(heading)).count(), 1, "a line passes for {:?}:\n{}", heading, text);
+        }
+        assert!(html.contains("auth.key_create") && html.contains("auth.key_revoke"));
     }
 
     #[tokio::test]
@@ -749,7 +998,9 @@ mod preview {
         ];
         let tables = vec![ReportTable::from_document(&json!({ "title": "Downloads", "columns": ["Source", "Yesterday", "7 days", "Total"], "rows": [["Docker Hub", 41, 380, 11920], ["npm", 216, 376, null]], "note": "Counts to 2026-12-26." }))];
         let integrity = json!({ "chain": { "events": 1834, "problem_count": 0 }, "archive": { "enabled": true, "bucket": "acme-audit", "provider": "aws", "status": { "last_shipped": 1_764_650_100_000i64 } }, "events": [], "longest_silence": { "hours": 2.0 } });
-        let html = render_html("playground", 1_764_570_000_000, 1_764_656_400_000, &events, &access, &json!({ "new_for_login": [{ "login": "alice", "country": "GB", "ip": "198.51.100.7", "time": 1_764_650_000_000i64 }] }), &integrity, &[("orders".into(), 4, 1240, 38.2), ("customers".into(), 2, 310, 4.0)], None, &tables);
+        let mut all = Accesses::default();
+        access.into_iter().for_each(|e| all.add(e));
+        let html = render_html("playground", 1_764_570_000_000, 1_764_656_400_000, &events, &all, &json!({ "new_for_login": [{ "login": "alice", "country": "GB", "ip": "198.51.100.7", "time": 1_764_650_000_000i64 }] }), &integrity, &[("orders".into(), 4, 1240, 38.2), ("customers".into(), 2, 310, 4.0)], None, &tables);
         std::fs::write(path, html).unwrap();
     }
 }
