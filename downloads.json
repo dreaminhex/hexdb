@@ -1,0 +1,13 @@
+{
+ "2026-12-27": {
+  "github_windows": 1202,
+  "github_macos": 188,
+  "github_linux": 334,
+  "npm": 12415,
+  "nuget_client": 6694,
+  "nuget_ef": 5792,
+  "docker_hub": 12035,
+  "open_vsx": 961,
+  "vscode": 161
+ }
+}

@@ -1,0 +1,72 @@
+{
+ "title": "HexDB downloads",
+ "columns": [
+  "Where",
+  "Last day",
+  "Last 7 days",
+  "Total"
+ ],
+ "rows": [
+  [
+   "GitHub: Windows installer and zip",
+   "-",
+   "-",
+   1202
+  ],
+  [
+   "GitHub: macOS",
+   "-",
+   "-",
+   188
+  ],
+  [
+   "GitHub: Linux (tar.gz, deb)",
+   "-",
+   "-",
+   334
+  ],
+  [
+   "Docker Hub pulls",
+   "-",
+   "-",
+   12035
+  ],
+  [
+   "npm",
+   216,
+   376,
+   12415
+  ],
+  [
+   "PyPI (without mirrors)",
+   141,
+   370,
+   "-"
+  ],
+  [
+   "NuGet: HexDB.Client",
+   "-",
+   "-",
+   6694
+  ],
+  [
+   "NuGet: HexDB.EntityFrameworkCore",
+   "-",
+   "-",
+   5792
+  ],
+  [
+   "Open VSX",
+   "-",
+   "-",
+   961
+  ],
+  [
+   "VS Code Marketplace",
+   "-",
+   "-",
+   161
+  ]
+ ],
+ "note": "Counted 2026-12-27 (UTC) by each registry. They include mirrors, scanners and CI, most of all on release days."
+}
