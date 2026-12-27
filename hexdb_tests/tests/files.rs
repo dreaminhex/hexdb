@@ -558,6 +558,12 @@ fn lattice_backups_wait_for_content_recovered_from_a_peer() -> Result<()> {
     // The peer returns and gives everything back: nothing dropped, nothing made again.
     replica.launch()?;
     wait_until(60, "the replica to rejoin", || Ok(status(&replica)?["replication"]["state"] == "streaming"))?;
+    // The replica follows the Overseer a moment before the Overseer finds it; until then nobody
+    // it knows has the content, and it would make the thumbnail again.
+    wait_until(60, "the Overseer to find the replica", || {
+        let hexes = status(&overseer)?["network"]["lattice"]["hexes"].take();
+        Ok(hexes.as_array().into_iter().flatten().filter(|h| h["status"] == "active").count() == 2)
+    })?;
     wait_until(60, "the content back on the Overseer", || {
         let report = overseer.request(Method::POST, "/scrub", None, &[])?;
         assert_eq!(report.status, StatusCode::OK, "{}", report.body);
