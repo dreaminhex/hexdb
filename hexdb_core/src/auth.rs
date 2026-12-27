@@ -561,6 +561,8 @@ fn split_api_key(token: &str) -> Option<(Ulid, &str)> {
 
 /// Create an API key for a user. Returns the key (shown once) and its info.
 pub async fn create_api_key(engine: &HexDBEngine, owner: &Principal, name: &str, expires_in_days: Option<u64>) -> Result<(String, ApiKeyInfo)> {
+    // Names are shown in lists, logs and the daily digest, so they stay on their line.
+    let name = crate::access_log::one_line(name);
     let name = name.trim();
     if name.is_empty() || name.len() > 100 {
         return Err(EngineError::Invalid("name must be 1-100 characters.".into()).into());
@@ -593,6 +595,13 @@ pub async fn create_api_key(engine: &HexDBEngine, owner: &Principal, name: &str,
     Ok((format!("{}{}_{}", API_KEY_PREFIX, id, secret), info))
 }
 
+/// An API key's name, while the key exists.
+pub async fn api_key_name(engine: &HexDBEngine, key_id: &str) -> Option<String> {
+    let id = Ulid::from_string(key_id).ok()?;
+    let doc = engine.get_system_document(API_KEYS_TESSELLATION, id).await.ok()??;
+    Some(crate::access_log::one_line(&serde_json::from_value::<StoredApiKey>(doc.data_json()).ok()?.name))
+}
+
 /// API keys, all of them or one user's.
 pub async fn list_api_keys(engine: &HexDBEngine, user_id: Option<&str>) -> Result<Vec<ApiKeyInfo>> {
     if !engine.tessellation_exists(API_KEYS_TESSELLATION) {
@@ -607,7 +616,8 @@ pub async fn list_api_keys(engine: &HexDBEngine, user_id: Option<&str>) -> Resul
             let k: StoredApiKey = serde_json::from_value(doc.data_json()).ok()?;
             (user_id.is_none_or(|u| u == k.user_id)).then(|| ApiKeyInfo {
                 id: doc.id.to_string(),
-                name: k.name,
+                // Keys made before names were kept to one line.
+                name: crate::access_log::one_line(&k.name),
                 user_id: k.user_id,
                 login: k.login,
                 created: k.created,
@@ -623,7 +633,8 @@ pub async fn revoke_api_key(engine: &HexDBEngine, by: &Principal, key_id: &str) 
     let Ok(id) = Ulid::from_string(key_id) else { return Ok(false) };
     let _one_at_a_time = API_KEY_WRITES.lock().await;
     let Some(doc) = engine.get_system_document(API_KEYS_TESSELLATION, id).await? else { return Ok(false) };
-    let stored: StoredApiKey = serde_json::from_value(doc.data_json())?;
+    let mut stored: StoredApiKey = serde_json::from_value(doc.data_json())?;
+    stored.name = crate::access_log::one_line(&stored.name);
     if stored.user_id != by.user_id && !by.is_admin() {
         return Ok(false);
     }

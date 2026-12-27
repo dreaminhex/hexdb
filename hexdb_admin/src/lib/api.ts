@@ -1237,6 +1237,9 @@ export interface AccessEntry {
   time: number
   login: string
   auth: string
+  /** The API key's name and ID, for `api_key`. */
+  key?: string
+  key_id?: string
   outcome: "ok" | "failed"
   reason: "sign_in" | "new_address"
   error?: string

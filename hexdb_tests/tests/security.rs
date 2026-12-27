@@ -494,3 +494,42 @@ fn re_checking_a_password_is_throttled_like_sign_in() -> Result<()> {
     assert!(audit["events"].as_array().unwrap().iter().any(|e| e["outcome"] == "failed"), "{}", audit);
     Ok(())
 }
+
+/// One login's API keys, used by different programs from one address, are told apart.
+#[test]
+fn the_access_log_names_api_keys_and_programs() -> Result<()> {
+    let server = TestServer::start()?;
+    let mut ids = Vec::new();
+    for name in ["website", "backups"] {
+        let made = server.request(Method::POST, "/auth/keys", Some(&json!({ "name": name })), &[])?;
+        let key = made.body["key"].as_str().expect("the new key").to_string();
+        ids.push(made.body["info"]["id"].clone());
+        let agent = format!("{}-job/2.1 (nightly)", name);
+        for _ in 0..2 {
+            assert_eq!(server.request_as(Some(&key), Method::GET, "/health", None, &[("user-agent", &agent)])?.status, StatusCode::OK);
+            assert_eq!(server.request_as(Some(&key), Method::GET, "/tessellations", None, &[("user-agent", &agent)])?.status, StatusCode::OK);
+        }
+    }
+    // The entries are written after the answers.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let log = server.request(Method::GET, "/audit/access", None, &[])?.body;
+        let mut seen: Vec<(String, String, String)> = log["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["auth"] == "api_key")
+            .map(|e| ["key", "browser", "browser_version"].map(|f| e[f].as_str().unwrap_or_default().to_string()).into())
+            .collect();
+        seen.sort();
+        if seen.len() >= 2 || std::time::Instant::now() > deadline {
+            let entry = |a: &str, b: &str| (a.to_string(), b.to_string(), "2.1".to_string());
+            assert_eq!(seen, [entry("backups", "backups-job"), entry("website", "website-job")], "one entry each");
+            for id in &ids {
+                assert!(log["entries"].as_array().unwrap().iter().any(|e| e["key_id"] == *id), "no entry has the key's ID {}", id);
+            }
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
