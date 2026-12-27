@@ -736,11 +736,24 @@ pub async fn compact(State(engine): Engine, Auth(principal): Auth) -> ApiResult 
     .into_response())
 }
 
-/// Verify every shard in the chunk store now, and repair bad ones.
-pub async fn scrub(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScrubParams {
+    /// Take thumbnails that exist on no hex off their files (with `files.extract` off, they
+    /// aren't made again and lattice backups wait for them).
+    #[serde(default)]
+    pub drop_lost_thumbnails: bool,
+}
+
+/// Verify every shard in the chunk store now, and repair bad ones. On the Overseer, missing
+/// thumbnails too.
+pub async fn scrub(params: Result<Query<ScrubParams>, QueryRejection>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_action(Action::Maintenance)?;
-    let report = engine.scrub_files().await?;
-    engine.audit(&principal.login, "maintenance.scrub", &engine.name, json!(report)).await;
+    let Query(params) = params?;
+    let report = engine.scrub_files(params.drop_lost_thumbnails).await?;
+    let mut details = json!(report);
+    details["drop_lost_thumbnails"] = json!(params.drop_lost_thumbnails);
+    engine.audit(&principal.login, "maintenance.scrub", &engine.name, details).await;
     Ok(Json(json!(report)).into_response())
 }
 
@@ -1146,15 +1159,19 @@ pub async fn advice(
 pub async fn list_indexes(Path(name): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require(Permission::Read, &name)?;
     existing_tessellation(&engine, &name)?;
-    let mut indexes = json!(engine.list_indexes(&name));
-    // The counts include rows (and values) a narrower role can't see.
-    if !engine.caller_sees_all(&name) {
-        for index in indexes.as_array_mut().into_iter().flatten() {
-            index["documents"] = Value::Null;
-            index["keys"] = Value::Null;
-        }
-    }
+    let indexes: Vec<Value> = engine.list_indexes(&name).iter().map(|i| index_json(&engine, &name, i)).collect();
     Ok(Json(json!({ "indexes": indexes })).into_response())
+}
+
+/// An index as the caller may see it: its counts include rows (and values) a narrower role
+/// can't see, so such a caller gets null for them.
+fn index_json(engine: &HexDBEngine, tess: &str, info: &hexdb_core::IndexInfo) -> Value {
+    let mut index = json!(info);
+    if !engine.caller_sees_all(tess) {
+        index["documents"] = Value::Null;
+        index["keys"] = Value::Null;
+    }
+    index
 }
 
 /// Create an index: `{"fields": ["status"], "name"?, "kind"?: "field" | "text", "unique"?: bool}`.
@@ -1207,7 +1224,7 @@ pub async fn create_index(
     existing_tessellation(&engine, &name)?;
     let info = engine.create_index(&name, def).await?;
     engine.audit(&principal.login, "index.create", &name, json!({ "index": info.def.name, "fields": info.def.fields })).await;
-    Ok((StatusCode::CREATED, Json(json!(info))).into_response())
+    Ok((StatusCode::CREATED, Json(index_json(&engine, &name, &info))).into_response())
 }
 
 /// Drop an index.

@@ -466,7 +466,7 @@ pub fn spawn_scrub_task(engine: Arc<HexDBEngine>, interval: Duration, shutdown_r
                         break;
                     }
                     _ = tokio::time::sleep(interval) => {
-                        if let Err(e) = engine.scrub_files().await {
+                        if let Err(e) = engine.scrub_files(false).await {
                             error!("❌ Scrub failed: {:#}", e);
                         }
                     }

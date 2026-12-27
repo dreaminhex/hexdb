@@ -782,6 +782,7 @@ query Recent($filter: JSON) {
 - Document mutations take an optional `idempotencyKey`. Replays are listed in `extensions.idempotentReplays`, and the HTTP response carries `Idempotent-Replayed: true`.
 - Errors carry `extensions.code` (`UNAUTHENTICATED`, `FORBIDDEN`, `NOT_FOUND`, `INVALID_REQUEST`, `CONFLICT`, ...).
 - `total` is counted only when the query selects it, so leave it out to make sorted and filtered pages cheaper.
+- An index's `documents` and `keys` are nullable since 3.2.2 (they were `Int!`): null means the counts are withheld, because the caller's role sees only some rows or fields and they cover all of them. Null isn't zero: an empty index answers 0. Clients with generated types should generate them again from the current schema and handle null; a client that still expects `Int!` can fail on a restricted caller's answer.
 - Requests are limited to depth 16 and complexity 10,000.
 - Streams, functions, schemas and settings are REST-only.
 
@@ -1527,6 +1528,19 @@ Images that the server can decode (JPEG, PNG, GIF, WebP, BMP, TIFF), Photoshop f
 
 So do H.264 videos in MP4, MOV, M4V and 3GP files, uploaded any way (API, CLI, drivers or the admin UI). HexDB reads the file's index, picks the keyframe about a third of the way in, past intros and fades from black, and decodes only that frame, within the same read budget and deadline as extraction; the video's rotation is applied. Fragmented MP4 (browser recordings, DASH) uses its first frame. The decoder is Cisco's OpenH264, built into the binary (see THIRD-PARTY-NOTICES.md). HEVC, VP9 and AV1 video, other containers (WebM, Matroska, AVI, MPEG-TS and more) and HEIC and AVIF photos get thumbnails from ffmpeg when it's installed (see [OCR and outside tools](#ocr-and-outside-tools)); without it, the admin UI shows a frame the browser decodes instead. Building with `cargo build --no-default-features` leaves the decoder out. Files read by an older version of the extractors, including videos uploaded before this, are read again when a hex becomes the Overseer.
 
+#### Missing thumbnails
+
+Every hex that keeps a file keeps its thumbnail. If the Overseer finds one it doesn't have, it copies it from another hex, or makes it again from the file when no hex has it. It checks every 10 minutes, and on `POST /scrub`. Copying and making many thumbnails takes longer than the check itself: files are read one at a time.
+
+A lattice backup (and shipping for point-in-time restore) is refused with 503 while content or a thumbnail is missing; `POST /backup?scope=hex` still runs, and answers `complete: false` with `missing_file_chunks`.
+
+With `files.extract = false` HexDB doesn't read files, so it doesn't make thumbnails again. A thumbnail no hex has then stays missing, and backups wait, until you act:
+
+1. Start every hex that may still have it, and send `POST /scrub` to the Overseer (on a split lattice, to each partition's). `thumbnails_missing: 0` means backups can go on.
+2. If a thumbnail is lost for good, send `POST /scrub?drop_lost_thumbnails=true` to the Overseer (needs `maintenance`; audited). It takes the thumbnails no hex has off their files, without reading the files; the files, their metadata and their versions stay. It leaves a thumbnail alone while a hex it knows is unreachable. HexDB forgets a hex that has been away for about 5 minutes, so check that they're all up first.
+
+Those files then wait for extraction, like files uploaded with it off: turn `files.extract` on and their thumbnails are made when the Overseer starts.
+
 ### OCR and outside tools
 
 Two programs HexDB uses when they're installed, for what it doesn't do itself. The Docker image includes both (and HexDB Enterprise lattices run that image); elsewhere, install them and HexDB finds them at startup.
@@ -1718,7 +1732,7 @@ curl -X DELETE http://localhost:7700/shares/PVETfyjH -H "Authorization: Bearer $
 
 **Garbage collection** runs with each compaction (`storage.compaction_frequency`, or `POST /compact`, whose answer includes `chunks`): chunks no file, version, trashed file or upload session references are removed, packs that are mostly dead are rewritten, and chunks still under a previous storage key are re-encrypted. Chunks of uploads in progress are kept.
 
-**Scrubbing** verifies every fragment every `files.scrub_hours` (24), or on `POST /scrub` (needs `maintenance`), and rewrites bad ones. A chunk that can't be rebuilt from this hex's vertices is copied from another hex.
+**Scrubbing** verifies every fragment every `files.scrub_hours` (24), or on `POST /scrub` (needs `maintenance`), and rewrites bad ones. A chunk that can't be rebuilt from this hex's vertices is copied from another hex. On the Overseer it also looks for missing thumbnails (see [Missing thumbnails](#missing-thumbnails)): the answer's `thumbnails_copied`, `thumbnails_queued`, `thumbnails_dropped` and `thumbnails_missing` say what it did.
 
 **Memory.** The chunk index takes about 80 MB per TB stored. Recently read chunks are cached in `files.cache_mb` (64). File content counts against `storage.disk_mb`: with parity, about 1.5 times the (compressed) content.
 

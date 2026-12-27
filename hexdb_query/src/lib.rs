@@ -284,6 +284,12 @@ pub struct IndexObject {
     pub ready: bool,
 }
 
+/// An index as the caller may see it: no counts for one who sees only some rows or fields.
+fn index_object(engine: &HexDBEngine, tess: &str, info: hexdb_core::IndexInfo) -> IndexObject {
+    let index = IndexObject::from(info);
+    if engine.caller_sees_all(tess) { index } else { IndexObject { documents: None, keys: None, ..index } }
+}
+
 impl From<hexdb_core::IndexInfo> for IndexObject {
     fn from(info: hexdb_core::IndexInfo) -> Self {
         IndexObject {
@@ -328,12 +334,7 @@ impl TessellationObject {
     /// Secondary indexes.
     async fn indexes(&self, ctx: &Context<'_>) -> GqlResult<Vec<IndexObject>> {
         require(ctx, Permission::Read, &self.name)?;
-        let all = engine(ctx).caller_sees_all(&self.name);
-        let shown = |info: hexdb_core::IndexInfo| {
-            let index = IndexObject::from(info);
-            if all { index } else { IndexObject { documents: None, keys: None, ..index } }
-        };
-        Ok(engine(ctx).list_indexes(&self.name).into_iter().map(shown).collect())
+        Ok(engine(ctx).list_indexes(&self.name).into_iter().map(|info| index_object(engine(ctx), &self.name, info)).collect())
     }
 
     /// Number of documents, optionally only those matching a filter.
@@ -1037,7 +1038,7 @@ impl MutationRoot {
         engine
             .audit(&principal(ctx)?.login, "index.create", &tessellation, serde_json::json!({ "index": info.def.name, "fields": info.def.fields }))
             .await;
-        Ok(info.into())
+        Ok(index_object(engine, &tessellation, info))
     }
 
     /// Drop an index. Returns false if it didn't exist.

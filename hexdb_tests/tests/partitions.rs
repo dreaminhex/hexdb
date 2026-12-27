@@ -921,3 +921,87 @@ fn a_replica_offline_during_the_split_learns_its_partition() -> Result<()> {
     assert_eq!(a.request(Method::GET, "/status/partitions", None, &[])?.body["this_hex"], 0);
     Ok(())
 }
+
+/// On a split lattice each partition reports its own plan and index counts: none of them
+/// counts rows or fields the caller can't see, and an unrestricted caller still gets them all.
+#[test]
+fn plans_and_index_counts_dont_reveal_hidden_rows_across_partitions() -> Result<()> {
+    let ports = [TestServer::free_port()?, TestServer::free_port()?];
+    let a = TestServer::start_with(lattice_hex(&ports, 0, 4096))?;
+    let b = TestServer::start_with(lattice_hex(&ports, 1, 1024))?;
+    let role = |s: &TestServer| -> Result<String> { Ok(s.request(Method::GET, "/status", None, &[])?.body["hex_type"].as_str().unwrap_or_default().to_string()) };
+    wait_until(Duration::from_secs(30), "one Overseer and a replica", || Ok(role(&a)? == "Overseer" && role(&b)? != "Overseer"))?;
+    let map = json!([
+        { "id": 0, "slices": (0..32).collect::<Vec<u32>>(), "hexes": [hex_id(&a)?] },
+        { "id": 1, "slices": (32..64).collect::<Vec<u32>>(), "hexes": [hex_id(&b)?] },
+    ]);
+    let res = a.request(Method::PUT, "/status/partitions", Some(&json!({ "password": TEST_ADMIN_PASSWORD, "partitions": map })), &[])?;
+    assert_eq!(res.status, 200, "{}", res.body);
+    wait_until(Duration::from_secs(30), "B to lead partition 1", || {
+        let p = b.request(Method::GET, "/status/partitions", None, &[])?.body;
+        Ok(p["epoch"] == 2 && p["this_hex"] == 1 && role(&b)? == "Overseer")
+    })?;
+
+    // Each partition holds a row the regional role sees and one it doesn't.
+    for (server, name) in [(&a, "a"), (&b, "b")] {
+        for region in ["EU", "US"] {
+            let doc = json!({ "region": region, "email": format!("{}-{}@x.example", region.to_lowercase(), name), "phone": "555" });
+            let res = server.request(Method::POST, "/customers", Some(&doc), &[])?;
+            assert_eq!(res.status, 201, "{}", res.body);
+        }
+    }
+    let res = a.request(Method::POST, "/tessellations/customers/indexes", Some(&json!({ "fields": ["email"] })), &[])?;
+    assert_eq!(res.status, 201, "{}", res.body);
+    let local = [("x-hexdb-partition-local", "1")];
+    let mut callers = Vec::new();
+    for (name, restrictions) in [
+        ("regional", json!({ "customers": { "filter": { "region": "EU" } } })),
+        ("no_phone", json!({ "customers": { "hide": ["phone"] } })),
+        ("everything", json!({})),
+    ] {
+        let res = a.request(Method::POST, "/roles", Some(&json!({ "name": name, "permissions": ["read"], "restrictions": restrictions })), &[])?;
+        assert!(res.status.is_success(), "{}", res.body);
+        callers.push((name, a.user_with_roles(name, json!([{ "name": name, "tessellations": ["customers"] }]))?));
+    }
+    for (_, key) in &callers {
+        wait_until(Duration::from_secs(30), "the index and the caller on partition 1", || {
+            let res = b.request_as(Some(key), Method::GET, "/tessellations/customers/indexes", None, &local)?;
+            Ok(res.body["indexes"][0]["ready"] == true)
+        })?;
+    }
+
+    for (name, key) in &callers {
+        let withheld = *name != "everything";
+        for server in [&a, &b] {
+            let plans = |body: Value| -> Result<Vec<Value>> {
+                let res = server.request_as(Some(key), Method::POST, "/customers/_query", Some(&body), &[])?;
+                assert_eq!(res.status, 200, "{}", res.body);
+                let parts = res.body["plan"]["partitions"].as_array().cloned().unwrap_or_default();
+                assert_eq!(parts.len(), 2, "{}", res.body);
+                Ok(parts.into_iter().map(|mut p| p["plan"].take()).collect())
+            };
+            // A hidden row's value looks like one nobody has; everyone else sees it counted.
+            let hidden = |email: &str| -> Result<Vec<Value>> { Ok(plans(json!({ "filter": { "email": { "$startsWith": email } } }))?.into_iter().map(|p| p["index_entries"].clone()).collect()) };
+            let (real, fake) = (hidden("us-")?, hidden("zz-")?);
+            if withheld {
+                assert_eq!((&real, &fake), (&vec![Value::Null; 2], &vec![Value::Null; 2]), "{}", name);
+            } else {
+                assert_eq!((&real, &fake), (&vec![json!(1); 2], &vec![json!(0); 2]), "{}", name);
+            }
+            for plan in plans(json!({ "sort": "email", "total": false }))? {
+                assert_eq!(plan["path"].is_null() && plan["indexes"] == json!([]), withheld, "{}: {}", name, plan);
+                assert_eq!((plan["index_entries"].is_null(), plan["millis"].is_null(), plan["estimated_rows"].is_null() || !withheld), (withheld, withheld, true), "{}: {}", name, plan);
+            }
+            // Index counts on each partition, over REST and GraphQL.
+            let rest = server.request_as(Some(key), Method::GET, "/tessellations/customers/indexes", None, &local)?.body;
+            let graph = json!({ "query": r#"{ tessellation(name: "customers") { indexes { name documents keys } } }"# });
+            let graph = server.request_as(Some(key), Method::POST, "/graphql", Some(&graph), &local)?.body;
+            for index in [&rest["indexes"][0], &graph["data"]["tessellation"]["indexes"][0]] {
+                assert_eq!(index["name"], "email", "{} {}", rest, graph);
+                let expected = if withheld { Value::Null } else { json!(2) };
+                assert_eq!((&index["documents"], &index["keys"]), (&expected, &expected), "{}: {}", name, index);
+            }
+        }
+    }
+    Ok(())
+}

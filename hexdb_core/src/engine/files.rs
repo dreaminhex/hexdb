@@ -224,6 +224,19 @@ pub(crate) fn manifests_of_doc(doc: &Document) -> Vec<ChunkId> {
     manifests_of(&as_map(doc))
 }
 
+/// What [`HexDBEngine::repair_thumbnails`] did about thumbnails the Overseer doesn't have.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ThumbnailRepair {
+    /// Copied from another hex.
+    pub copied: usize,
+    /// Queued to be made again from the file (extraction is on).
+    pub queued: usize,
+    /// Dropped from their files, which wait for extraction again.
+    pub dropped: usize,
+    /// Still missing: extraction is off, or a hex that may have them can't be asked.
+    pub missing: usize,
+}
+
 /// The chunk holding a file document's thumbnail, if it has one.
 pub(crate) fn thumbnail_of_doc(doc: &Document) -> Option<ChunkId> {
     thumbnail_of(&as_map(doc))
@@ -955,6 +968,16 @@ impl HexDBEngine {
 
     /// Copy a chunk from another hex (the Overseer first) and keep it.
     pub(crate) async fn fetch_chunk(&self, id: ChunkId) -> Result<Arc<Vec<u8>>> {
+        match self.fetch_chunk_if_any(id).await {
+            Ok(Some(data)) => Ok(data),
+            Ok(None) => Err(anyhow!("no hex has chunk {}", blobs::chunk_hex(&id))),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `fetch_chunk`, telling a chunk no hex has (`None`: every other active hex answered so)
+    /// from one that couldn't be asked for or copied (an error).
+    async fn fetch_chunk_if_any(&self, id: ChunkId) -> Result<Option<Arc<Vec<u8>>>> {
         let peers: Vec<crate::network::discovery::PeerHex> = {
             let peers = self.peers.lock().await;
             let me = self.id.to_string();
@@ -968,13 +991,13 @@ impl HexDBEngine {
         }
         let client = self.lattice_http().ok_or_else(|| anyhow!("no client for other hexes"))?;
         let path = format!("/lattice/chunks/{}", blobs::chunk_hex(&id));
-        let mut last = anyhow!("no hex has chunk {}", blobs::chunk_hex(&id));
+        let mut last = None;
         for peer in peers {
             let url = format!("{}{}", crate::replication::peer_base_url(&peer), path);
             match self.signed_get(&client, &url, &path).await {
                 Ok(Some((compress, sealed))) => {
                     let Some(plain) = self.lattice_keys.open(&sealed, &id) else {
-                        last = anyhow!("hex '{}' sent a chunk this hex can't open", peer.name);
+                        last = Some(anyhow!("hex '{}' sent a chunk this hex can't open", peer.name));
                         continue;
                     };
                     let store = self.blobs.clone();
@@ -989,17 +1012,28 @@ impl HexDBEngine {
                     match kept {
                         Ok(plain) => {
                             self.file_sync.fetched.fetch_add(1, Ordering::Relaxed);
-                            return Ok(Arc::new(plain));
+                            return Ok(Some(Arc::new(plain)));
                         }
-                        Err(e) => last = e,
+                        Err(e) => last = Some(e),
                     }
                 }
                 Ok(None) => {}
-                Err(e) => last = e,
+                Err(e) => last = Some(e),
             }
         }
         self.file_sync.failed.fetch_add(1, Ordering::Relaxed);
-        Err(last)
+        last.map_or(Ok(None), Err)
+    }
+
+    /// True if no hex has this chunk: every other hex this one knows is active and answered
+    /// that it doesn't (or there is no other).
+    async fn chunk_is_nowhere(&self, id: ChunkId) -> bool {
+        let others: Vec<bool> = {
+            let peers = self.peers.lock().await;
+            let me = self.id.to_string();
+            peers.iter().filter(|p| p.hex.id != me && p.hex.role != crate::network::discovery::ROLE_ORACLE).map(|p| p.status == "active").collect()
+        };
+        !self.blobs.contains(&id) && others.iter().all(|active| *active) && (others.is_empty() || matches!(self.fetch_chunk_if_any(id).await, Ok(None)))
     }
 
     /// A signed GET to another hex: `Some((compressed, body))`, or `None` for 404.
@@ -1078,10 +1112,15 @@ impl HexDBEngine {
 
     /// On the Overseer: bring back thumbnails this hex doesn't have, from another hex, or
     /// (when none has them) by making them again from the file's content. A document naming a
-    /// thumbnail that exists nowhere also keeps backups from completing. Returns how many
-    /// were copied and how many files were queued.
-    pub(crate) async fn repair_thumbnails(&self) -> Result<(usize, usize)> {
-        let (mut copied, mut queued) = (0, 0);
+    /// thumbnail that exists nowhere also keeps lattice backups from being taken.
+    ///
+    /// With `files.extract` off HexDB doesn't read files, so nothing is made again and the
+    /// thumbnail stays missing until an operator decides: `drop_lost` takes thumbnails no hex
+    /// has off their files, which then wait for extraction like any file uploaded with it off.
+    /// Never done unasked: a hex that's only down for a while may hold the last copy.
+    pub(crate) async fn repair_thumbnails(&self, drop_lost: bool) -> Result<ThumbnailRepair> {
+        let extract = self.config.files.extract;
+        let mut report = ThumbnailRepair::default();
         for (tess, info) in self.tessellation_details() {
             if !info.is_files() && tess != TRASH_TESSELLATION {
                 continue;
@@ -1092,14 +1131,14 @@ impl HexDBEngine {
                 for doc in &page.documents {
                     let Some(chunk) = thumbnail_of_doc(doc).filter(|c| !self.blobs.contains(c)) else { continue };
                     if self.fetch_chunk(chunk).await.is_ok() {
-                        copied += 1;
-                    } else if tess == TRASH_TESSELLATION {
-                        if self.forget_trashed_thumbnail(doc.id, chunk).await? {
-                            queued += 1;
-                        }
-                    } else if self.config.files.extract {
+                        report.copied += 1;
+                    } else if extract && tess != TRASH_TESSELLATION {
                         self.queue_extraction(&tess, doc.id, true);
-                        queued += 1;
+                        report.queued += 1;
+                    } else if (extract || (drop_lost && self.chunk_is_nowhere(chunk).await)) && self.drop_thumbnail(&tess, doc.id, chunk).await? {
+                        report.dropped += 1;
+                    } else {
+                        report.missing += 1;
                     }
                 }
                 match page.next {
@@ -1108,15 +1147,22 @@ impl HexDBEngine {
                 }
             }
         }
-        if copied + queued > 0 {
-            info!("🖼️ Thumbnails missing here: copied {} from other hexes, making {} again.", copied, queued);
+        if report.copied + report.queued + report.dropped > 0 {
+            info!("🖼️ Thumbnails missing here: copied {} from other hexes, making {} again, dropped {}.", report.copied, report.queued, report.dropped);
         }
-        Ok((copied, queued))
+        if report.missing > 0 {
+            warn!(
+                "⚠️ {} thumbnail(s) are on no hex that answers, and files.extract is off, so they aren't made again. Lattice backups wait for them: bring back a hex that has them, or drop them with POST /scrub?drop_lost_thumbnails=true.",
+                report.missing
+            );
+        }
+        Ok(report)
     }
 
-    /// A trashed file whose thumbnail exists nowhere: made again if the file is restored.
-    async fn forget_trashed_thumbnail(&self, id: Ulid, chunk: ChunkId) -> Result<bool> {
-        let key = DocKey::new(TRASH_TESSELLATION, id);
+    /// Take a lost thumbnail off its file, which waits for extraction again: a trashed file's
+    /// is made once it's restored, any other's once extraction is on.
+    async fn drop_thumbnail(&self, tess: &str, id: Ulid, chunk: ChunkId) -> Result<bool> {
+        let key = DocKey::new(tess, id);
         let (Some(doc), seq) = self.read_latest(&key).await? else { return Ok(false) };
         let mut map = as_map(&doc);
         if thumbnail_of(&map) != Some(chunk) {
@@ -1124,8 +1170,8 @@ impl HexDBEngine {
         }
         map.remove("thumbnail");
         map.insert("extract".into(), json!({ "status": "pending" }));
-        let doc = document(TRASH_TESSELLATION, id, map, doc.ttl);
-        // Changed meanwhile (restored, purged): the next check looks again.
+        let doc = document(tess, id, map, doc.ttl);
+        // Changed meanwhile (replaced, restored, purged): the next check looks again.
         files::as_internal(self.commit(vec![BatchItem { key, op: WalOp::Put(doc), expected_seq: Some(seq) }])).await
     }
 
@@ -1145,7 +1191,7 @@ impl HexDBEngine {
                         }
                     } else if started.elapsed() >= Duration::from_secs(60) {
                         // Not right at startup: other hexes that have them may not be known yet.
-                        if let Err(e) = self.repair_thumbnails().await {
+                        if let Err(e) = self.repair_thumbnails(false).await {
                             warn!("⚠️ Couldn't check for missing thumbnails: {:#}", e);
                         }
                     }
@@ -1705,8 +1751,12 @@ impl HexDBEngine {
         Err(anyhow!("the file kept changing"))
     }
 
-    /// Verify every shard in the chunk store and repair what can be repaired.
-    pub async fn scrub_files(&self) -> Result<ScrubReport> {
+    /// Verify every shard in the chunk store and repair what can be repaired; on the Overseer,
+    /// also look for missing thumbnails now (`drop_lost`: see [`Self::repair_thumbnails`]).
+    pub async fn scrub_files(&self, drop_lost: bool) -> Result<ScrubReport> {
+        if drop_lost && !self.is_writable() {
+            return Err(invalid("drop_lost_thumbnails changes files, so send it to the Overseer (on a split lattice, each partition's)."));
+        }
         let store = self.blobs.clone();
         let (mut report, lost) = tokio::task::spawn_blocking(move || store.scrub()).await.map_err(|e| anyhow!("{}", e))?;
         // What can't be rebuilt here comes from another hex.
@@ -1721,6 +1771,13 @@ impl HexDBEngine {
                 "🧽 Scrub: {} chunk(s), {} bad fragment(s), {} repaired, {} unrecoverable.",
                 report.chunks, report.corrupt_shards, report.repaired_shards, report.unrecoverable
             );
+        }
+        if self.is_writable() {
+            let thumbnails = self.repair_thumbnails(drop_lost).await?;
+            report.thumbnails_copied = thumbnails.copied;
+            report.thumbnails_queued = thumbnails.queued;
+            report.thumbnails_dropped = thumbnails.dropped;
+            report.thumbnails_missing = thumbnails.missing;
         }
         Ok(report)
     }
@@ -2367,7 +2424,7 @@ mod tests {
         engine.extract_file("media", id, true).await.unwrap();
         let text = id.to_string();
         let (made, _, _) = engine.file_thumbnail("media", &text).await.unwrap();
-        assert_eq!(engine.repair_thumbnails().await.unwrap(), (0, 0));
+        assert_eq!(engine.repair_thumbnails(false).await.unwrap(), ThumbnailRepair::default());
 
         let lose = || async {
             let (manifests, thumbnails) = engine.file_references().await.unwrap();
@@ -2386,7 +2443,7 @@ mod tests {
         lose().await;
         assert!(engine.file_thumbnail("media", &text).await.is_err());
         while rx.try_recv().is_ok() {}
-        assert_eq!(engine.repair_thumbnails().await.unwrap(), (0, 1));
+        assert_eq!(engine.repair_thumbnails(false).await.unwrap(), ThumbnailRepair { queued: 1, ..Default::default() });
         let (tess, job, force) = rx.try_recv().unwrap();
         engine.extract_file(&tess, job, force).await.unwrap();
         assert_eq!(engine.file_thumbnail("media", &text).await.unwrap().0, made);
@@ -2395,7 +2452,7 @@ mod tests {
         // In the trash: the lost thumbnail is forgotten, so backups complete, and restoring queues it.
         engine.delete_document("media", &text, None).await.unwrap();
         lose().await;
-        assert_eq!(engine.repair_thumbnails().await.unwrap(), (0, 1));
+        assert_eq!(engine.repair_thumbnails(false).await.unwrap(), ThumbnailRepair { dropped: 1, ..Default::default() });
         assert_eq!(engine.missing_file_chunks().await.unwrap(), 0);
         engine.restore_file("media", &text, None, None).await.unwrap();
         let (tess, job, force) = rx.try_recv().unwrap();
@@ -2404,5 +2461,92 @@ mod tests {
 
         engine.shutdown().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// With extraction off, a thumbnail no hex has keeps lattice backups waiting until an
+    /// operator drops it; nothing is read from the file, and it's made again once extraction
+    /// is on. Not dropped while a hex that may have it is away.
+    #[tokio::test]
+    async fn with_extraction_off_an_operator_drops_lost_thumbnails_so_backups_complete() {
+        use crate::engine::backup::BackupScope;
+        use crate::network::discovery::{LatticeMember, PeerHex, ROLE_HARVESTER};
+        let backups = std::env::temp_dir().join(format!("hexdb-thumbnail-backups-{}", Ulid::generate()));
+        let (engine, dir) = crate::engine::test_engine_with(|c| {
+            c.files.extract = false;
+            c.storage.backup_path = backups.to_string_lossy().into_owned();
+        })
+        .await;
+        engine.create_tessellation("media", "files").unwrap();
+        let mut photo = Vec::new();
+        image::RgbImage::from_fn(800, 600, |x, y| image::Rgb([(x / 4) as u8, (y / 3) as u8, 90]))
+            .write_to(&mut std::io::Cursor::new(&mut photo), image::ImageFormat::Png)
+            .unwrap();
+        let mut ids = Vec::new();
+        for name in ["a/kept.png", "a/trashed.png"] {
+            // Different bytes per file, so different thumbnails: one pixel row more or less.
+            let mut bytes = Vec::new();
+            image::load_from_memory(&photo).unwrap().crop_imm(0, 0, 800, 600 - 50 * ids.len() as u32).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+            let body = futures::stream::iter([Ok::<_, String>(bytes)]);
+            let id = engine.store_file("media", name, UploadOptions::default(), body).await.unwrap().document.id;
+            // Made while extraction was still on.
+            engine.extract_file("media", id, true).await.unwrap();
+            ids.push(id);
+        }
+        let (kept, trashed) = (ids[0].to_string(), ids[1].to_string());
+        engine.delete_document("media", &trashed, None).await.unwrap();
+        let whole = engine.backup_with(Some("whole"), BackupScope::Lattice, None).await.unwrap();
+        assert!(whole.complete);
+
+        // Every copy of both thumbnails is lost.
+        let (manifests, thumbnails) = engine.file_references().await.unwrap();
+        assert_eq!(thumbnails.len(), 2);
+        let mut live = manifests.clone();
+        for m in manifests {
+            live.extend(Manifest::decode(&engine.read_local_chunk(m).await.unwrap()).unwrap().chunks.into_iter().map(|(id, _)| id));
+        }
+        let mark = engine.blobs.begin_mark();
+        engine.blobs.sweep(&live, mark).unwrap();
+
+        // A lattice backup is refused; one of this hex alone says what it lacks.
+        let refused = engine.backup_with(Some("refused"), BackupScope::Lattice, None).await.unwrap_err();
+        assert!(matches!(refused.downcast_ref::<EngineError>(), Some(EngineError::Unavailable(_))), "{refused:#}");
+        assert!(refused.to_string().contains("2 chunk(s)"), "{refused:#}");
+        assert!(!backups.join("refused").exists());
+        let partial = engine.backup_with(Some("partial"), BackupScope::Hex, None).await.unwrap();
+        assert_eq!((partial.complete, partial.missing_file_chunks), (false, 2));
+
+        // The regular check changes nothing, and queues nothing: extraction is off.
+        let missing = ThumbnailRepair { missing: 2, ..Default::default() };
+        assert_eq!(engine.repair_thumbnails(false).await.unwrap(), missing);
+        assert!(engine.extract_queue.rx.lock().unwrap().as_mut().unwrap().try_recv().is_err());
+        assert_eq!(engine.scrub_files(false).await.unwrap().thumbnails_missing, 2);
+
+        // A hex that's away may have them: not dropped, even when asked.
+        let hex: PeerHex = serde_json::from_value(json!({
+            "id": Ulid::generate().to_string(), "name": "Away", "role": ROLE_HARVESTER, "lattice": "l", "ip": "127.0.0.1:1", "ram_mb": 1024, "disk_mb": 1024
+        }))
+        .unwrap();
+        engine.peers.lock().await.push(LatticeMember { hex, last_seen: crate::clock::UtcTime::now(), status: "lost".into(), missed: 9 });
+        assert_eq!(engine.repair_thumbnails(true).await.unwrap(), missing);
+        assert_eq!(engine.missing_file_chunks().await.unwrap(), 2);
+        engine.peers.lock().await.clear();
+
+        // Asked with no hex left that could have them: dropped, and backups complete again.
+        let report = engine.scrub_files(true).await.unwrap();
+        assert_eq!((report.thumbnails_dropped, report.thumbnails_missing), (2, 0));
+        let doc = as_map(&engine.get_document("media", &kept).await.unwrap().unwrap());
+        assert!(!doc.contains_key("thumbnail"), "{doc:?}");
+        assert_eq!(doc["extract"]["status"], "pending");
+        assert_eq!(doc["meta"]["width"], 800, "what was read earlier stays");
+        let after = engine.backup_with(Some("after"), BackupScope::Lattice, None).await.unwrap();
+        assert_eq!((after.complete, after.missing_file_chunks), (true, 0));
+
+        // What turning extraction on does with a pending file (see `catch_up_extraction`).
+        assert!(HexDBEngine::needs_extraction(&doc));
+        engine.extract_file("media", ids[0], false).await.unwrap();
+        assert!(engine.file_thumbnail("media", &kept).await.is_ok());
+
+        engine.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(backups).unwrap();
     }
 }
