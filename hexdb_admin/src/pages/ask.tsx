@@ -231,7 +231,7 @@ export function AskPage() {
       <div className="flex flex-1 flex-col gap-3">
         {messages.length === 0 && status?.enabled && (
           <div className="text-muted-foreground flex flex-col items-center gap-3 py-10 text-sm">
-            <TessIcon className="text-primary size-14" />
+            <TessIcon full className="size-20" />
             <div className="text-center">
               <p className="text-foreground text-lg font-medium">Hi, I'm Tess.</p>
               <p>Short for tessellation. What would you like to know about your data?</p>
@@ -251,7 +251,7 @@ export function AskPage() {
             <div key={i} className={cn("flex gap-2", m.role === "user" ? "justify-end" : "justify-start")}>
               {m.role === "assistant" && (
                 <>
-                  <TessIcon className="text-primary mt-1.5 size-6" thinking={m.streaming} />
+                  <TessIcon className="mt-1 size-7" thinking={m.streaming} />
                   <span className="sr-only">Tess:</span>
                 </>
               )}
@@ -285,7 +285,7 @@ export function AskPage() {
           ))}
         {busy && (
           <div className="text-muted-foreground flex items-center gap-2 text-sm" role="status">
-            <TessIcon className="text-primary size-6" thinking />
+            <TessIcon className="size-7" thinking />
             {lookup ? `Tess is looking things up: ${lookup}…` : messages[messages.length - 1]?.content ? "Tess is writing…" : "Tess is thinking…"}
           </div>
         )}
