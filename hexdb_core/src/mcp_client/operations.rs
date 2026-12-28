@@ -158,13 +158,14 @@ fn words(text: &str) -> BTreeSet<String> {
 pub(super) fn safe_arguments(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     text.len() <= 4096
+        // Check the token prefix on a word boundary. TASK-27 is a valid issue key.
+        && !lower.match_indices("sk-").any(|(at, _)| at == 0 || !lower.as_bytes()[at - 1].is_ascii_alphanumeric())
         && ![
             "ghp_",
             "github_pat_",
             "gho_",
             "ghs_",
             "bearer ",
-            "sk-",
             "sk_live_",
             "sk_test_",
             "xoxb-",
@@ -466,7 +467,8 @@ mod tests {
             assert!(!refused.contains("Contoso") && !refused.contains("4111"), "{refused}");
         }
         assert!(prepare(&"azure ".repeat(100)).is_err());
-        for value in ["ghp_private", "user@example.org", "4111111111111111", "Bearer private"] {
+        assert!(safe_arguments(&json!({"id":"TASK-27"}).to_string()));
+        for value in ["ghp_private", "sk-private", "user@example.org", "4111111111111111", "Bearer private"] {
             assert!(learn().prepare(&json!({"query":value}), value, &[]).is_err());
         }
         for bad in [json!({}), json!({ "query": 1 }), json!({ "query": "azure", "note": "Contoso" }), json!("azure")] {
