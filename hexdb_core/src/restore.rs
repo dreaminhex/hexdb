@@ -405,6 +405,9 @@ pub struct CutRestoreReport {
     /// The cut restored to, and when partition 0 recorded it (epoch milliseconds).
     pub cut: String,
     pub time: i64,
+    /// The latest proven moment used to look up cuts on partition 0. This can be
+    /// earlier than the requested time if the Overseer stopped before shipping it.
+    pub search_until: i64,
     /// The partition map's epoch when the cut was taken.
     pub epoch: u64,
     /// Each partition's restore, in partition order, into `<to>/partition-N`.
@@ -430,9 +433,30 @@ const CUT_TRIES: usize = 10;
 /// Part of the error for a position a history didn't ship.
 const NOT_SHIPPED: &str = "shipped through sequence";
 
+/// Each history covers the interval from its first checked base through its last
+/// shipping proof. A successor's base may be after the requested moment.
+fn cut_search_base(states: &[ShipState], until: Option<i64>) -> Result<(&ShipState, usize, i64)> {
+    let limit = until.unwrap_or(i64::MAX);
+    states
+        .iter()
+        .filter(|s| s.proven_until > 0)
+        .filter_map(|state| {
+            let target = state.proven_until.min(limit);
+            let (bi, _) = state.bases.iter().enumerate()
+                .filter(|(_, b)| b.indexed && b.created <= target)
+                .max_by_key(|(_, b)| b.created)?;
+            Some((state, bi, target))
+        })
+        .max_by_key(|(state, bi, target)| (*target, state.bases[*bi].created))
+        .ok_or_else(|| match until {
+            Some(t) => anyhow!("partition 0 has no proven history with a checked base at or before {}", when(t)),
+            None => anyhow!("partition 0 has no proven history with a checked base"),
+        })
+}
+
 /// Rebuild a split lattice, shipped under `<prefix>/partition-N`, at the latest cut at or
-/// before `until` (None: the latest partition 0 proves). Partition 0 is restored to `until`
-/// in a scratch folder and opened offline to read its `_cuts`; then every partition is
+/// before `until` (None: the latest partition 0 proves). Restore partition 0 to the latest
+/// proven moment at or before that bound to read its `_cuts` offline; then every partition is
 /// restored to its position in that cut, into `<to>/partition-N`. Each position must be
 /// shipped exactly (`restore_to_position`), or nothing is left in `to`. Commits that were
 /// prepared but not decided at the cut are settled by recovery when the hexes start.
@@ -444,13 +468,19 @@ pub async fn restore_to_cut(store: StoreConfig, prefix: &str, until: Option<i64>
     let name = to.file_name().and_then(|n| n.to_str()).context("the target folder has no name")?;
     let scratch = to.with_file_name(format!(".{}.finding-cut-{}", name, ulid::Ulid::generate().to_string().to_ascii_lowercase()));
     let found = async {
-        let p0 = restore(store.clone(), &format!("{}/partition-0", prefix), until, &scratch, &keys).await.context("partition 0, to find the cut")?;
         let object_store = ObjectStore::new(store.clone())?;
-        candidate_cuts(&scratch, p0.target.unwrap_or(i64::MAX), &object_store, prefix, config, keys.clone()).await
+        let p0 = format!("{}/partition-0", prefix);
+        let states = shipped_states(&object_store, &p0, &keys).await?;
+        let (state, bi, target) = cut_search_base(&states, until)?;
+        let root = format!("{}/history/{}", p0, state.history);
+        let (source, ring) = (&object_store, keys.as_ref());
+        into_place(&scratch, |staging| async move { rebuild(source, &root, state, bi, RestoreLimit::Time(target), true, &staging, ring).await }).await?;
+        let cuts = candidate_cuts(&scratch, target, &object_store, prefix, config, keys.clone()).await?;
+        Ok::<_, anyhow::Error>((target, cuts))
     }
     .await;
     let _ = std::fs::remove_dir_all(&scratch);
-    let candidates = found?;
+    let (search_until, candidates) = found.context("partition 0, to find the cut")?;
     let created = !to.exists();
     let mut skipped = Vec::new();
     for (cut, time, epoch, positions) in candidates.into_iter().take(CUT_TRIES) {
@@ -469,7 +499,7 @@ pub async fn restore_to_cut(store: StoreConfig, prefix: &str, until: Option<i64>
         }
         .await;
         match restored {
-            Ok((partitions, hexes)) => return Ok(CutRestoreReport { cut, time, epoch, partitions, hexes, skipped }),
+            Ok((partitions, hexes)) => return Ok(CutRestoreReport { cut, time, search_until, epoch, partitions, hexes, skipped }),
             Err(e) => {
                 // Nothing half restored: drop the partitions already in place.
                 for position in &positions {
@@ -491,7 +521,7 @@ pub async fn restore_to_cut(store: StoreConfig, prefix: &str, until: Option<i64>
     if created {
         let _ = std::fs::remove_dir(to);
     }
-    bail!("no cut at or before {} is shipped by every partition (tried {}): {}", when(until.unwrap_or(i64::MAX)), skipped.len(), skipped.join("; "))
+    bail!("no cut at or before {} is shipped by every partition (tried {}): {}", when(search_until), skipped.len(), skipped.join("; "))
 }
 
 /// A restored split lattice comes back with one hex per partition: the hex its folder restores
@@ -648,6 +678,24 @@ async fn candidate_cuts(folder: &Path, target: i64, store: &ObjectStore, prefix:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_search_stays_within_the_requested_and_proven_history() {
+        use crate::engine::continuous::Base;
+        let history = |created, proven_until| ShipState {
+            bases: vec![Base { created, indexed: true, ..Default::default() }],
+            proven_until,
+            ..Default::default()
+        };
+        let states = [history(300, 400), history(100, 180), history(200, 190)];
+        let target = |until| cut_search_base(&states, until).map(|(s, bi, t)| (s.bases[bi].created, t));
+        assert!(target(Some(99)).is_err());
+        assert_eq!(target(Some(100)).unwrap(), (100, 100));
+        assert_eq!(target(Some(150)).unwrap(), (100, 150));
+        assert_eq!(target(Some(250)).unwrap(), (100, 180));
+        assert_eq!(target(Some(330)).unwrap(), (300, 330));
+        assert_eq!(target(None).unwrap(), (300, 400));
+    }
 
     #[test]
     fn names_from_the_store_stay_inside_the_restore() {
