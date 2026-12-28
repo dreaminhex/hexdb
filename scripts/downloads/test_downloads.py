@@ -27,6 +27,13 @@ class Report(unittest.TestCase):
         self.assertEqual(rows["PyPI (without mirrors)"], [7, 12, "-"])
         self.assertEqual(rows["npm"], ["-", 4, 4])
 
+    def test_the_last_row_adds_up_what_is_known(self):
+        history = {"2026-12-26": {"docker_hub": 150, "open_vsx": 9}, "2026-12-27": {"docker_hub": 170, "open_vsx": 9, "npm": 30}}
+        table = downloads.report(history, {"npm": {"2026-12-26": 4, "2026-12-25": 6}}, TODAY, [])
+        self.assertEqual(table["rows"][-1], ["All places", 24, 10, 209])
+        self.assertIn("places with a dash aren't in it", table["note"])
+        self.assertEqual(self.rows({})["All places"], ["-", "-", "-"], "nothing known isn't zero")
+
     def test_a_source_that_failed_is_named(self):
         self.assertIn("No answer from NuGet.", downloads.report({}, {}, TODAY, ["NuGet"])["note"])
 
