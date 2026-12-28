@@ -231,7 +231,7 @@ impl SystemFollower {
         }
         // A document changed between the snapshot's pages is newer than its sequence:
         // the feed brings it again from there, which is harmless (puts are whole documents).
-        engine.apply_system_replicated(Vec::new(), Some(&ReplicaCursor { source_id: meta.source_id.clone(), applied_seq: meta.seq, held_slices: 0 })).await?;
+        engine.apply_system_replicated(Vec::new(), Some(&ReplicaCursor { source_id: meta.source_id.clone(), history_generation: 0, applied_seq: meta.seq, held_slices: 0 })).await?;
         self.sync_catalog(&base).await?;
         info!("✅ System tessellations from partition 0 copied: {} documents.", copied);
         self.position = Some(Position { overseer_id: overseer_id.to_string(), base, source_id: meta.source_id, cursor: meta.seq });
@@ -297,7 +297,7 @@ impl SystemFollower {
             }
         }
         if !writes.is_empty() || batch.last_seq != cursor {
-            engine.apply_system_replicated(writes, Some(&ReplicaCursor { source_id: source_id.clone(), applied_seq: batch.last_seq, held_slices: 0 })).await?;
+            engine.apply_system_replicated(writes, Some(&ReplicaCursor { source_id: source_id.clone(), history_generation: 0, applied_seq: batch.last_seq, held_slices: 0 })).await?;
         }
         if let Some(p) = self.position.as_mut() {
             p.cursor = batch.last_seq;

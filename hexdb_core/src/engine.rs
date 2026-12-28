@@ -846,7 +846,14 @@ impl HexDBEngine {
         // A replica becoming the Overseer continues the history it followed, from
         // exactly where it is: taken before it can accept a write as the Overseer.
         if role == crate::network::discovery::ROLE_OVERSEER && self.role() != role {
-            if let Some(position) = self.replica_position.lock().unwrap().take().filter(|p| p.source_id != self.history_id()) {
+            let position = self.replica_position.lock().unwrap().take();
+            if let Some(position) = position.filter(|p| p.source_id != self.history_id()) {
+                // A split partition has elected a successor. Its sequence numbers
+                // start in a different history and cannot order the two histories.
+                if !self.partition_map().is_single() {
+                    let mut status = self.replication.lock().unwrap();
+                    status.history_generation = status.history_generation.saturating_add(1);
+                }
                 *self.continuation.write().unwrap() = Some(position);
             }
         }

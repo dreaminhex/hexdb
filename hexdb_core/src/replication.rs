@@ -223,6 +223,8 @@ pub struct ReplicationStatus {
     pub slices_wanted: crate::slicing::SliceMask,
     /// The history (Overseer) this hex's data follows.
     pub history: Option<String>,
+    /// The generation of the applied history, saved with the replica cursor.
+    pub history_generation: u64,
     /// Set while a newly elected Overseer collects slices from replicas.
     pub rebuilding: Option<String>,
     /// While rebuilding: the hexes, not reachable now, that hold slices no reachable hex has.
@@ -288,6 +290,7 @@ impl Default for ReplicationStatus {
             slices_held: crate::slicing::ALL_SLICES,
             slices_wanted: crate::slicing::ALL_SLICES,
             history: None,
+            history_generation: 0,
             rebuilding: None,
             waiting_for: Vec::new(),
             pending_since: None,
@@ -335,6 +338,8 @@ pub struct SlicePage {
 pub struct SnapshotMeta {
     /// The Overseer's history ID.
     pub source_id: String,
+    #[serde(default)]
+    pub history_generation: u64,
     pub source_name: String,
     /// The Overseer's hex ID.
     #[serde(default)]
@@ -414,6 +419,8 @@ pub struct SnapshotPage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeBatch {
     pub source_id: String,
+    #[serde(default)]
+    pub history_generation: u64,
     pub changes: Vec<Change>,
     /// Pass back as `after`.
     pub last_seq: u64,
@@ -492,6 +499,7 @@ impl HexDBEngine {
         let seq = self.changes.published_seq();
         SnapshotMeta {
             source_id: self.history_id(),
+            history_generation: self.history_generation(),
             source_name: self.name.clone(),
             hex_id: self.id.to_string(),
             available_after: self.history_available_after(),
@@ -631,7 +639,7 @@ impl Follower {
                 // copies them here), so it records every slice: recording the slices owned at
                 // promotion would make a restart, or a restore of its history, think the
                 // slices moved in since are missing.
-                let led = ReplicaCursor { source_id: self.engine.history_id(), applied_seq: self.engine.changes.published_seq(), held_slices: crate::slicing::ALL_SLICES };
+                let led = ReplicaCursor { source_id: self.engine.history_id(), history_generation: self.engine.history_generation(), applied_seq: self.engine.changes.published_seq(), held_slices: crate::slicing::ALL_SLICES };
                 if let Err(e) = self.engine.apply_replicated(Vec::new(), Some(&led)).await {
                     warn!("⚠️ Couldn't record that this hex leads the lattice: {:#}", e);
                 }
@@ -646,7 +654,7 @@ impl Follower {
                 self.was_leading = Some(true);
                 self.session = None;
                 self.set_status(|s| {
-                    *s = ReplicationStatus { state: "leading".into(), ..Default::default() };
+                    *s = ReplicationStatus { state: "leading".into(), history_generation: led.history_generation, history: Some(led.source_id), ..Default::default() };
                 });
                 self.engine.recent_changes.lock().unwrap().entries.clear();
             }
@@ -744,7 +752,7 @@ impl Follower {
             if let Some(local) = resume_at {
                 if local >= meta.available_after && local <= meta.seq {
                     info!("🔁 '{}' took over the history this hex followed, at its position; continuing without a full sync.", overseer.hex.name);
-                    cursor = ReplicaCursor { source_id: meta.source_id.clone(), applied_seq: local, held_slices: cursor.held_slices };
+                    cursor = ReplicaCursor { source_id: meta.source_id.clone(), history_generation: meta.history_generation, applied_seq: local, held_slices: cursor.held_slices };
                     self.engine.apply_replicated(Vec::new(), Some(&cursor)).await?;
                 }
             }
@@ -844,7 +852,7 @@ impl Follower {
         // another hex can resume or collect from, can't be elected Overseer
         // (`discovery::elect`), and its next start copies everything again.
         let interrupted = format!("{}{}", INTERRUPTED_SYNC, meta.source_id);
-        engine.apply_replicated(Vec::new(), Some(&ReplicaCursor { source_id: interrupted.clone(), applied_seq: 0, held_slices: 0 })).await?;
+        engine.apply_replicated(Vec::new(), Some(&ReplicaCursor { source_id: interrupted.clone(), history_generation: engine.history_generation(), applied_seq: 0, held_slices: 0 })).await?;
         self.set_status(|s| {
             s.slices_held = 0;
             s.applied_seq = 0;
@@ -919,7 +927,7 @@ impl Follower {
             engine.set_quota_unchecked(name, info.quota.clone())?;
         }
 
-        let cursor = ReplicaCursor { source_id: meta.source_id.clone(), applied_seq: meta.seq, held_slices: slices };
+        let cursor = ReplicaCursor { source_id: meta.source_id.clone(), history_generation: meta.history_generation, applied_seq: meta.seq, held_slices: slices };
         engine.apply_replicated(Vec::new(), Some(&cursor)).await?;
         self.engine.recent_changes.lock().unwrap().entries.clear();
         info!("✅ Full sync from '{}' complete: {} documents in {} tessellations.", meta.source_name, copied, meta.tessellations.len());
@@ -1102,14 +1110,14 @@ impl Follower {
                 }
                 ChangeKind::DropTessellation => {
                     // Apply what came before, then drop.
-                    let cursor = ReplicaCursor { source_id: session.source_id.clone(), applied_seq: change.seq.saturating_sub(1), held_slices: held };
+                    let cursor = ReplicaCursor { source_id: session.source_id.clone(), history_generation: batch.history_generation, applied_seq: change.seq.saturating_sub(1), held_slices: held };
                     engine.apply_replicated(std::mem::take(&mut writes), Some(&cursor)).await?;
                     engine.drop_replicated_tessellation(&change.tessellation).await?;
                 }
             }
         }
-        let cursor = ReplicaCursor { source_id: session.source_id.clone(), applied_seq: batch.last_seq, held_slices: held };
-        if !writes.is_empty() || batch.last_seq != session.cursor {
+        let cursor = ReplicaCursor { source_id: session.source_id.clone(), history_generation: batch.history_generation, applied_seq: batch.last_seq, held_slices: held };
+        if !writes.is_empty() || batch.last_seq != session.cursor || batch.history_generation != engine.history_generation() {
             engine.apply_replicated(writes, Some(&cursor)).await?;
         }
         session.cursor = batch.last_seq;
@@ -1217,7 +1225,7 @@ impl Follower {
                 }
             }
             let held = held | gained;
-            engine.apply_replicated(Vec::new(), Some(&ReplicaCursor { source_id: source.clone(), applied_seq: cursor, held_slices: held })).await?;
+            engine.apply_replicated(Vec::new(), Some(&ReplicaCursor { source_id: source.clone(), history_generation: engine.history_generation(), applied_seq: cursor, held_slices: held })).await?;
             if let Some(s) = self.session.as_mut() {
                 s.held = held;
                 s.guard.extend(guard);
@@ -1249,7 +1257,7 @@ impl Follower {
             if safe != 0 {
                 let held = held & !safe;
                 // Record the smaller set first: a crash in between leaves extra documents, never missing ones.
-                engine.apply_replicated(Vec::new(), Some(&ReplicaCursor { source_id: source.clone(), applied_seq: cursor, held_slices: held })).await?;
+            engine.apply_replicated(Vec::new(), Some(&ReplicaCursor { source_id: source.clone(), history_generation: engine.history_generation(), applied_seq: cursor, held_slices: held })).await?;
                 if let Some(s) = self.session.as_mut() {
                     s.held = held;
                 }
@@ -1390,7 +1398,7 @@ impl Follower {
             engine.apply_replicated(writes, None).await?;
             held |= slices;
             engine
-                .apply_replicated(Vec::new(), Some(&ReplicaCursor { source_id: cursor.source_id.clone(), applied_seq: cursor.applied_seq, held_slices: held }))
+                .apply_replicated(Vec::new(), Some(&ReplicaCursor { held_slices: held, ..cursor.clone() }))
                 .await?;
             self.set_status(|s| s.slices_held = held);
         }
