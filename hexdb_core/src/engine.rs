@@ -343,6 +343,8 @@ pub struct HexDBEngine {
     pub overseer_endpoint: std::sync::RwLock<Option<String>>,
     /// What this hex's replication is doing.
     pub replication: std::sync::Mutex<crate::replication::ReplicationStatus>,
+    /// Shared by signed peer calls made with this engine's TLS configuration.
+    pub(crate) peer_http: tokio::sync::OnceCell<reqwest::Client>,
     /// The history this hex took over as Overseer, if it was promoted (see `crate::replication`).
     pub(crate) continuation: std::sync::RwLock<Option<crate::replication::Continuation>>,
     /// As a replica: the Overseer's history and position it last applied, with
@@ -695,6 +697,7 @@ impl HexDBEngine {
             indexes: std::sync::RwLock::new(crate::index::Indexes::default()),
             overseer_endpoint: std::sync::RwLock::new(None),
             replication: std::sync::Mutex::new(crate::replication::ReplicationStatus::default()),
+            peer_http: tokio::sync::OnceCell::new(),
             continuation: std::sync::RwLock::new(None),
             replica_position: std::sync::Mutex::new(None),
             scanner: scanner.clone(),

@@ -91,7 +91,9 @@ pub fn lattice_client(config: &HexConfig, timeout: Duration) -> Result<reqwest::
     // hex closes it, and the request fails with "connection closed" though nothing is
     // wrong, so idle connections are dropped well before then.
     let idle = Duration::from_secs((config.limits.header_timeout_seconds / 2).max(1));
-    let mut builder = crate::crypt::http_client().timeout(timeout).pool_idle_timeout(idle).https_only(config.tls.enabled());
+    // Bound only the sockets kept around after a burst. An active request never
+    // has to wait for an idle slot, including during a vote or a failover.
+    let mut builder = crate::crypt::http_client().timeout(timeout).pool_idle_timeout(idle).pool_max_idle_per_host(8).https_only(config.tls.enabled());
     if !config.tls.ca_file.is_empty() {
         let pem = std::fs::read(&config.tls.ca_file).with_context(|| format!("Failed to read tls.ca_file {}", config.tls.ca_file))?;
         for cert in reqwest::Certificate::from_pem_bundle(&pem).context("tls.ca_file is not valid PEM")? {
@@ -99,6 +101,15 @@ pub fn lattice_client(config: &HexConfig, timeout: Duration) -> Result<reqwest::
         }
     }
     Ok(builder.build()?)
+}
+
+impl HexDBEngine {
+    /// One connection pool per engine. Only a successful build is retained, so
+    /// a temporary failure reading the CA file cannot disable later elections.
+    /// Long-running polls have their own clients. Other calls default to 10 s.
+    pub async fn peer_client(&self) -> Result<&reqwest::Client> {
+        self.peer_http.get_or_try_init(|| async { lattice_client(&self.config, Duration::from_secs(10)) }).await
+    }
 }
 
 /// The base URL of another hex's API.
@@ -176,12 +187,13 @@ pub async fn post_to_peer(engine: &HexDBEngine, peer: &crate::network::discovery
 pub async fn post_to_peer_for(engine: &HexDBEngine, peer: &crate::network::discovery::PeerHex, path: &str, body: &serde_json::Value, timeout: Duration) -> Result<Vec<u8>> {
     let url = format!("{}{}", peer_base_url(peer), path);
     let bytes = serde_json::to_vec(body)?;
-    let client = lattice_client(&engine.config, timeout)?;
+    let client = engine.peer_client().await?;
     // A hex that hasn't been given a new lattice secret yet accepts a previous one.
     for index in 0..engine.lattice_keys.len() {
         let signature = engine.lattice_keys.sign_request_with(index, "POST", path, &bytes);
         let response = client
             .post(&url)
+            .timeout(timeout)
             .header(LATTICE_SIGNATURE_HEADER, &signature)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes.clone())
@@ -1483,6 +1495,103 @@ impl Follower {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_peer_client_build_does_not_disable_later_requests() {
+        let (mut engine, dir) = crate::engine::test_engine().await;
+        engine.config.tls.ca_file = dir.join("missing-ca.pem").to_string_lossy().into_owned();
+        assert!(engine.peer_client().await.is_err());
+        assert!(engine.peer_http.get().is_none());
+        engine.config.tls.ca_file.clear();
+        let (a, b) = tokio::join!(engine.peer_client(), engine.peer_client());
+        assert!(std::ptr::eq(a.unwrap(), b.unwrap()));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn peer_requests_reuse_connections_and_do_not_replay_a_lost_commit() {
+        use crate::partitioning::{Partition, PartitionMap};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let (engine, dir) = crate::engine::test_engine().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = crate::network::discovery::local_identity(&engine).await;
+        peer.id = Ulid::generate().to_string();
+        peer.api_endpoint = listener.local_addr().unwrap().to_string();
+        let low = (1u64 << 32) - 1;
+        engine.set_partition_map_for_test(PartitionMap {
+            epoch: 2,
+            generations: Default::default(),
+            partitions: vec![
+                Partition { id: 0, slices: low, hexes: vec![peer.id.clone()] },
+                Partition { id: 1, slices: !low, hexes: vec![engine.id.to_string()] },
+            ],
+        });
+        engine.peers.lock().await.push(LatticeMember { hex: peer.clone(), status: "active".into(), last_seen: UtcTime::now(), missed: 0 });
+        let cursor = ReplicaCursor { source_id: "system".into(), history_generation: 0, applied_seq: 1, held_slices: 0 };
+        engine.apply_system_replicated(vec![], Some(&cursor)).await.unwrap();
+
+        // Count TCP accepts, including a peer closing its connection *after*
+        // receiving the finish. Only the following explicit call may reconnect.
+        let serve = async {
+            let (mut accepts, mut requests) = (0, 0);
+            let body = r#"{"source_id":"system","changes":[],"last_seq":1,"published_seq":1}"#;
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                accepts += 1;
+                let mut io = BufReader::new(socket);
+                loop {
+                    let mut line = String::new();
+                    if io.read_line(&mut line).await.unwrap() == 0 {
+                        break;
+                    }
+                    requests += 1;
+                    let finish = line.starts_with("POST /lattice/tx/finish ");
+                    assert_eq!(finish, requests == 33, "unexpected replay of a transaction");
+                    let mut signature = String::new();
+                    let mut len = 0;
+                    loop {
+                        line.clear();
+                        io.read_line(&mut line).await.unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        let (name, value) = line.split_once(':').unwrap();
+                        if name.eq_ignore_ascii_case("content-length") {
+                            len = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case(LATTICE_SIGNATURE_HEADER) {
+                            signature = value.trim().to_string();
+                        }
+                    }
+                    io.read_exact(&mut vec![0; len]).await.unwrap();
+                    assert!(!signature.is_empty());
+                    if finish {
+                        break;
+                    }
+                    let tag = engine.lattice_keys.sign_response(&signature, 200, body.as_bytes());
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{}: {}\r\n\r\n{}", body.len(), LATTICE_RESPONSE_HEADER, tag, body);
+                    io.write_all(reply.as_bytes()).await.unwrap();
+                    if requests == 34 {
+                        return accepts;
+                    }
+                }
+            }
+        };
+        let calls = async {
+            let body = serde_json::json!({});
+            for _ in 0..16 {
+                post_to_peer_for(&engine, &peer, "/lattice/content", &body, Duration::from_secs(3)).await.unwrap();
+                crate::system_follower::verify_system_current(&engine).await.unwrap();
+            }
+            assert!(post_to_peer(&engine, &peer, "/lattice/tx/finish", &body).await.is_err());
+            post_to_peer(&engine, &peer, "/lattice/vote", &body).await.unwrap();
+        };
+        let (accepts, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(serve, calls) }).await.unwrap();
+        eprintln!("34 signed requests, {accepts} TCP connections including one forced disconnect");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(accepts, 2);
+    }
 
     #[test]
     fn lag_in_time_is_the_age_of_the_oldest_unapplied_change() {

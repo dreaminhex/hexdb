@@ -100,13 +100,13 @@ pub(crate) async fn verify_system_current(engine: &HexDBEngine) -> Result<()> {
         peers.iter().find(|p| p.status == "active" && p.hex.role == ROLE_OVERSEER && map.partition_of_hex(&p.hex.id) == Some(0)).map(|p| p.hex.clone())
     };
     let overseer = overseer.ok_or_else(|| anyhow!("partition 0 has no Overseer reachable"))?;
-    let client = lattice_client(&engine.config, Duration::from_secs(10))?;
+    let client = engine.peer_client().await?;
     let base = peer_base_url(&overseer);
     let mut after = cursor.applied_seq;
     // Pages of whole commits: those after this hex's position must hold no system change.
     for _ in 0..5 {
         let url = format!("{}/lattice/changes?after={}&wait=0&limit=10000&scope=system", base, after);
-        let batch: ChangeBatch = signed_get(engine, &client, &url).await?.map_err(|status| anyhow!("GET {} returned {}", url, status))?;
+        let batch: ChangeBatch = signed_get(engine, client, &url).await?.map_err(|status| anyhow!("GET {} returned {}", url, status))?;
         if batch.source_id != cursor.source_id {
             return Err(anyhow!("partition 0 is on another history; its system records are being copied again"));
         }
