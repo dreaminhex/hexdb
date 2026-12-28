@@ -1149,11 +1149,13 @@ mod tests {
     #[tokio::test]
     async fn a_late_prepare_is_dropped() {
         let (net, dirs) = two_partitions().await;
-        net.engines[1].prepared.set_timeout(Duration::from_millis(100));
+        // Long first, so a slow machine can't make the part old enough before it's looked at.
+        net.engines[1].prepared.set_timeout(Duration::from_secs(600));
         let b = net.engines[1].insert_json("accounts", json!({ "balance": 0 }), None).await.unwrap().id;
         let (_, vb) = balance(&net.engines[1], b).await;
         assert!(net.engines[1].prepare_local(Ulid::generate(), 0, vec![set_balance(b, 30, vb)], &[]).await.unwrap());
         assert_eq!(net.engines[1].resolve_prepared(&net).await.unwrap(), 0, "too young to ask about");
+        net.engines[1].prepared.set_timeout(Duration::from_millis(100));
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(net.engines[1].resolve_prepared(&net).await.unwrap(), 1);
         assert_eq!(balance(&net.engines[1], b).await.0, json!(0));
