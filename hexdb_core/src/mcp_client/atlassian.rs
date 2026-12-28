@@ -1,0 +1,264 @@
+//! Direct product reads. A connection binds one site and cloud, and lists each
+//! permitted issue and space/page pair. The provider grant alone never sets scope.
+use super::Tool;
+use serde_json::{json, Map, Value};
+
+pub(super) const ISSUE: &str = "getJiraIssue";
+pub(super) const PAGE: &str = "getConfluenceContent";
+
+pub(super) const DEMO_ISSUE: &str = "KAN-7";
+pub(super) const DEMO_PAGE: &str = "425985";
+const DEMO_SPACE: &str = "294916";
+const DEMO_CLOUD: &str = "f4e70953-9c71-44c4-a22f-44596c690863";
+const DEMO_SITE: &str = "hexdb.atlassian.net";
+const STEPS: [&str; 2] = ["Check the confirmation queue depth", "Verify the payment processor status"];
+
+fn number(s: &str) -> bool {
+    (1..=20).contains(&s.len()) && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn issue_key(s: &str) -> bool {
+    s.split_once('-').is_some_and(|(project, n)| {
+        (2..=32).contains(&project.len())
+            && project.as_bytes()[0].is_ascii_uppercase()
+            && project.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && number(n)
+    })
+}
+
+fn cloud_id(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
+            }
+        })
+}
+
+fn site_name(s: &str) -> bool {
+    s.strip_suffix(".atlassian.net").is_some_and(|name| {
+        (1..=63).contains(&name.len())
+            && !name.starts_with('-')
+            && !name.ends_with('-')
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+pub(super) fn valid_resource(s: &str) -> bool {
+    match s.split_once(':') {
+        Some(("site", site)) => site_name(site),
+        Some(("cloud", cloud)) => cloud_id(cloud),
+        Some(("jira", key)) => issue_key(key),
+        Some(("confluence", pair)) => pair.split_once('/').is_some_and(|(space, page)| number(space) && number(page)),
+        _ => false,
+    }
+}
+
+fn values<'a>(resources: &'a [String], prefix: &'static str) -> impl Iterator<Item = &'a str> {
+    resources.iter().filter_map(move |v| v.strip_prefix(prefix))
+}
+
+fn one<'a>(resources: &'a [String], prefix: &'static str) -> Option<&'a str> {
+    let mut found = values(resources, prefix);
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+pub(super) fn scope(resources: &[String]) -> Option<(&str, &str)> {
+    let site = one(resources, "site:")?;
+    let cloud = one(resources, "cloud:")?;
+    if !resources.iter().all(|s| valid_resource(s)) || (site == DEMO_SITE) != (cloud == DEMO_CLOUD) {
+        return None;
+    }
+    Some((site, cloud))
+}
+
+pub(super) fn ids<'a>(tool: &str, resources: &'a [String]) -> Vec<&'a str> {
+    if scope(resources).is_none() {
+        return vec![];
+    }
+    match tool {
+        ISSUE => values(resources, "jira:").collect(),
+        PAGE => values(resources, "confluence:").filter_map(|s| s.split_once('/').map(|(_, id)| id)).collect(),
+        _ => vec![],
+    }
+}
+
+pub(super) fn demo_scope(resources: &[String]) -> bool {
+    scope(resources) == Some((DEMO_SITE, DEMO_CLOUD))
+        && resources.len() == 4
+        && one(resources, "jira:") == Some(DEMO_ISSUE)
+        && one(resources, "confluence:") == Some("294916/425985")
+}
+
+/// Allow only reviewed parameter names. The negotiated schema chooses the
+/// spelling, never which values are sent. Reject ambiguous or added requirements.
+fn key<'a>(tool: &Tool, aliases: &'a [&'a str]) -> Option<&'a str> {
+    let properties = tool.input_schema["properties"].as_object()?;
+    let mut names = aliases.iter().copied().filter(|k| properties.contains_key(*k));
+    let name = names.next()?;
+    (names.next().is_none() && properties[name]["type"] == "string").then_some(name)
+}
+
+pub(super) fn wire_arguments(tool: &Tool, cloud: &str, resource: &str) -> Option<Map<String, Value>> {
+    let name = match tool.name.as_str() {
+        ISSUE => key(tool, &["issueIdOrKey", "issueKey"])?,
+        PAGE => key(tool, &["contentId", "pageId", "id"])?,
+        _ => return None,
+    };
+    let mut args = Map::new();
+    args.insert(key(tool, &["cloudId"])?.to_string(), json!(cloud));
+    args.insert(name.to_string(), json!(resource));
+    let props = &tool.input_schema["properties"];
+    if tool.name == ISSUE && props["fields"]["type"] == "array" {
+        args.insert("fields".into(), json!(["summary", "status"]));
+    }
+    if tool.name == PAGE && props["contentType"]["type"] == "string" {
+        args.insert("contentType".into(), json!("page"));
+    }
+    if tool.name == PAGE && props["contentFormat"]["type"] == "string" {
+        args.insert("contentFormat".into(), json!("markdown"));
+    }
+    if let Some(required) = tool.input_schema.get("required") {
+        for k in required.as_array()? {
+            args.get(k.as_str()?)?;
+        }
+    }
+    Some(args)
+}
+
+fn approved_steps(body: &str) -> bool {
+    // Do not strip markup, decode HTML or follow links. Extra material, even
+    // invisible text in an otherwise correct step, invalidates the projection.
+    let mut lines = body.lines().map(str::trim).filter(|s| !s.is_empty());
+    for (i, step) in STEPS.iter().enumerate() {
+        let Some(line) = lines.next() else { return false };
+        let content = line
+            .strip_prefix(&format!("{}.", i + 1))
+            .or_else(|| line.strip_prefix(&format!("{})", i + 1)))
+            .unwrap_or(line);
+        if !content.split_whitespace().eq(step.split_whitespace()) {
+            return false;
+        }
+    }
+    lines.next().is_none()
+}
+
+fn tenant_matches(value: &Value, site: &str, cloud: &str) -> bool {
+    if value.get("cloudId").is_some_and(|id| id != cloud) {
+        return false;
+    }
+    for address in [value.get("self"), value.pointer("/_links/base"), value.get("siteUrl")].into_iter().flatten() {
+        let Some(url) = address.as_str().and_then(|s| reqwest::Url::parse(s).ok()) else {
+            return false;
+        };
+        if url.scheme() != "https" || url.host_str() != Some(site) || url.port().is_some() || url.password().is_some() || !url.username().is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+fn short_text(value: &Value, max: usize) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control))
+}
+
+pub(super) fn project(tool: &str, resource: &str, resources: &[String], value: &Value) -> Option<Value> {
+    let (site, cloud) = scope(resources)?;
+    if !ids(tool, resources).contains(&resource) || !tenant_matches(value, site, cloud) {
+        return None;
+    }
+    match tool {
+        ISSUE => {
+            if value["key"] != resource {
+                return None;
+            }
+            let fields = &value["fields"];
+            let status = short_text(&fields["status"]["name"], 80)?;
+            let summary = short_text(&fields["summary"], 256)?;
+            if site == DEMO_SITE && resource == DEMO_ISSUE {
+                if summary != "Delayed payment confirmation" || value["id"] != "10016" || !matches!(status, "To Do" | "In Progress" | "Done") {
+                    return None;
+                }
+                return Some(json!({"status":status}));
+            }
+            Some(json!({"key":resource, "summary":summary, "status":status}))
+        }
+        PAGE => {
+            let space = value.get("spaceId").or_else(|| value.pointer("/space/id"))?.as_str()?;
+            if value["id"] != resource
+                || value["status"] != "current"
+                || value.get("type").is_some_and(|t| t != "page")
+                || !values(resources, "confluence:").any(|s| s.split_once('/') == Some((space, resource)))
+            {
+                return None;
+            }
+            let title = short_text(&value["title"], 256)?;
+            let body = value["body"].as_str().or_else(|| value.pointer("/body/markdown/value")?.as_str())?;
+            if site == DEMO_SITE && resource == DEMO_PAGE {
+                if title != "INC-1042 recovery" || space != DEMO_SPACE || !approved_steps(body) {
+                    return None;
+                }
+                return Some(json!({"steps":STEPS}));
+            }
+            Some(json!({"id":resource, "title":title, "text":body.chars().take(2000).collect::<String>()}))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn resources() -> Vec<String> {
+        vec![
+            format!("cloud:{DEMO_CLOUD}"),
+            format!("site:{DEMO_SITE}"),
+            "jira:KAN-7".into(),
+            "confluence:294916/425985".into(),
+        ]
+    }
+
+    #[test]
+    fn the_snapshot_projects_only_status_and_the_approved_instructions() {
+        let snapshot: Value = serde_json::from_str(include_str!("../../../hexdb_tests/fixtures/mcp/atlassian-demo.json")).unwrap();
+        let issue = snapshot["jira"].as_array().unwrap().iter().find(|x| x["key"] == DEMO_ISSUE).unwrap();
+        let jira =
+            json!({"key":issue["key"], "id":issue["id"], "fields":{"summary":issue["summary"],"status":{"name":issue["status"]},"description":"PRIVATE"}});
+        let page = snapshot["pages"].as_array().unwrap().iter().find(|x| x["id"] == DEMO_PAGE).unwrap();
+        let mut page = json!({"id":page["id"],"title":page["title"],"body":page["body"],"status":"current","spaceId":DEMO_SPACE});
+        let r = resources();
+        assert!(demo_scope(&r));
+        assert_eq!(project(ISSUE, DEMO_ISSUE, &r, &jira), Some(json!({"status":"To Do"})));
+        assert_eq!(project(PAGE, DEMO_PAGE, &r, &page), Some(json!({"steps":STEPS})));
+        for pair in snapshot["pairs"].as_array().unwrap().iter().skip(1) {
+            assert!(!ids(ISSUE, &r).contains(&pair["issue"].as_str().unwrap()));
+            assert!(!ids(PAGE, &r).contains(&pair["page"].as_str().unwrap()));
+        }
+        for field in ["id", "status", "spaceId", "title", "type", "cloudId", "siteUrl"] {
+            let mut changed = page.clone();
+            changed[field] = json!("other");
+            assert!(project(PAGE, DEMO_PAGE, &r, &changed).is_none());
+        }
+        for bad in [
+            "<span hidden>text</span>",
+            " [link](https://example.org)",
+            "\n3. Another action",
+            "{{macro}}",
+            "\u{200b}",
+        ] {
+            page["body"] = json!(format!("1. {}\n2. {}{bad}", STEPS[0], STEPS[1]));
+            assert!(project(PAGE, DEMO_PAGE, &r, &page).is_none());
+        }
+        assert!(approved_steps(
+            "1) Check the  confirmation queue depth\r\n\n2) Verify the payment processor status"
+        ));
+        let mut wrong = r.clone();
+        wrong[0] = "cloud:11111111-1111-1111-1111-111111111111".into();
+        assert!(scope(&wrong).is_none());
+    }
+}

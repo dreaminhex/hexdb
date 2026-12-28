@@ -25,6 +25,8 @@ const SESSION: &str = "mock-session-1";
 pub enum McpReply {
     /// The tool's result, as JSON.
     Json(Value),
+    /// A successful but slow lookup, to exercise isolation from storage and role changes.
+    SlowJson(Duration, Value),
     /// The same as an event stream, after a progress notification.
     Sse(Value),
     /// A raw HTTP answer: status line, extra headers (each ending in \r\n), body.
@@ -137,7 +139,7 @@ impl SimulatedMcp {
 
     /// How many tokens were asked for.
     pub fn token_requests(&self) -> usize {
-        self.received().iter().filter(|r| r.path.ends_with("/token")).count()
+        self.received().iter().filter(|r| r.path.ends_with("/token") || r.path == "/delegate").count()
     }
 
     /// Answer the next `tools/call` like this (a plain result when nothing is queued).
@@ -189,13 +191,57 @@ impl State {
         let mut body = vec![0; headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)];
         reader.read_exact(&mut body)?;
         // A form is kept as a string.
-        let body = serde_json::from_slice(&body).unwrap_or_else(|_| if body.is_empty() { Value::Null } else { json!(String::from_utf8_lossy(&body)) });
-        let request = McpRequest { http_method, path, headers, body };
+        let body = serde_json::from_slice(&body).unwrap_or_else(|_| {
+            if body.is_empty() {
+                Value::Null
+            } else {
+                json!(String::from_utf8_lossy(&body))
+            }
+        });
+        let request = McpRequest {
+            http_method,
+            path,
+            headers,
+            body,
+        };
         self.received.lock().unwrap().push(request.clone());
         let mut out = reader.into_inner();
         let always = self.always.lock().unwrap().clone();
         if let Some(reply) = always {
             return self.reply(&mut out, &request, reply);
+        }
+        // Isolated OAuth metadata and grant server. No real identity is involved.
+        let origin = format!("http://{}", request.headers.get("host").map_or("", String::as_str));
+        if let Some(path) = request.path.strip_prefix("/.well-known/oauth-protected-resource") {
+            return json_reply(
+                &mut out,
+                &json!({"resource":format!("{origin}{path}"),"authorization_servers":[origin]}).to_string(),
+            );
+        }
+        if request.path == "/.well-known/oauth-authorization-server" {
+            return json_reply(
+                &mut out,
+                &json!({"issuer":origin,"authorization_endpoint":format!("{origin}/authorize"),
+                "token_endpoint":format!("{origin}/delegate"),"code_challenge_methods_supported":["S256"]})
+                .to_string(),
+            );
+        }
+        if request.path == "/delegate" && request.http_method == "POST" {
+            let form = request.body.as_str().unwrap_or_default();
+            let mut access = self.access.lock().unwrap();
+            let refresh = form.contains("grant_type=refresh_token") && form.contains("refresh_token=SECRETMARK-refresh");
+            let initial = form.contains("grant_type=authorization_code") && form.contains("code_verifier=") && form.contains("code=SECRETMARK-code");
+            if !(initial || refresh) || !form.contains("client_id=test-app") || !form.contains("client_secret=SECRETMARK-app") || !form.contains("resource=") {
+                return http(&mut out, "400 Bad Request", "", "SECRETMARK");
+            }
+            access.issued += 1;
+            access.token = Some(format!("SECRETMARK-access-{}", access.issued));
+            return json_reply(
+                &mut out,
+                &json!({"access_token":access.token,"token_type":"Bearer",
+                "expires_in":if refresh {3600} else {10},"refresh_token":"SECRETMARK-refresh","scope":"read"})
+                .to_string(),
+            );
         }
         if request.http_method != "POST" {
             return http(&mut out, "405 Method Not Allowed", "", "");
@@ -207,7 +253,12 @@ impl State {
         if expected.is_some_and(|expected| request.headers.get("authorization") != Some(&expected)) {
             // Quotes what it was sent, as a careless server might.
             let sent = request.headers.get("authorization").cloned().unwrap_or_default();
-            return http(&mut out, "401 Unauthorized", "www-authenticate: Bearer\r\ncontent-type: text/plain\r\n", &format!("refused {sent}"));
+            return http(
+                &mut out,
+                "401 Unauthorized",
+                "www-authenticate: Bearer\r\ncontent-type: text/plain\r\n",
+                &format!("refused {sent}"),
+            );
         }
         self.answer(&mut out, &request)
     }
@@ -215,14 +266,24 @@ impl State {
     fn issue_token(&self, out: &mut TcpStream, request: &McpRequest) -> Result<()> {
         let mut access = self.access.lock().unwrap();
         let form = request.body.as_str().unwrap_or_default();
-        let Some((id, secret, expires_in)) = access.account.clone() else { return http(out, "404 Not Found", "", "") };
+        let Some((id, secret, expires_in)) = access.account.clone() else {
+            return http(out, "404 Not Found", "", "");
+        };
         if form != format!("grant_type=client_credentials&client_id={id}&client_secret={secret}") {
-            return http(out, "401 Unauthorized", "content-type: application/json\r\n", &json!({ "error": "invalid_client", "error_description": form }).to_string());
+            return http(
+                out,
+                "401 Unauthorized",
+                "content-type: application/json\r\n",
+                &json!({ "error": "invalid_client", "error_description": form }).to_string(),
+            );
         }
         access.issued += 1;
         let token = format!("access-token-{}", access.issued);
         access.token = Some(token.clone());
-        json_reply(out, &json!({ "access_token": token, "token_type": "Bearer", "expires_in": expires_in }).to_string())
+        json_reply(
+            out,
+            &json!({ "access_token": token, "token_type": "Bearer", "expires_in": expires_in }).to_string(),
+        )
     }
 
     fn answer(&self, out: &mut TcpStream, request: &McpRequest) -> Result<()> {
@@ -232,10 +293,20 @@ impl State {
             let in_session = request.headers.get("mcp-session-id").map(String::as_str) == Some(SESSION);
             if request.method() == "initialize" {
                 let result = json!({ "protocolVersion": self.version, "capabilities": { "tools": {} }, "serverInfo": { "name": "mock", "version": "1" }, "instructions": "SERVER-SAID-THIS" });
-                return http(out, "200 OK", &format!("content-type: application/json\r\nmcp-session-id: {SESSION}\r\n"), &rpc(id, result));
+                return http(
+                    out,
+                    "200 OK",
+                    &format!("content-type: application/json\r\nmcp-session-id: {SESSION}\r\n"),
+                    &rpc(id, result),
+                );
             }
             if !in_session {
-                return http(out, "400 Bad Request", "content-type: text/plain\r\n", "Bad Request: no valid session ID provided");
+                return http(
+                    out,
+                    "400 Bad Request",
+                    "content-type: text/plain\r\n",
+                    "Bad Request: no valid session ID provided",
+                );
             }
         }
         match request.method() {
@@ -249,7 +320,11 @@ impl State {
             }
             method if method.starts_with("notifications/") => http(out, "202 Accepted", "", ""),
             "tools/list" => {
-                let start = request.body["params"]["cursor"].as_str().and_then(|c| c.strip_prefix("page-")).and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+                let start = request.body["params"]["cursor"]
+                    .as_str()
+                    .and_then(|c| c.strip_prefix("page-"))
+                    .and_then(|c| c.parse::<usize>().ok())
+                    .unwrap_or(0);
                 let end = (start + self.page_size).min(self.tools.len());
                 let mut result = json!({ "resultType": "complete", "tools": self.tools[start..end], "ttlMs": 0, "cacheScope": "private" });
                 if end < self.tools.len() {
@@ -261,15 +336,29 @@ impl State {
                 let reply = self.script.lock().unwrap().pop_front().unwrap_or_else(|| McpReply::Json(text_result("ok")));
                 self.reply(out, request, reply)
             }
-            _ => http(out, "404 Not Found", "content-type: application/json\r\n", &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Method not found" } }).to_string()),
+            _ => http(
+                out,
+                "404 Not Found",
+                "content-type: application/json\r\n",
+                &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Method not found" } }).to_string(),
+            ),
         }
     }
 
     fn reply(&self, out: &mut TcpStream, request: &McpRequest, reply: McpReply) -> Result<()> {
         let id = &request.body["id"];
-        let progress = |message: &str| format!("data: {}\n\n", json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": 1, "progress": 1, "message": message } }));
+        let progress = |message: &str| {
+            format!(
+                "data: {}\n\n",
+                json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": 1, "progress": 1, "message": message } })
+            )
+        };
         const STREAM: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
         match reply {
+            McpReply::SlowJson(delay, result) => {
+                thread::sleep(delay);
+                json_reply(out, &rpc(id, result))
+            }
             McpReply::Json(result) => json_reply(out, &rpc(id, result)),
             McpReply::Sse(result) => {
                 write!(out, "{STREAM}: keep-alive\n\n{}data: {}\n\n", progress("working"), rpc(id, result))?;
@@ -279,7 +368,11 @@ impl State {
             McpReply::Drop => Ok(()),
             McpReply::DropMidStream => {
                 // Declares more than it sends, so the end is a broken connection, not an end.
-                write!(out, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 100000\r\nconnection: close\r\n\r\nid: event-1\nretry: 1\n{}", progress("working"))?;
+                write!(
+                    out,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 100000\r\nconnection: close\r\n\r\nid: event-1\nretry: 1\n{}",
+                    progress("working")
+                )?;
                 Ok(())
             }
             McpReply::Stall(time) => {
@@ -308,6 +401,10 @@ fn json_reply(out: &mut TcpStream, body: &str) -> Result<()> {
 }
 
 fn http(out: &mut TcpStream, status: &str, headers: &str, body: &str) -> Result<()> {
-    write!(out, "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())?;
+    write!(
+        out,
+        "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
     Ok(())
 }

@@ -74,6 +74,7 @@ fn is_public(method: &Method, path: &str) -> bool {
         || ((path == "/.well-known/agent-card.json" || path == crate::a2a::JWKS_PATH) && method == Method::GET)
         // OAuth discovery (RFC 9728); 404 unless oauth.issuer is set.
         || ((path == PROTECTED_RESOURCE_PATH || path == MCP_RESOURCE_PATH) && method == Method::GET)
+        || (path == hexdb_core::mcp_client::oauth::CALLBACK && method == Method::GET)
         || (path == "/auth/login" && method == Method::POST)
         || (path == "/shutdown" && method == Method::POST)
         || is_lattice_route(method, path)
@@ -104,7 +105,7 @@ fn is_lattice_route(method: &Method, path: &str) -> bool {
         Method::GET => {
             matches!(rest, "snapshot" | "catalog" | "changes" | "control/hexes") || one_segment("snapshot/") || one_segment("slice-snapshot/") || one_segment("chunks/")
         }
-        Method::POST => matches!(rest, "revoke" | "audit" | "ai-usage" | "content" | "ai-tool" | "security-review" | "throttle" | "share-download" | "elect" | "vote" | "rehash-key" | "mfa-step" | "first-password" | "retire" | "control/retire" | "access" | "update-self" | "audit-archive" | "control/audit-archive" | "tx/prepare" | "tx/finish" | "tx/decision" | "tx/read" | "tx/match" | "tx/history" | "tx/index" | "tx/cut" | "tx/move"),
+        Method::POST => matches!(rest, "revoke" | "audit" | "ai-usage" | "content" | "ai-tool" | "mcp-read" | "security-review" | "throttle" | "share-download" | "elect" | "vote" | "rehash-key" | "mfa-step" | "first-password" | "retire" | "control/retire" | "access" | "update-self" | "audit-archive" | "control/audit-archive" | "tx/prepare" | "tx/finish" | "tx/decision" | "tx/read" | "tx/match" | "tx/history" | "tx/index" | "tx/cut" | "tx/move"),
         _ => false,
     }
 }
@@ -733,6 +734,7 @@ mod tests {
             (Method::POST, "/lattice/ai-usage"),
             (Method::POST, "/lattice/content"),
             (Method::POST, "/lattice/ai-tool"),
+            (Method::POST, "/lattice/mcp-read"),
             (Method::POST, "/lattice/retire"),
             (Method::POST, "/lattice/tx/prepare"),
             (Method::POST, "/lattice/tx/decision"),

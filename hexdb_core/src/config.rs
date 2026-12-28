@@ -295,9 +295,8 @@ pub struct IntegrationsConfig {
     /// HubSpot's API, for imports. Change it only for a relay or a test.
     #[serde(default = "default_hubspot_api")]
     pub hubspot_api: String,
-    /// Where the MCP providers in the catalog are reached instead of their own addresses:
-    /// `<relay>/<provider>/mcp`, and `/token` for access tokens. For a relay or a test;
-    /// it receives the credentials. Empty: the providers themselves.
+    /// Debug-only loopback mock for offline MCP tests. Requires private_networks.
+    /// Leave empty for normal use. Release builds refuse this override.
     #[serde(default)]
     pub mcp_relay: String,
 }

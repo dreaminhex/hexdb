@@ -13,6 +13,11 @@
 // (their permissions, row filters and field masks, as they stand there), and
 // answers with the result. The Oracle cuts results to size as before.
 //
+// Reading from an external MCP server is the exception: only partition zero's Overseer
+// opens those credentials and makes those calls. The question goes there with the
+// request (`POST /lattice/mcp-read`), so that hex can check the arguments against it, and
+// only the operation's own fields come back.
+//
 // Without a live Oracle every hex answers AI questions itself, as before: an
 // Oracle takes load off the lattice, and AI doesn't stop when it does.
 
@@ -23,6 +28,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use hexdb_core::mcp_client::read::{McpEvidence, McpRead};
 use hexdb_core::{
     engine::HexDBEngine,
     network::discovery::{PeerHex, ROLE_ORACLE, ROLE_OVERSEER},
@@ -37,6 +43,66 @@ use tracing::warn;
 pub const TOOL_PATH: &str = "/lattice/ai-tool";
 /// Longest a tool may take on the hex that runs it.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The lattice route to external MCP servers.
+pub const MCP_PATH: &str = "/lattice/mcp-read";
+/// A read is bounded to 10 seconds on the Overseer; this leaves room to record it.
+const MCP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Read from an external MCP server for a question: here, or on the hex that may. Asked
+/// once: a read that gets no answer may have been made.
+pub async fn external_read(engine: &HexDBEngine, principal: &Principal, connection_id: &str, provider: &str, read: &McpRead) -> McpEvidence {
+    if engine.makes_mcp_calls() {
+        return read_for_question(engine, principal, connection_id, provider, read).await;
+    }
+    let body = json!({ "user_id": principal.user_id, "connection_id": connection_id, "provider": provider, "read": read });
+    match hexdb_core::replication::post_to_overseer_for(engine, MCP_PATH, &body, MCP_TIMEOUT).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| McpEvidence::failed(provider, &read.operation, "mcp_unavailable", "The Overseer's answer was unreadable.")),
+        Err(e) => {
+            warn!("⚠️ The Overseer couldn't make an MCP read: {:#}", e);
+            McpEvidence::failed(provider, &read.operation, "mcp_unavailable", "The hex that makes these calls can't be reached right now.")
+        }
+    }
+}
+
+/// The read itself, with refusals as evidence too: a question goes on without it.
+async fn read_for_question(engine: &HexDBEngine, principal: &Principal, connection_id: &str, provider: &str, read: &McpRead) -> McpEvidence {
+    if !engine.may_use_mcp_in_tess(principal) {
+        return McpEvidence::failed(provider, &read.operation, "mcp_not_allowed", "External connections aren't available to this user.");
+    }
+    engine.read_mcp(connection_id, read, principal, "ai.chat.mcp_read").await.unwrap_or_else(|e| {
+        let (code, message) = match e.downcast_ref::<hexdb_core::EngineError>() {
+            Some(_) => ("mcp_not_allowed", "The connection isn't available to this user, or is off."),
+            None => {
+                warn!("⚠️ An MCP read failed: {:#}", e);
+                ("mcp_unavailable", "The read failed; see the server log.")
+            }
+        };
+        McpEvidence::failed(provider, &read.operation, code, message)
+    })
+}
+
+/// `POST /lattice/mcp-read`: an external read for the hex answering a question, as the user it names.
+pub async fn mcp_read(method: Method, uri: Uri, headers: HeaderMap, axum::extract::State(engine): Engine, body: Bytes) -> ApiResult {
+    crate::lattice::authorize(&engine, &headers, &method, &uri, &body)?;
+    if !engine.makes_mcp_calls() {
+        return Err(ApiError::new(StatusCode::MISDIRECTED_REQUEST, "not_overseer", "Only partition zero's Overseer makes MCP calls."));
+    }
+    #[derive(serde::Deserialize)]
+    struct Request {
+        user_id: String,
+        connection_id: String,
+        provider: String,
+        read: McpRead,
+    }
+    let request: Request = serde_json::from_slice(&body).map_err(|_| ApiError::invalid("Invalid MCP read."))?;
+    // The user as they stand on this hex: their current roles; refused if locked or gone.
+    let evidence = match hexdb_core::users::principal_for(&engine, &request.user_id, "oracle").await {
+        Ok(principal) => read_for_question(&engine, &principal, &request.connection_id, &request.provider, &request.read).await,
+        Err(_) => McpEvidence::failed(&request.provider, &request.read.operation, "mcp_not_allowed", "The user is locked or gone."),
+    };
+    Ok(Json(evidence).into_response())
+}
 
 /// True for the requests an Oracle answers: AI questions.
 pub fn is_ai_question(method: &Method, path: &str) -> bool {

@@ -301,8 +301,12 @@ pub struct HexDBEngine {
     pub(crate) users_lock: Mutex<()>,
     /// Serializes integration configuration changes and their reference checks.
     pub(crate) integrations_lock: Mutex<()>,
-    /// Service accounts' access tokens for MCP servers, in memory only.
+    /// In-flight consent, execution limits and service access tokens for this Overseer term.
+    pub(crate) mcp_sign_ins: crate::mcp_client::oauth::SignIns,
+    pub(crate) mcp_outbound: crate::mcp_client::outbound::Outbound,
     pub(crate) mcp_tokens: crate::mcp_client::store::AccessTokens,
+    /// When each MCP connection was last called, for its limit per minute.
+    pub(crate) mcp_recent: Mutex<crate::mcp_client::read::RecentCalls>,
     /// Integration delivery (see `crate::integrations`): what commits capture, the worker's
     /// wake-ups and schedule, the adapters, and sends under way.
     pub(crate) integration_capture: std::sync::RwLock<Arc<crate::integrations::CaptureIndex>>,
@@ -674,7 +678,10 @@ impl HexDBEngine {
             inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
             users_lock: Mutex::new(()),
             integrations_lock: Mutex::new(()),
+            mcp_sign_ins: Default::default(),
+            mcp_outbound: Default::default(),
             mcp_tokens: Default::default(),
+            mcp_recent: Default::default(),
             integration_capture: Default::default(),
             integration_refresh_pending: Default::default(),
             integration_missed: AtomicU64::new(0),
@@ -869,6 +876,9 @@ impl HexDBEngine {
         let previous = std::mem::replace(&mut *self.role.write().unwrap(), role.to_string());
         // A hex that (re)gains leadership reloads queue state another Overseer may have changed.
         if previous != role {
+            self.mcp_outbound.stop();
+            self.mcp_sign_ins.clear();
+            self.mcp_tokens.clear();
             self.queues.reset();
         }
     }

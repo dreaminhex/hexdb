@@ -1,4 +1,4 @@
-# External MCP connections for Ask (3.3)
+# External MCP connections for Tess (3.3)
 
 Status: approved 2026-12-28. The transport and credential storage are built; see [Progress](#progress). The maintainer's decisions are at the end.
 
@@ -6,20 +6,20 @@ This note takes the 3.3.0 handoff spec ("External MCP connections and Playground
 
 ## What it does
 
-A user asks a question in Ask and picks one external connection, such as Jira. The model can look things up in the lattice, as now, and can also make a few approved reads from that provider as that user. The answer lists local records and external sources separately, and says so when an external source couldn't be read.
+A user asks a question in Tess and picks one external connection, such as Jira. The model can look things up in the lattice, as now, and can also make a few approved reads from that provider as that user. The answer lists local records and external sources separately, and says so when an external source couldn't be read.
 
 It is read-only and off by default. Remote tools are never offered through HexDB's own `/mcp` or A2A. Nothing on the storage path (startup, writes, WAL, replication, backups, health probes) makes an external call.
 
 ## The shape of it
 
 ```text
-browser -> any hex -> Ask coordinator (the Oracle if one is live, otherwise the Overseer)
+browser -> any hex -> Tess coordinator (the Oracle if one is live, otherwise the Overseer)
                           |-- local lookup  -> as now (on an Oracle: POST /lattice/ai-tool, replicas first)
                           `-- remote lookup -> the Overseer, once
                                                  policy -> credential -> pinned HTTPS -> projection
 ```
 
-**Every remote call runs on the Overseer** (partition zero's, on a split lattice). Ask already runs there when there's no Oracle. When there is one, the Oracle sends the request over a new signed route, `POST /lattice/mcp-call`, with the user, connection, operation and arguments. This has three benefits:
+**Every remote call runs on the Overseer** (partition zero's, on a split lattice). Tess already runs there when there's no Oracle. When there is one, the Oracle sends the request over a new signed route, `POST /lattice/mcp-read`, with the user, connection, operation and arguments. This has three benefits:
 
 - The Overseer is the only hex that can write, and refreshing an OAuth token is a write: most providers replace the refresh token each time. One place to refresh means two hexes never race and invalidate the user's grant.
 - Rate limits, daily caps and the kill switch have one place to count and check.
@@ -37,7 +37,7 @@ The Overseer loads the user's current roles for every call and trusts nothing el
 | Transport | `hexdb_core/src/mcp_client/transport.rs` | Tested against a simulated server over real HTTP (`hexdb_tests/src/mcp_mock.rs`), so it needs no trait to be replaced by. |
 | Outbound OAuth | `hexdb_core/src/mcp_client/oauth.rs` | New. `oauth.rs` today only validates inbound tokens. |
 | Destination checks | `hexdb_core/src/egress.rs` | Exists: public addresses only, pinned DNS, no redirects, no userinfo. Used for metadata, token and tool requests alike. |
-| Ask | `hexdb_api/src/agent.rs` | Remote operations are added inside the chat, not to `tools()`. |
+| Tess | `hexdb_api/src/agent.rs` | Remote operations are added inside the chat, not to `tools()`. |
 | Signed route from the Oracle | `hexdb_api/src/oracle.rs` | Next to `/lattice/ai-tool`. |
 | Admin routes | `hexdb_api/src/routes.rs` | `/integrations/mcp/...`, beside the existing integration routes. |
 | Admin UI | `hexdb_admin/src/pages/integrations.tsx` | An "MCP Servers" tab. |
@@ -64,19 +64,21 @@ OAuth stays ours, because token storage, destination checks and refresh are tied
 
 ## What is stored
 
-Two new system tessellations. The Slack and HubSpot connection record isn't reused: it holds one shared credential and a background user, while this needs a credential per person.
+The runtime uses three system tessellations. Native Slack and HubSpot records retain their existing format.
 
 **`_integrations_mcp_connections`**, one per connection: id, provider, label, endpoint, resource scope (for example one Jira site and its allowed projects), roles that may use it, approved operations with their schema fingerprints, enabled, revision, daily cap, last test time and result.
 
 **`_integrations_mcp_grants`**, one per connection and user: the sealed credential, granted scopes, expiry, credential version and state (`connected` or `reconnect_needed`). A shared credential is a grant marked as shared, which only an administrator can create. Credentials are sealed with the lattice keys, as integration credentials are now, and bound to their connection and user so a sealed value can't be moved to another record.
 
-**One way to configure it.** Every provider's credential, Atlassian's service account included, is entered in the admin UI or the management API and stored sealed here. There are no `HEXDB_MCP_*` environment variables, on the playground or anywhere else: this replaces the settings in section 9.1 of the spec. The site, cloud ID, issue and page of the Atlassian demo are that connection's resource scope, never defaults in the binary.
+**`_integrations_mcp_usage`** holds the UTC day and call count for each connection. This counter survives a failover. The 30-call rolling minute window is local to the active Overseer and restarts on promotion.
+
+**One way to configure it.** Every provider's credential, Atlassian's service account included, is entered in the admin UI or the management API and stored sealed here. There are no `HEXDB_MCP_*` environment variables, on the playground or anywhere else: this replaces the settings in section 9.1 of the spec. Administrators configure the Atlassian demo scope explicitly. Demo mode also checks it against the fixed public allowlist in the runtime.
 
 **Kinds of credential.** None (Microsoft Learn), a bearer token (GitHub), client credentials (an Atlassian service account: ID and secret, exchanged for a short-lived token kept in the Overseer's memory only), and OAuth sign-in. A client-credentials grant is always shared: everyone the connection allows sees whatever that account can see. The admin UI says so, and customer connections default to each user's own sign-in.
 
 **Rotation and audit.** Replacing a credential raises its version, which drops cached tokens. Creating, replacing, revoking and using a credential are audited: who, which connection, which version, never the value.
 
-**No way to read one back.** Plaintext isn't returned by any query, export, log, script, plugin or diagnostic endpoint. Both tessellations are system tessellations, and the stored values are ciphertext wherever a document can be seen.
+**No way to read one back.** Plaintext isn't returned by any query, export, log, script, plugin or diagnostic endpoint. Grant records contain ciphertext wherever a document can be seen.
 
 A sign-in in progress (state, PKCE verifier) lives in the Overseer's memory for 10 minutes. If the Overseer changes in that time, the user starts again.
 
@@ -117,7 +119,7 @@ Provider descriptions and results are data, never instructions. HexDB writes the
   "sources": [
     {"kind": "local", "tessellation": "incidents", "ok": true},
     {"kind": "external", "provider": "atlassian", "operation": "jira.issue", "resource": "PAY-1042",
-     "url": null, "retrieved_at": null, "ok": false, "code": "mcp_reauthorization_required"}
+     "links": [], "retrieved_at": null, "ok": false, "code": "mcp_reauthorization_required"}
   ]
 }
 ```
@@ -132,16 +134,16 @@ The picker says that what is read goes to the lattice's AI provider, and names i
 
 The spec's limits stand (3 calls, 3 s to connect, 10 s in all, 1 MiB per response, 200 tools), with two corrections:
 
-- **Evidence size.** The spec allows 32 KiB per question. With today's defaults (20,000 tokens and 6 lookups a question) Ask gives each lookup about 5.7 KB, so three remote ones get about 17 KB. The smaller limit applies. Remote calls count toward the 6.
-- **Disconnects.** The spec cancels when the client goes away. Ask deliberately finishes, so that its tokens are counted. That stays; the 10-second limit bounds the remote part.
+- **Evidence size.** The spec allows 32 KiB per question. With today's defaults (20,000 tokens and 6 lookups a question) Tess gives each lookup about 5.7 KB, so three remote ones get about 17 KB. The smaller limit applies. Remote calls count toward the 6.
+- **Disconnects.** A closed stream cancels the wait on a provider. Tess still accounts for the model tokens it spent. The remote budget remains ten seconds.
 
 ## OAuth
 
 Authorization code with PKCE S256, one-time state, exact callback, and the checks MCP now requires of clients: the `resource` parameter and the issuer (`iss`).
 
-- **Client identity.** Dynamic registration is deprecated in the current MCP revision. The order is: a client ID the administrator registered with the vendor; then a client metadata document served by the lattice, if the vendor accepts one and can reach the lattice; then dynamic registration, for vendors that still need it.
+- **Client identity.** This implementation requires a client ID registered with the vendor by an administrator. Automatic registration and client metadata documents are outside the current implementation.
 - **Callback address.** It's built from the lattice's configured public address (`email.link_url`), never from the request's host. Without one, sign-in is refused with that reason. Bearer tokens and anonymous access still work.
-- **Finishing sign-in.** The spec has the callback complete the exchange. A browser redirect carries no HexDB session, so an attacker could finish their own sign-in in someone else's browser. Instead the callback opens the admin UI, which posts the code and state with the user's session, and the Overseer checks it's the user who started. The access log must drop the callback's query string.
+- **Finishing sign-in.** The static callback page returns the response to its same-origin opener. The initiating session must POST the code, issuer and state to the Overseer. The access log records the path without the query.
 
 ## Who can read what
 
@@ -173,23 +175,23 @@ Regression tests, in stage 3: on an Oracle, opening an MCP credential fails; a q
 
 The spec puts `POST /playground/mcp/demo` in HexDB. It stays in the website instead, whose server functions already stand between visitors and the playground:
 
-- **HexDB** gets one general route, `POST /integrations/mcp/connections/{id}/read`: run one approved operation without a model, through the same policy and client as Ask. Administrators use it as the explicit read test. The website's server calls it for live demos.
+- **HexDB** gets one general route, `POST /integrations/mcp/connections/{id}/read`: run one approved operation without a model, through the same policy and client as Tess. Administrators use it as the explicit read test. The website's server calls it for live demos.
 - **The website** owns the scenario IDs, fixtures, comparison code, badges, 5-minute cache and per-visitor limit. A visitor sends only a scenario ID.
 - **The shared cap** on provider calls (per minute and per day) is the connection's own, counted on the Overseer. A failover resets the per-minute count; the daily count is stored.
 
 So no demo code ships to self-hosted users, and simulated scenarios can't call a vendor because they never leave the website. The playground's visitor role isn't given any connection.
 
-The website's functions share no memory, so the limit per visitor is approximate. The cap on provider calls is exact, because the Overseer counts it.
+The website's functions share no memory, so the limit per visitor is approximate. The Overseer enforces the daily allowance for each connection. Use one connection per demo provider.
 
 All eight demos start simulated. The spec's limits on what a live one may read stay: the Atlassian scenario reads KAN-7 and page 425985 and nothing else, returns the issue's status and the two approved steps, and fails closed if the page differs.
 
 ## Providers: what was checked
 
-Vendor documentation read on 2026-12-28. No live call has been made.
+Vendor documentation reviewed on 2026-12-28. See [the runtime contract](mcp-runtime-contract.md) for test results and remaining checks.
 
 | Provider | Sign-in | State |
 | --- | --- | --- |
-| Microsoft Learn | none | Best first target. No published rate limit found. |
+| Microsoft Learn | none | Anonymous live search returned three official links on 2026-12-28. |
 | GitHub | read-only personal token | Whether it needs a Copilot subscription wasn't found. |
 | Atlassian | Client credentials for a service account (v2 endpoint only), OAuth, or an API token if the organization's administrator allows it | `getJiraIssue` and `getConfluenceContent` are documented; their parameters aren't. **Cost to check before going live:** one page lists single lookups as free, another says MCP calls use credits, and pay-as-you-go is on by default. The read-only service account exists (2026-12-28), with the four scopes the spec names. |
 | Linear | OAuth or API key; has a read-only endpoint | Documents an older protocol revision. |
@@ -205,20 +207,20 @@ All eight presets ship. Five of them (Stripe, Notion, Sentry, Supabase, Linear) 
 Each stage is reviewable alone, and none starts until the one before it passes.
 
 1. **Transport.** A mock MCP server, the transport and the library check above. *Done when* the offline tests cover both protocol families, pagination, JSON and SSE, oversized and malformed replies, 429, timeouts, and a dropped connection that isn't replayed.
-2. **Policy and Ask, with Microsoft Learn.** Connections, roles, approval and fingerprints, arguments, projection, audit, the Oracle route, switches and the read route. *Done when* a real question combines a local record with a Learn result, with and without an Oracle; a restricted user gets neither; and an outage gives `complete: false`.
+2. **Policy and Tess, with Microsoft Learn.** Connections, roles, approval and fingerprints, arguments, projection, audit, the Oracle route, switches and the read route. *Done when* a real question combines a local record with a Learn result, with and without an Oracle; a restricted user gets neither; and an outage gives `complete: false`.
 3. **Stored credentials: GitHub by token, Atlassian by client credentials.** Per-user and shared grants, sealing, rotation, restore, failover and the Oracle tests. *Done when* GitHub works with no provider-specific code outside its manifest, Atlassian's section 9 contract passes offline against the snapshot, and removing access on either side denies the next call.
 4. **OAuth sign-in, and the other five presets.** *Done when* two people with different rights at a provider and in HexDB each get only their own results.
 5. **Admin UI and Custom servers.** Custom starts with no approved operations. The UI can be built against the fixtures in parallel with stages 2 to 4.
 6. **Playground demos and release.** Live only for providers that passed. Before the release: an upgrade from 3.2 with the network blocked, and throughput, latency and idle memory against 3.2 with the feature off.
 
-3.2.6 changes how hexes connect to each other and isn't on `main` yet. This branch merges it before stage 2, which adds a route between hexes.
+The runtime branch includes the 3.2.6 changes to peer connections from `main`.
 
 Not in 3.3: remote writes, more than one connection per question, scheduled imports over MCP, stdio servers, keys per hex role. MCP servers on private networks aren't supported either; `integrations.private_networks`, off by default, applies to this client too, for a relay or a test.
 
 ## Progress
 
 - **Stage 1, 2026-12-28: done.** `hexdb_core/src/mcp_client/transport.rs`, tested by `hexdb_tests/tests/mcp_client.rs` against `hexdb_tests/src/mcp_mock.rs`. Nothing calls it yet, so the server behaves as before. No live server has been called. The Atlassian snapshot from the spec is in `hexdb_tests/fixtures/mcp/`; the shape of the answers around it is ours until a real one has been seen.
-- **Stage 3's credential storage, 2026-12-28: done, ahead of stage 2** at the maintainer's request. `hexdb_core/src/mcp_client/store.rs` (connections, sealed credentials, the one place they're opened) and `token.rs` (a service account's access tokens), with the management API under `/integrations/mcp` and `integrations.mcp.enabled`, off by default. Tested by `hexdb_tests/tests/mcp_connections.rs`, which includes an Oracle: asked to use a credential, it hands the request to the Overseer, and the provider sees that one call. Providers so far: Microsoft Learn, GitHub, Atlassian, Custom. No live provider has been called, and no approved operations exist yet, so Ask can't use a connection.
+- **Stage 3's credential storage, 2026-12-28: done, ahead of stage 2** at the maintainer's request. `hexdb_core/src/mcp_client/store.rs` (connections, sealed credentials, the one place they're opened) and `token.rs` (a service account's access tokens), with the management API under `/integrations/mcp` and `integrations.mcp.enabled`, off by default. Tested by `hexdb_tests/tests/mcp_connections.rs`, which includes an Oracle: asked to use a credential, it hands the request to the Overseer, and the provider sees that one call. Providers so far: Microsoft Learn, GitHub, Atlassian, Custom. No live provider has been called, and no approved operations exist yet, so Tess can't use a connection.
 
 ## Decisions (maintainer, 2026-12-28)
 

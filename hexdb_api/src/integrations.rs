@@ -8,6 +8,7 @@ use axum::{
 use hexdb_core::integrations::{
     DeliveryIntent, ImportJob, IntegrationConnection, NotificationRule, RestoredWork,
 };
+use hexdb_core::mcp_client::read::McpRead;
 use hexdb_core::mcp_client::store::{McpConnectionChange, NewMcpConnection, NewMcpCredential, PROVIDERS};
 use serde_json::json;
 use serde::Deserialize;
@@ -15,6 +16,37 @@ use ulid::Ulid;
 
 fn require_manage(principal: &hexdb_core::Principal) -> Result<(), ApiError> {
     principal.require_action(hexdb_core::Action::Integrations).map_err(Into::into)
+}
+
+pub async fn mcp_start(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    let mut response = Json(engine.start_mcp_sign_in(&id, &principal).await?).into_response();
+    response.headers_mut().insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+pub async fn mcp_finish(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth, body: Result<Json<hexdb_core::mcp_client::oauth::Finish>, JsonRejection>) -> ApiResult {
+    Ok(Json(engine.finish_mcp_sign_in(&id, &principal, input(body)?).await?).into_response())
+}
+
+/// Pass a short-lived code back to the initiating Admin tab. The exchange
+/// requires an authenticated POST from that same principal.
+pub async fn mcp_callback() -> impl IntoResponse {
+    ([
+        ("cache-control","no-store"),
+        ("referrer-policy","no-referrer"),
+        ("content-security-policy","default-src 'none'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"),
+    ], axum::response::Html(r#"<!doctype html><meta charset="utf-8"><title>HexDB sign-in</title>
+<p>Return to the HexDB tab to finish signing in.</p>
+<script>
+const params = new URLSearchParams(location.search);
+history.replaceState(null, "", location.pathname);
+if (window.opener) {
+  const result = {type:"hexdb-mcp-oauth"};
+  for (const key of ["code","state","iss"]) if (params.getAll(key).length === 1) result[key] = params.get(key);
+  window.opener.postMessage(result, location.origin);
+  window.close();
+}
+</script>"#))
 }
 
 fn input<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
@@ -302,7 +334,15 @@ pub async fn reconcile_delivery(Path(partition): Path<u32>, State(engine): Engin
 /// The servers HexDB knows, and how each signs in.
 pub async fn mcp_providers(State(_): Engine, Auth(principal): Auth) -> ApiResult {
     require_manage(&principal)?;
-    Ok(Json(json!({"providers": PROVIDERS})).into_response())
+    let providers: Vec<_> = PROVIDERS.iter().map(|preset| {
+        let mut manifest = json!(preset);
+        manifest["version"] = json!(1);
+        manifest["allowed_hosts"] = json!([reqwest::Url::parse(preset.endpoint).ok().and_then(|u| u.host_str().map(str::to_owned))]);
+        manifest["operations"] = json!(hexdb_core::mcp_client::operations::for_provider(preset.id)
+            .map(|op| json!({"id":op.id, "title":op.title, "tool":op.tool})).collect::<Vec<_>>());
+        manifest
+    }).collect();
+    Ok(Json(json!({"providers":providers})).into_response())
 }
 
 pub async fn mcp_connections(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
@@ -345,6 +385,21 @@ pub struct WhichCredential {
 pub async fn delete_mcp_credential(Path(id): Path<String>, Query(which): Query<WhichCredential>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     engine.delete_mcp_credential(&id, which.shared, &principal).await?;
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+}
+
+/// The provider's operations HexDB has, and whether the server's tools match (administrators).
+pub async fn discover_mcp(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    Ok(Json(engine.discover_mcp(&id, &principal).await?).into_response())
+}
+
+/// Run one approved operation, without a model. The caller's own words are the question.
+pub async fn read_mcp(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth, body: Result<Json<McpRead>, JsonRejection>) -> ApiResult {
+    require_manage(&principal)?;
+    let mut read = input(body)?;
+    if read.question.is_empty() {
+        read.question = read.input["query"].as_str().unwrap_or_default().to_string();
+    }
+    Ok(Json(engine.read_mcp(&id, &read, &principal, "integration.mcp.read").await?).into_response())
 }
 
 /// Reach the server with the stored credential and count its tools; calls none of them.
