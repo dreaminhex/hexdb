@@ -229,7 +229,7 @@ impl Action {
             Action::Delete => "Move files to the trash and delete them from it.",
             Action::Restore => "Restore files from the trash and earlier versions of files.",
             Action::Ai => "Run prompts through the lattice's AI provider, within its token budget.",
-            Action::Chat => "Ask the AI chat about the data you can read, within the chat limits (it never sees more than you can).",
+            Action::Chat => "Use Tess to ask about the data you can read, within the chat limits.",
             Action::Share => "Make sharing links to files and folders you can read, for people without an account.",
             Action::Detokenize => "Read the real values behind vault tokens in the granted tessellations (audited).",
             Action::Integrations => "Manage integration connections, rules and import jobs.",
