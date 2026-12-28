@@ -22,7 +22,7 @@ To repeat with two locally built debug servers, run `target/debug/hexdb_bench mc
 
 ## Runtime handoff
 
-The [runtime contract](mcp-runtime-contract.md) covers connection scopes, sign-in, rotation, rollback, provider status and operator checks. The [release notes](../packaging/release-notes/v3.3.0.md) summarize the change. The version stays at the 3.2.6 baseline until release preparation.
+The [runtime contract](mcp-runtime-contract.md) covers connection scopes, sign-in, rotation, rollback, provider status and operator checks. The [release notes](../packaging/release-notes/v3.3.0.md) summarize the change. The pre-release measurements used the 3.2.6 version metadata before the 3.3.0 version bump.
 
 - `hexdb_core/src/mcp_client/` holds the upstream policies, transport, sealed grants and execution checks. The engine clears token and sign-in state when leadership changes.
 - `hexdb_api/src/` handles connection management, Tess, local-only A2A and signed Oracle coordination. `scripts/openapi.py` generates the REST API description.
