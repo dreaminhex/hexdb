@@ -649,6 +649,13 @@ admin_email = "admin@example.com"
         self.launch()
     }
 
+    /// Gracefully upgrade this isolated test server in place, preserving its data.
+    pub fn upgrade_to(&mut self, binary: PathBuf) -> Result<()> {
+        self.stop()?;
+        self.options.server_bin = Some(binary);
+        self.launch()
+    }
+
     /// Time from spawning the process until /health answered, for the last launch.
     pub fn last_startup(&self) -> Duration {
         self.last_startup

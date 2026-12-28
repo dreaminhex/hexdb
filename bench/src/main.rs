@@ -21,6 +21,7 @@
 
 mod compare;
 mod integrations;
+mod mcp;
 mod scenarios;
 
 use anyhow::{bail, Context, Result};
@@ -760,6 +761,9 @@ fn failover(report: &mut Report, interval: Option<u64>) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("mcp") {
+        return mcp::run(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("compare") {
         return compare::run(&args[1..]);
     }
