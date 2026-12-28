@@ -1611,6 +1611,66 @@ export interface ConnectionTest {
   recovery: string | null
 }
 
+export type McpAuth = "none" | "bearer" | "client_credentials"
+
+/** An external MCP server HexDB knows. */
+export interface McpProvider {
+  id: string
+  name: string
+  endpoint: string
+  auth: McpAuth[]
+  docs: string
+}
+
+/** A connection to an external MCP server. Its credentials are separate and never shown. */
+export interface McpConnection {
+  id: string
+  provider: string
+  label: string
+  endpoint: string
+  auth: McpAuth
+  roles: string[]
+  enabled: boolean
+  revision: number
+  created: number
+  updated: number
+  last_test: { at: number; ok: boolean; code: string | null } | null
+}
+
+export interface NewMcpConnection {
+  id: string
+  provider: string
+  label: string
+  endpoint?: string
+  auth: McpAuth
+  roles: string[]
+}
+
+/** A stored credential, as far as anyone may see it. */
+export interface McpCredential {
+  shared: boolean
+  user_id: string | null
+  kind: McpAuth
+  version: number
+  state: "connected" | "reconnect_needed"
+  updated: number
+}
+
+/** A credential to store: sent once, never returned. */
+export interface NewMcpCredential {
+  kind: McpAuth
+  shared: boolean
+  token?: string
+  client_id?: string
+  client_secret?: string
+}
+
+export interface McpTest extends ConnectionTest {
+  protocol_version?: string
+  tools?: number
+  elapsed_ms: number
+}
+
 export interface ConnectionGrants {
   principal: { id: string; login: string } | null
   available: boolean
@@ -1637,6 +1697,16 @@ export const api = {
   deleteIntegrationConnection: (id: string) => request<void>("DELETE", `/integrations/connections/${enc(id)}`),
   testIntegrationConnection: (id: string) => request<ConnectionTest>("POST", `/integrations/connections/${enc(id)}/test`),
   integrationConnectionGrants: (id: string) => request<ConnectionGrants>("GET", `/integrations/connections/${enc(id)}/grants`),
+  mcpProviders: () => request<{ providers: McpProvider[] }>("GET", "/integrations/mcp/providers").then((r) => r.providers),
+  mcpConnections: () => request<{ connections: McpConnection[] }>("GET", "/integrations/mcp/connections").then((r) => r.connections),
+  createMcpConnection: (c: NewMcpConnection) => request<McpConnection>("POST", "/integrations/mcp/connections", c),
+  updateMcpConnection: (id: string, change: { revision: number; label?: string; endpoint?: string; roles?: string[]; enabled?: boolean }) =>
+    request<McpConnection>("PATCH", `/integrations/mcp/connections/${enc(id)}`, change),
+  deleteMcpConnection: (id: string) => request<void>("DELETE", `/integrations/mcp/connections/${enc(id)}`),
+  testMcpConnection: (id: string) => request<McpTest>("POST", `/integrations/mcp/connections/${enc(id)}/test`),
+  mcpCredentials: (id: string) => request<{ credentials: McpCredential[] }>("GET", `/integrations/mcp/connections/${enc(id)}/credential`).then((r) => r.credentials),
+  putMcpCredential: (id: string, credential: NewMcpCredential) => request<McpCredential>("PUT", `/integrations/mcp/connections/${enc(id)}/credential`, credential),
+  deleteMcpCredential: (id: string, shared: boolean) => request<void>("DELETE", `/integrations/mcp/connections/${enc(id)}/credential?shared=${shared}`),
   notificationRules: () => request<{ rules: NotificationRule[] }>("GET", "/integrations/rules").then((r) => r.rules),
   createNotificationRule: (r: NotificationRule) => request<NotificationRule>("POST", "/integrations/rules", r),
   updateNotificationRule: (r: NotificationRule) => request<NotificationRule>("PUT", `/integrations/rules/${enc(r.id)}`, r),

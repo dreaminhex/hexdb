@@ -1,0 +1,372 @@
+import { useState } from "react"
+import { IconKey, IconPlayerPause, IconPlayerPlay, IconPlugConnected, IconPlus, IconTrash } from "@tabler/icons-react"
+import { toast } from "@/lib/toast"
+
+import { ConfirmDialog } from "@/components/confirm-dialog"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { usePoll } from "@/hooks/use-poll"
+import { api, errorMessage, type McpAuth, type McpConnection, type McpProvider } from "@/lib/api"
+
+const CUSTOM: McpProvider = { id: "custom", name: "Custom server", endpoint: "", auth: ["none", "bearer"], docs: "" }
+
+const AUTH_LABELS: Record<McpAuth, string> = {
+  none: "No sign-in",
+  bearer: "Access token",
+  client_credentials: "OAuth service account",
+}
+
+const when = (ms: number) => new Date(ms).toLocaleString()
+
+function RolePicker({ value, onChange }: { value: string[]; onChange: (roles: string[]) => void }) {
+  const roles = usePoll(() => api.roles(), 0)
+  if (roles.error) return <p className="text-destructive text-sm">{errorMessage(roles.error)}</p>
+  return (
+    <div className="grid max-h-40 grid-cols-2 gap-2 overflow-y-auto rounded-md border p-3">
+      {(roles.data ?? [])
+        .filter((r) => r.name !== "admin")
+        .map((r) => (
+          <label key={r.name} className="flex items-center gap-2 text-sm">
+            <Checkbox checked={value.includes(r.name)} onCheckedChange={(on) => onChange(on === true ? [...value, r.name] : value.filter((v) => v !== r.name))} />
+            {r.name}
+          </label>
+        ))}
+    </div>
+  )
+}
+
+function ServerDialog({ existing, providers, onClose, onSaved }: { existing: McpConnection | null; providers: McpProvider[]; onClose: () => void; onSaved: () => void }) {
+  const choices = [...providers, CUSTOM]
+  const [providerId, setProviderId] = useState(existing?.provider ?? choices[0].id)
+  const provider = choices.find((p) => p.id === providerId) ?? CUSTOM
+  const [id, setId] = useState(existing?.id ?? "")
+  const [label, setLabel] = useState(existing?.label ?? "")
+  const [endpoint, setEndpoint] = useState(existing?.endpoint ?? "")
+  const [auth, setAuth] = useState<McpAuth>(existing?.auth ?? provider.auth[0])
+  const [roles, setRoles] = useState<string[]>(existing?.roles ?? [])
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const custom = providerId === CUSTOM.id
+  const moved = !!existing && custom && endpoint !== existing.endpoint
+
+  const save = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      if (existing) await api.updateMcpConnection(existing.id, { revision: existing.revision, label, roles, ...(moved ? { endpoint } : {}) })
+      else await api.createMcpConnection({ id, provider: providerId, label, auth, roles, ...(custom ? { endpoint } : {}) })
+      toast.success(existing ? "Saved." : "Added, and disabled until you enable it.")
+      onSaved()
+      onClose()
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle>{existing ? `Edit ${existing.label}` : "Add an MCP server"}</DialogTitle>
+          <DialogDescription>A new server starts disabled. Store its credential and test it before you enable it.</DialogDescription>
+        </DialogHeader>
+        <div className="grid gap-3">
+          <div className="grid grid-cols-2 gap-3">
+            <div className="grid gap-1.5">
+              <Label htmlFor="m-provider">Provider</Label>
+              <Select
+                value={providerId}
+                disabled={!!existing}
+                onValueChange={(v) => {
+                  setProviderId(v)
+                  setAuth((choices.find((p) => p.id === v) ?? CUSTOM).auth[0])
+                }}
+              >
+                <SelectTrigger id="m-provider">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {choices.map((p) => (
+                    <SelectItem key={p.id} value={p.id}>
+                      {p.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="m-auth">Sign-in</Label>
+              <Select value={auth} disabled={!!existing || provider.auth.length === 1} onValueChange={(v) => setAuth(v as McpAuth)}>
+                <SelectTrigger id="m-auth">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {provider.auth.map((a) => (
+                    <SelectItem key={a} value={a}>
+                      {AUTH_LABELS[a]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="m-id">ID</Label>
+              <Input id="m-id" value={id} disabled={!!existing} onChange={(e) => setId(e.target.value)} placeholder="company-jira" />
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="m-label">Label</Label>
+              <Input id="m-label" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Jira and Confluence" />
+            </div>
+          </div>
+          <div className="grid gap-1.5">
+            <Label htmlFor="m-endpoint">Address</Label>
+            <Input id="m-endpoint" value={custom ? endpoint : provider.endpoint} disabled={!custom} onChange={(e) => setEndpoint(e.target.value)} placeholder="https://mcp.example.com/mcp" />
+            {moved && <p className="text-destructive text-xs">Changing the address disables the server and deletes its stored credentials.</p>}
+          </div>
+          <div className="grid gap-1.5">
+            <Label>Roles whose users may use it</Label>
+            <RolePicker value={roles} onChange={setRoles} />
+            <p className="text-muted-foreground text-xs">Administrators always may.</p>
+          </div>
+          {error && <p className="text-destructive text-sm">{error}</p>}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button disabled={busy || !label || (!existing && !id) || (custom && !endpoint)} onClick={() => void save()}>
+            {existing ? "Save" : "Add"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function CredentialDialog({ server, onClose }: { server: McpConnection; onClose: () => void }) {
+  const stored = usePoll(() => api.mcpCredentials(server.id), 0, [server.id])
+  const [token, setToken] = useState("")
+  const [clientId, setClientId] = useState("")
+  const [clientSecret, setClientSecret] = useState("")
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [removing, setRemoving] = useState(false)
+  const shared = stored.data?.find((c) => c.shared)
+  const personal = (stored.data ?? []).filter((c) => !c.shared).length
+  const account = server.auth === "client_credentials"
+
+  const save = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const saved = await api.putMcpCredential(server.id, { kind: server.auth, shared: true, ...(account ? { client_id: clientId, client_secret: clientSecret } : { token }) })
+      setToken("")
+      setClientId("")
+      setClientSecret("")
+      toast.success(`Credential stored (version ${saved.version}).`)
+      stored.refresh()
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Credential for {server.label}</DialogTitle>
+          <DialogDescription>
+            Encrypted when saved and never shown again. Everyone this server's roles allow uses it, so give it read-only access to no more than they may see.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3 text-sm">
+            {stored.error ? (
+              <span className="text-destructive">{errorMessage(stored.error)}</span>
+            ) : shared ? (
+              <>
+                <span>
+                  <Badge variant={shared.state === "connected" ? "secondary" : "destructive"}>{shared.state === "connected" ? "stored" : "enter again"}</Badge> version {shared.version}, {when(shared.updated)}
+                </span>
+                <Button size="sm" variant="ghost" onClick={() => setRemoving(true)}>
+                  <IconTrash /> Remove
+                </Button>
+              </>
+            ) : (
+              <span className="text-muted-foreground">{stored.data ? "No shared credential stored." : "Loading..."}</span>
+            )}
+          </div>
+          {shared?.state === "reconnect_needed" && <p className="text-destructive text-sm">This lattice was restored or cloned, so the stored credential isn't used. Enter it again.</p>}
+          {personal > 0 && <p className="text-muted-foreground text-xs">{personal} user(s) stored their own, which is used instead of this one for them.</p>}
+          {account ? (
+            <>
+              <div className="grid gap-1.5">
+                <Label htmlFor="k-id">Client ID</Label>
+                <Input id="k-id" type="password" autoComplete="off" value={clientId} onChange={(e) => setClientId(e.target.value.trim())} />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="k-secret">Client secret</Label>
+                <Input id="k-secret" type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value.trim())} />
+              </div>
+            </>
+          ) : (
+            <div className="grid gap-1.5">
+              <Label htmlFor="k-token">Access token</Label>
+              <Input id="k-token" type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value.trim())} />
+            </div>
+          )}
+          {error && <p className="text-destructive text-sm">{error}</p>}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            Close
+          </Button>
+          <Button disabled={busy || (account ? !clientId || !clientSecret : !token)} onClick={() => void save()}>
+            {shared ? "Replace" : "Store"}
+          </Button>
+        </DialogFooter>
+        <ConfirmDialog
+          open={removing}
+          onOpenChange={setRemoving}
+          title="Remove the shared credential?"
+          description="HexDB stops using it at once. The provider still accepts it until you revoke it there."
+          confirmLabel="Remove"
+          onConfirm={async () => {
+            await api.deleteMcpCredential(server.id, true)
+            stored.refresh()
+          }}
+        />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/** The Integrations page's MCP servers: which there are, who may use them, their credentials and tests. */
+export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: boolean }) {
+  const servers = usePoll(() => api.mcpConnections(), 0)
+  const providers = usePoll(() => api.mcpProviders(), 0)
+  const [editing, setEditing] = useState<McpConnection | null | undefined>(undefined)
+  const [credential, setCredential] = useState<McpConnection | null>(null)
+  const [deleting, setDeleting] = useState<McpConnection | null>(null)
+  const [testing, setTesting] = useState<string | null>(null)
+  const error = servers.error ?? providers.error
+
+  const test = async (s: McpConnection) => {
+    setTesting(s.id)
+    try {
+      const result = await api.testMcpConnection(s.id)
+      if (result.ok) toast.success(`${s.label} answered in ${result.elapsed_ms} ms, offering ${result.tools} tools.`)
+      else toast.error(`Test failed (${result.code}). ${result.recovery ?? ""}`)
+      servers.refresh()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    } finally {
+      setTesting(null)
+    }
+  }
+  const turn = async (s: McpConnection, enabled: boolean) => {
+    try {
+      await api.updateMcpConnection(s.id, { revision: s.revision, enabled })
+      toast.success(enabled ? "Enabled." : "Disabled.")
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+    servers.refresh()
+  }
+
+  return (
+    <Card>
+      <CardHeader className="flex flex-row items-start justify-between gap-2">
+        <div className="grid gap-1.5">
+          <CardTitle>MCP servers</CardTitle>
+          <CardDescription>
+            Other companies' MCP servers this lattice may connect to. Nothing is sent to any of them while integrations.mcp.enabled is off (Configuration page).
+          </CardDescription>
+        </div>
+        {isAdmin && (
+          <Button size="sm" disabled={!providers.data} onClick={() => setEditing(null)}>
+            <IconPlus /> Add server
+          </Button>
+        )}
+      </CardHeader>
+      <CardContent className="grid gap-2">
+        {error && <p className="text-destructive text-sm">{errorMessage(error)}</p>}
+        {servers.data?.length === 0 && <p className="text-muted-foreground text-sm">No MCP servers yet.</p>}
+        {(servers.data ?? []).map((s) => (
+          <div key={s.id} className="grid gap-1 rounded-md border p-3 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{s.label}</span>
+                <Badge variant="outline">{providers.data?.find((p) => p.id === s.provider)?.name ?? "Custom server"}</Badge>
+                <Badge variant={s.enabled ? "default" : "secondary"}>{s.enabled ? "enabled" : "disabled"}</Badge>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {canAct && (
+                  <Button size="sm" variant="ghost" disabled={testing === s.id} onClick={() => void test(s)}>
+                    <IconPlugConnected /> Test
+                  </Button>
+                )}
+                {isAdmin && s.auth !== "none" && (
+                  <Button size="sm" variant="ghost" onClick={() => setCredential(s)}>
+                    <IconKey /> Credential
+                  </Button>
+                )}
+                {s.enabled
+                  ? canAct && (
+                      <Button size="sm" variant="ghost" onClick={() => void turn(s, false)}>
+                        <IconPlayerPause /> Disable
+                      </Button>
+                    )
+                  : isAdmin && (
+                      <Button size="sm" variant="ghost" onClick={() => void turn(s, true)}>
+                        <IconPlayerPlay /> Enable
+                      </Button>
+                    )}
+                {isAdmin && (
+                  <Button size="sm" variant="ghost" onClick={() => setEditing(s)}>
+                    Edit
+                  </Button>
+                )}
+                {isAdmin && (
+                  <Button size="sm" variant="ghost" aria-label={`Delete ${s.label}`} onClick={() => setDeleting(s)}>
+                    <IconTrash />
+                  </Button>
+                )}
+              </div>
+            </div>
+            <div className="text-muted-foreground text-xs">
+              {s.id} · {s.endpoint} · {AUTH_LABELS[s.auth]} · roles: {s.roles.join(", ") || "administrators only"}
+            </div>
+            <div className={`text-xs ${s.last_test && !s.last_test.ok ? "text-destructive" : "text-muted-foreground"}`}>
+              {s.last_test ? `Last test ${when(s.last_test.at)}: ${s.last_test.ok ? "passed" : s.last_test.code}` : "Not tested yet"}
+            </div>
+          </div>
+        ))}
+      </CardContent>
+      {editing !== undefined && providers.data && <ServerDialog existing={editing} providers={providers.data} onClose={() => setEditing(undefined)} onSaved={() => servers.refresh()} />}
+      {credential && <CredentialDialog server={credential} onClose={() => setCredential(null)} />}
+      <ConfirmDialog
+        open={!!deleting}
+        onOpenChange={(o) => !o && setDeleting(null)}
+        title={`Delete ${deleting?.label}?`}
+        description="Every credential stored for it is deleted too. Revoke them at the provider as well."
+        confirmLabel="Delete"
+        confirmText={deleting?.id}
+        onConfirm={async () => {
+          if (deleting) await api.deleteMcpConnection(deleting.id)
+          servers.refresh()
+        }}
+      />
+    </Card>
+  )
+}

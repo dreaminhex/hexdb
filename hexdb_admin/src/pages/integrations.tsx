@@ -3,6 +3,7 @@ import { IconAlertTriangle, IconEye, IconPlayerPause, IconPlayerPlay, IconPlugCo
 import { toast } from "@/lib/toast"
 
 import { ConfirmDialog } from "@/components/confirm-dialog"
+import { McpServersCard } from "@/components/mcp-servers"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -1173,6 +1174,7 @@ export function IntegrationsPage() {
           <TabsTrigger value="connections">Connections</TabsTrigger>
           <TabsTrigger value="rules">Slack rules</TabsTrigger>
           <TabsTrigger value="imports">HubSpot imports</TabsTrigger>
+          <TabsTrigger value="mcp">MCP servers</TabsTrigger>
         </TabsList>
         <TabsContent value="deliveries">
           <DeliveriesCard canAct={canAct} isAdmin={isAdmin} />
@@ -1185,6 +1187,9 @@ export function IntegrationsPage() {
         </TabsContent>
         <TabsContent value="imports">
           <ImportsCard jobs={jobs.data ?? []} connections={connections.data ?? []} reload={reload} canAct={canAct} isAdmin={isAdmin} />
+        </TabsContent>
+        <TabsContent value="mcp">
+          <McpServersCard canAct={canAct} isAdmin={isAdmin} />
         </TabsContent>
       </Tabs>
     </div>

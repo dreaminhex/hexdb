@@ -2096,7 +2096,7 @@ None of these responses include a credential or webhook URL.
 #### Admin > Integrations
 
 Users with the `integrations` permission see Integrations under System in the
-admin UI. It has four tabs:
+admin UI. It has five tabs:
 
 - *Deliveries.* Choose a partition and see the counts by state (queued,
   retrying, sending, paused, outcome unknown, dead letters), any restore hold
@@ -2115,6 +2115,9 @@ admin UI. It has four tabs:
   the last run, the last error with what to do, and rejected contacts. Preview
   the first contacts, run the job now, or start a reconciliation.
   Administrators create and delete jobs.
+- *MCP servers.* Test or disable a connection to an external MCP server (see
+  [External MCP servers](#external-mcp-servers)). Administrators add, edit,
+  enable and delete them, and store the shared credential, which is write-only.
 
 ```toml
 [integrations]
