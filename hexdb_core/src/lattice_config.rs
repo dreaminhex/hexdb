@@ -427,7 +427,7 @@ impl Secret {
     }
 
     /// A secret read from the environment (the pre-1.6 advisor key).
-    pub(crate) fn from_env(value: &str) -> Self {
+    pub fn from_env(value: &str) -> Self {
         Secret(value.to_string())
     }
 }

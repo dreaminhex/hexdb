@@ -1,8 +1,8 @@
 # External MCP connections for Ask (3.3)
 
-Status: proposal, 2026-12-28. Nothing is built. The decisions at the end are the maintainer's and are still open.
+Status: approved 2026-12-28. Stage 1 (the transport) is built; see [Progress](#progress). The maintainer's decisions are at the end.
 
-This note takes the 3.3.0 handoff spec ("External MCP connections and Playground demos") and fits it to the code as it stands. Where it departs from that spec, it says so and why.
+This note takes the 3.3.0 handoff spec ("External MCP connections and Playground demos", updated 2026-12-28 with the Atlassian demo data) and fits it to the code as it stands. Where it departs from that spec, it says so and why.
 
 ## What it does
 
@@ -23,7 +23,7 @@ browser -> any hex -> Ask coordinator (the Oracle if one is live, otherwise the 
 
 - The Overseer is the only hex that can write, and refreshing an OAuth token is a write: most providers replace the refresh token each time. One place to refresh means two hexes never race and invalidate the user's grant.
 - Rate limits, daily caps and the kill switch have one place to count and check.
-- The Oracle never opens a credential.
+- The Oracle never opens a credential, and gets back only the projected result (see [The Oracle](#the-oracle)).
 
 The cost to the Overseer is a few waiting sockets, with a fixed limit on how many. Local lookups on the Oracle try a second hex on failure. Remote ones must not, because the first call may have reached the provider.
 
@@ -34,7 +34,7 @@ The Overseer loads the user's current roles for every call and trusts nothing el
 | Piece | Place | Notes |
 | --- | --- | --- |
 | Manifests, policy, projection, stored records | `hexdb_core/src/mcp_client/` | No network code in the policy part, so it can be tested alone. |
-| Transport | `hexdb_core/src/mcp_client/transport.rs` | Behind a small trait of ours, so a mock server can replace it. |
+| Transport | `hexdb_core/src/mcp_client/transport.rs` | Tested against a simulated server over real HTTP (`hexdb_tests/src/mcp_mock.rs`), so it needs no trait to be replaced by. |
 | Outbound OAuth | `hexdb_core/src/mcp_client/oauth.rs` | New. `oauth.rs` today only validates inbound tokens. |
 | Destination checks | `hexdb_core/src/egress.rs` | Exists: public addresses only, pinned DNS, no redirects, no userinfo. Used for metadata, token and tool requests alike. |
 | Ask | `hexdb_api/src/agent.rs` | Remote operations are added inside the chat, not to `tools()`. |
@@ -46,13 +46,21 @@ The Overseer loads the user's current roles for every call and trusts nothing el
 
 ## Client library
 
-Use `rmcp`, the official Rust SDK, for the protocol only. Checked on 2026-12-28 (3.17.1): Apache-2.0, Rust 1.88, the same reqwest 0.13 HexDB uses, and protocol revisions from 2024-11-05 to 2026-07-28. That range matters: the current revision has no handshake or sessions, while some vendors still document older ones that need both.
+`rmcp`, the official Rust SDK, for the protocol only, pinned to exactly 3.17.1: Apache-2.0, the same reqwest 0.13 HexDB uses, protocol revisions from 2024-11-05 to 2026-07-28. That range matters: the current revision has no handshake or sessions, while some vendors still document older ones that need both. Its `chrono` feature stays off, since HexDB keeps that crate out.
 
-Its HTTP client is replaceable, and the built-in one enforces response size limits. It also reconnects streams and can start expired sessions again, which could repeat a call.
+**It passed the check, with our own HTTP layer around it.** Left to its defaults, it does repeat a tool call: when an older server says the session expired, it starts a new session and sends the call again. So:
 
-Stage 1 must show that it can run with our pinned, no-redirect client, with the size limits on, and with a dropped connection never causing a second `tools/call`. If it can't, we write a small client of our own behind the same trait: `tools/list`, `tools/call`, JSON and request-scoped SSE. The version is pinned exactly.
+- That recovery is off, and so is reopening a broken stream (the `GET` it would use is refused).
+- Each tool call gets one permit, which its request uses up. A second request for the same call is refused before the network, whatever a later version of the library does.
+- The library limits each streamed event; we also limit the whole answer (1 MiB, 1,000 events).
+- One deadline covers the conversation, from the name lookup to the last answer.
+- Its errors and log lines quote the server. Errors become fixed codes, and its log lines are dropped whatever `RUST_LOG` says, because playground visitors can read the log.
 
-OAuth stays ours in either case, because token storage, destination checks and refresh are tied to the lattice.
+HexDB speaks 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26. An older server, with the separate event stream, is refused as unsupported.
+
+An upgrade of `rmcp` is a change to review, not a routine bump: the transport tests must pass, and how it reports errors must be read again.
+
+OAuth stays ours, because token storage, destination checks and refresh are tied to the lattice.
 
 ## What is stored
 
@@ -60,13 +68,21 @@ Two new system tessellations. The Slack and HubSpot connection record isn't reus
 
 **`_integrations_mcp_connections`**, one per connection: id, provider, label, endpoint, resource scope (for example one Jira site and its allowed projects), roles that may use it, approved operations with their schema fingerprints, enabled, revision, daily cap, last test time and result.
 
-**`_integrations_mcp_grants`**, one per connection and user: sealed tokens, granted scopes, expiry, credential version and state (`connected` or `reconnect_needed`). A shared credential is a grant marked as shared, which only an administrator can create. Tokens are sealed with the lattice keys, as integration credentials are now, and bound to their connection and user so a sealed value can't be moved to another record.
+**`_integrations_mcp_grants`**, one per connection and user: the sealed credential, granted scopes, expiry, credential version and state (`connected` or `reconnect_needed`). A shared credential is a grant marked as shared, which only an administrator can create. Credentials are sealed with the lattice keys, as integration credentials are now, and bound to their connection and user so a sealed value can't be moved to another record.
+
+**One way to configure it.** Every provider's credential, Atlassian's service account included, is entered in the admin UI or the management API and stored sealed here. There are no `HEXDB_MCP_*` environment variables, on the playground or anywhere else: this replaces the settings in section 9.1 of the spec. The site, cloud ID, issue and page of the Atlassian demo are that connection's resource scope, never defaults in the binary.
+
+**Kinds of credential.** None (Microsoft Learn), a bearer token (GitHub), client credentials (an Atlassian service account: ID and secret, exchanged for a short-lived token kept in the Overseer's memory only), and OAuth sign-in. A client-credentials grant is always shared: everyone the connection allows sees whatever that account can see. The admin UI says so, and customer connections default to each user's own sign-in.
+
+**Rotation and audit.** Replacing a credential raises its version, which drops cached tokens. Creating, replacing, revoking and using a credential are audited: who, which connection, which version, never the value.
+
+**No way to read one back.** Plaintext isn't returned by any query, export, log, script, plugin or diagnostic endpoint. Both tessellations are system tessellations, and the stored values are ciphertext wherever a document can be seen.
 
 A sign-in in progress (state, PKCE verifier) lives in the Overseer's memory for 10 minutes. If the Overseer changes in that time, the user starts again.
 
 **Failover.** A refreshed token is stored before it's used. If an Overseer dies before a new refresh token reaches a replica, the provider will refuse the old one. The grant then becomes `reconnect_needed`; it is never retried in a loop.
 
-**Restore.** A restored lattice holds old tokens, and using them could sign out the original lattice's users. Restoring disables every MCP connection and marks its grants `reconnect_needed`, next to the hold that already stops outbound deliveries.
+**Restore.** A restored lattice holds old tokens, and using them could sign out the original lattice's users. Restoring disables every MCP connection and marks its grants `reconnect_needed`, next to the hold that already stops outbound deliveries. They stay so until an administrator reauthorizes them.
 
 **Removing access.** Deleting a user or connection deletes its grants. Locking a user, removing the role or pausing the connection takes effect on the next call. Deleting also revokes the token at the provider where it supports that, and reports it if that fails.
 
@@ -140,7 +156,18 @@ Checked against every reader before release, playground visitors included:
 
 A person with the integrations permission can pause a connection but not widen it, as for Slack and HubSpot.
 
-**The Oracle.** The spec wants no credentials stored there. All system tessellations replicate to it, so it would hold the sealed grants, as it holds sealed Slack and HubSpot credentials today. It also has the lattice key. Keeping them off it would mean changing replication, and would add little: a compromised Oracle could use that key to ask another hex for them. The proposal is to leave replication alone, never open them there, and document it (decision 3).
+### The Oracle
+
+System tessellations replicate to the Oracle, so it holds the sealed MCP credentials, as it already holds the sealed Slack and HubSpot ones. Holding a credential and using one are different things here:
+
+- **Replication is encrypted, and unchanged.** The Oracle receives ciphertext, in the same records as every other hex.
+- **Use is the Overseer's alone.** Opening a credential, refreshing a token and calling a provider check the hex's role first and refuse on an Oracle. It asks the Overseer over the signed route and gets back only the projected, permission-filtered result.
+
+**What this does not protect against.** The Oracle has the same lattice key as every other hex, so the refusal is a rule in HexDB's code, not cryptographic isolation. Someone who controls the Oracle's process or its disk and key can open what it stores. An operator should protect it like any other hex.
+
+Keys per role, so that an Oracle couldn't open these records at all, are possible future hardening. They need a change to replication and key handling that isn't part of 3.3.
+
+Regression tests, in stage 3: on an Oracle, opening an MCP credential fails; a question answered there makes the provider see one call, from the Overseer; and neither the credential nor any field left out of the projection appears in what the Oracle receives or logs.
 
 ## Playground demos
 
@@ -152,6 +179,10 @@ The spec puts `POST /playground/mcp/demo` in HexDB. The proposal is to keep it i
 
 So no demo code ships to self-hosted users, and simulated scenarios can't call a vendor because they never leave the website. The playground's visitor role isn't given any connection.
 
+The website's functions share no memory, so the limit per visitor is approximate. The cap on provider calls is exact, because the Overseer counts it.
+
+All eight demos start simulated. The spec's limits on what a live one may read stay: the Atlassian scenario reads KAN-7 and page 425985 and nothing else, returns the issue's status and the two approved steps, and fails closed if the page differs.
+
 ## Providers: what was checked
 
 Vendor documentation read on 2026-12-28. No live call has been made.
@@ -160,33 +191,38 @@ Vendor documentation read on 2026-12-28. No live call has been made.
 | --- | --- | --- |
 | Microsoft Learn | none | Best first target. No published rate limit found. |
 | GitHub | read-only personal token | Whether it needs a Copilot subscription wasn't found. |
-| Atlassian | OAuth, or an API token if the organization's administrator allows it | **The $0 plan is unproven.** Free-site access wasn't found, a verified business domain is mentioned, and two pages disagree on whether single lookups use paid credits. |
+| Atlassian | Client credentials for a service account (v2 endpoint only), OAuth, or an API token if the organization's administrator allows it | `getJiraIssue` and `getConfluenceContent` are documented; their parameters aren't. **Cost to check before going live:** one page lists single lookups as free, another says MCP calls use credits, and pay-as-you-go is on by default. The read-only service account exists (2026-12-28), with the four scopes the spec names. |
 | Linear | OAuth or API key; has a read-only endpoint | Documents an older protocol revision. |
 | Supabase | OAuth; has a read-only option | |
 | Notion | OAuth | A workspace administrator may block connections. |
 | Sentry | OAuth only | Can be limited to one project by URL. |
 | Stripe | OAuth or a restricted key | No read-only option found. |
 
-**This is the largest departure from the spec.** It asks for eight presets in 3.3.0, five of them tested only against fixtures. A vendor's real tool names and schemas come from `tools/list`, which for those five needs an account. Without one the fixtures are guesses, and the preset may fail for the first customer who tries it. The proposal is to ship a preset only after one real read has succeeded.
+All eight presets ship. Five of them (Stripe, Notion, Sentry, Supabase, Linear) are tested only against fixtures, because a vendor's real tool names and schemas come from `tools/list`, which needs an account. They're labeled "Contract tested". If the real tools don't match the manifest, that operation stays off and says so; nothing is guessed.
 
 ## Order of work
 
 Each stage is reviewable alone, and none starts until the one before it passes.
 
-1. **Contract and transport.** Response examples and fixtures, a mock MCP server, the transport and the library check above. *Done when* the offline tests cover both protocol families, pagination, JSON and SSE, oversized and malformed replies, 429, timeouts, and a dropped connection that isn't replayed.
+1. **Transport.** A mock MCP server, the transport and the library check above. *Done when* the offline tests cover both protocol families, pagination, JSON and SSE, oversized and malformed replies, 429, timeouts, and a dropped connection that isn't replayed.
 2. **Policy and Ask, with Microsoft Learn.** Connections, roles, approval and fingerprints, arguments, projection, audit, the Oracle route, switches and the read route. *Done when* a real question combines a local record with a Learn result, with and without an Oracle; a restricted user gets neither; and an outage gives `complete: false`.
-3. **GitHub, by token.** Per-user and shared grants, sealing, restore and failover. *Done when* a second real server works with no provider-specific code outside its manifest, and removing access on either side denies the next call.
-4. **OAuth, with Atlassian.** Preceded by a check with a real free site. *Done when* two people with different Jira and HexDB rights each get only their own results.
-5. **Admin UI and Custom servers.** Custom starts with no approved operations. The UI can be built against stage 1's fixtures in parallel with stages 2 to 4.
+3. **Stored credentials: GitHub by token, Atlassian by client credentials.** Per-user and shared grants, sealing, rotation, restore, failover and the Oracle tests. *Done when* GitHub works with no provider-specific code outside its manifest, Atlassian's section 9 contract passes offline against the snapshot, and removing access on either side denies the next call.
+4. **OAuth sign-in, and the other five presets.** *Done when* two people with different rights at a provider and in HexDB each get only their own results.
+5. **Admin UI and Custom servers.** Custom starts with no approved operations. The UI can be built against the fixtures in parallel with stages 2 to 4.
 6. **Playground demos and release.** Live only for providers that passed. Before the release: an upgrade from 3.2 with the network blocked, and throughput, latency and idle memory against 3.2 with the feature off.
 
 3.2.6 changes how hexes connect to each other and isn't on `main` yet. This branch merges it before stage 2, which adds a route between hexes.
 
-Not in 3.3: remote writes, more than one connection per question, scheduled imports over MCP, MCP servers on private networks, stdio servers.
+Not in 3.3: remote writes, more than one connection per question, scheduled imports over MCP, stdio servers, keys per hex role. MCP servers on private networks aren't supported either; `integrations.private_networks`, off by default, applies to this client too, for a relay or a test.
 
-## Decisions needed
+## Progress
 
-1. **Presets in 3.3.0.** Proposed: Microsoft Learn, GitHub, Atlassian (if its check passes) and Custom; the other five follow one at a time in 3.3.x, each after a real read. The alternative is all eight now, five of them untested against the real service.
-2. **Demos for providers that haven't shipped.** Proposed: leave them out until their preset ships. The alternative is to show all eight, with those five marked "Simulated, connector not yet available".
-3. **Sealed credentials on the Oracle.** Proposed: accept, as for Slack and HubSpot today, and document it. The alternative is a replication change to keep them off it.
-4. **Who builds what.** The spec suggests Codex for the runtime and Claude for the UI, demos and operator documentation, each reviewing the other. Stage 1 is the contract between them, so one of them must own it.
+- **Stage 1, 2026-12-28: done.** `hexdb_core/src/mcp_client/transport.rs`, tested by `hexdb_tests/tests/mcp_client.rs` against `hexdb_tests/src/mcp_mock.rs`. Nothing calls it yet, so the server behaves as before. No live server has been called. The Atlassian snapshot from the spec is in `hexdb_tests/fixtures/mcp/`; the shape of the answers around it is ours until a real one has been seen.
+
+## Decisions (maintainer, 2026-12-28)
+
+1. **Presets:** all eight plus Custom, labeled by how each was tested.
+2. **Demos:** all eight, simulated until each live connection passes its own test.
+3. **Sealed credentials on the Oracle:** accepted, never opened there, and documented as a rule in the code rather than cryptographic isolation. Keys per role may come later.
+4. **Credential storage:** sealed in the lattice for every provider, set in the admin UI or the API. No environment variables. The Atlassian service account is ready; the maintainer enters it in the admin UI once this is built.
+5. **Who builds it:** one agent, stage by stage, a commit after each.

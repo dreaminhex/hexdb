@@ -8,6 +8,8 @@
 //! Set `HEXDB_SERVER_BIN` to use a prebuilt binary instead, and
 //! `HEXDB_TEST_KEEP=1` to keep test directories for inspection.
 
+pub mod mcp_mock;
+
 use anyhow::{anyhow, bail, Context, Result};
 use hexdb_core::{RuntimeInfo, SHUTDOWN_TOKEN_HEADER};
 use reqwest::blocking::{Client, Response};

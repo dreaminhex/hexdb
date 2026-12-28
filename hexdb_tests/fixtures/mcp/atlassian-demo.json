@@ -1,0 +1,425 @@
+{
+  "pairs": [
+    {
+      "incident": "INC-1042",
+      "record": "PAY-1042",
+      "issue": "KAN-7",
+      "page": "425985",
+      "publicEligible": true
+    },
+    {
+      "incident": "INC-1043",
+      "record": "PAY-1043",
+      "issue": "KAN-23",
+      "page": "295105",
+      "publicEligible": false
+    },
+    {
+      "incident": "INC-1045",
+      "record": "ORD-1045",
+      "issue": "KAN-21",
+      "page": "524289",
+      "publicEligible": false
+    },
+    {
+      "incident": "INC-1046",
+      "record": "ORD-1046",
+      "issue": "KAN-24",
+      "page": "458753",
+      "publicEligible": false
+    },
+    {
+      "incident": "INC-1048",
+      "record": "CUST-1048",
+      "issue": "KAN-22",
+      "page": "491521",
+      "publicEligible": false
+    }
+  ],
+  "jira": [
+    {
+      "key": "KAN-4",
+      "id": "10013",
+      "parent": null,
+      "type": "Epic",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Reconcile payment confirmations",
+      "description": "**HexDB Playground · Synthetic data**\n\nTrace sample payments from receipt to settlement. Close when delayed and duplicate events produce one consistent ledger entry and a clear operator action."
+    },
+    {
+      "key": "KAN-5",
+      "id": "10014",
+      "parent": null,
+      "type": "Epic",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Track order fulfillment across services",
+      "description": "**HexDB Playground · Synthetic data**\n\nFollow a sample order from stock reservation to dispatch. Verify retries preserve a single reservation and tracking number."
+    },
+    {
+      "key": "KAN-6",
+      "id": "10015",
+      "parent": null,
+      "type": "Epic",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Verify customer access and retention",
+      "description": "**HexDB Playground · Synthetic data**\n\nUse synthetic customer records to test masked reads, retention windows and evidence of access. Close when restricted views expose no raw identifiers."
+    },
+    {
+      "key": "KAN-7",
+      "id": "10016",
+      "parent": "KAN-4",
+      "type": "Task",
+      "labels": [
+        "bug",
+        "hexdb-demo",
+        "inc-1042"
+      ],
+      "status": "To Do",
+      "summary": "Delayed payment confirmation",
+      "description": "**HexDB Playground · Synthetic data**\n\n**INC-1042 · PAY-1042 · USD 49.00**\n\nThe processor acknowledged one capture at 14:00 UTC. Five minutes later the ledger still shows pending. The confirmation queue contains 18 messages, up from 2.\n\n**Expected** — Show paid after the matching confirmation arrives. Never initiate a second charge.\n\n**Verify** — Compare the processor reference with the ledger, then confirm one paid entry and no duplicate capture.\n\n[INC-1042 recovery](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/425985)"
+    },
+    {
+      "key": "KAN-8",
+      "id": "10017",
+      "parent": "KAN-4",
+      "type": "Story",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Identify repeated payment notifications",
+      "description": "**HexDB Playground · Synthetic data**\n\nAs a ledger reviewer, I want to distinguish two deliveries from two charges.\n\n**Acceptance check** — Replay EVT-1043 twice. Show two receipts and one posted amount of USD 82.00."
+    },
+    {
+      "key": "KAN-10",
+      "id": "10019",
+      "parent": "KAN-4",
+      "type": "Story",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Reconcile refunds by original payment",
+      "description": "**HexDB Playground · Synthetic data**\n\nAs a finance analyst, I want to see a partial refund without losing the original amount.\n\n**Acceptance check** — PAY-1044 shows USD 70.00 captured, USD 20.00 refunded and USD 50.00 net."
+    },
+    {
+      "key": "KAN-11",
+      "id": "10020",
+      "parent": "KAN-4",
+      "type": "Story",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Show payment status beside processor evidence",
+      "description": "**HexDB Playground · Synthetic data**\n\nAs a support agent, I want to compare PAY-1042 against its capture so I can answer a delayed-payment inquiry.\n\n**Acceptance check** — Display pending and captured side by side with timestamps. Do not offer a recharge."
+    },
+    {
+      "key": "KAN-17",
+      "id": "10026",
+      "parent": "KAN-4",
+      "type": "Task",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Reconcile the payment sample totals",
+      "description": "**HexDB Playground · Synthetic data**\n\nCompare PAY-1043 and PAY-1044 after deduplication and refund.\n\n**Acceptance check** — Confirm USD 132.00 net across those two payments."
+    },
+    {
+      "key": "KAN-18",
+      "id": "10027",
+      "parent": "KAN-4",
+      "type": "Task",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Check the PAY-1042 evidence chain",
+      "description": "**HexDB Playground · Synthetic data**\n\nCompare the queue sample, capture reference and incident link.\n\n**Acceptance check** — Record the Jira key and runbook ID. Verify both references resolve without a write."
+    },
+    {
+      "key": "KAN-23",
+      "id": "10032",
+      "parent": "KAN-4",
+      "type": "Task",
+      "labels": [
+        "bug",
+        "hexdb-demo",
+        "inc-1043"
+      ],
+      "status": "To Do",
+      "summary": "Duplicate payment notification",
+      "description": "**HexDB Playground · Synthetic data**\n\n**INC-1043**\n\nPAY-1043 shows two receipts for USD 82.00. The processor lists one capture.\n\n**Reproduce** — Group receipts by event ID EVT-1043 and compare capture references. Count distinct captured amounts once per capture ID. Compare the result with the posted ledger total.\n\n**Acceptance check** — Two receipts correspond to one USD 82.00 posting. If capture IDs differ, escalate for review before any refund.\n\n[INC-1043 recovery](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/295105)"
+    },
+    {
+      "key": "KAN-25",
+      "id": "10034",
+      "parent": "KAN-4",
+      "type": "Task",
+      "labels": [
+        "bug",
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Confirmation timestamp changes on retry",
+      "description": "**HexDB Playground · Synthetic data**\n\n**Reproduce** — Deliver the PAY-1043 notification again one minute later. The receipt time replaces the original capture time.\n\n**Acceptance check** — Preserve the original timestamp and show the retry as a separate receipt.\n\n[Demo policy — Payment exceptions](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/524307)"
+    },
+    {
+      "key": "KAN-27",
+      "id": "10036",
+      "parent": "KAN-4",
+      "type": "Task",
+      "labels": [
+        "bug",
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Partial refund displayed as a full reversal",
+      "description": "**HexDB Playground · Synthetic data**\n\n**Reproduce** — Open PAY-1044 with a USD 70.00 capture and a USD 20.00 refund. The net amount shows zero.\n\n**Acceptance check** — Display USD 50.00 net and preserve both entries.\n\n[Payment event and ledger model](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/65937)"
+    },
+    {
+      "key": "KAN-9",
+      "id": "10018",
+      "parent": "KAN-5",
+      "type": "Story",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Explain stock reservations by order",
+      "description": "**HexDB Playground · Synthetic data**\n\nAs a warehouse operator, I want to trace each reserved unit to its order.\n\n**Acceptance check** — ORD-1045 reserves two units of SKU-17 once. Repeating the request leaves eight of ten units available."
+    },
+    {
+      "key": "KAN-12",
+      "id": "10021",
+      "parent": "KAN-5",
+      "type": "Story",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Flag orders missing a dispatch reference",
+      "description": "**HexDB Playground · Synthetic data**\n\nAs a dispatcher, I want to see paid orders that lack a carrier reference.\n\n**Acceptance check** — List ORD-1047 after 30 minutes without a reference. Remove it once a reference arrives."
+    },
+    {
+      "key": "KAN-13",
+      "id": "10022",
+      "parent": "KAN-5",
+      "type": "Story",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Show the freshest shipment event",
+      "description": "**HexDB Playground · Synthetic data**\n\nAs a support agent, I want late events to preserve the latest delivery status.\n\n**Acceptance check** — For ORD-1046 show Delivered even if an older In transit event arrives last."
+    },
+    {
+      "key": "KAN-16",
+      "id": "10025",
+      "parent": "KAN-5",
+      "type": "Task",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Verify the fulfillment replay fixture",
+      "description": "**HexDB Playground · Synthetic data**\n\nReplay the ORD-1045 reservation and reorder ORD-1046 events in an isolated fixture.\n\n**Acceptance check** — Assert eight available units and Delivered status."
+    },
+    {
+      "key": "KAN-21",
+      "id": "10030",
+      "parent": "KAN-5",
+      "type": "Task",
+      "labels": [
+        "bug",
+        "hexdb-demo",
+        "inc-1045"
+      ],
+      "status": "To Do",
+      "summary": "Repeated inventory reservation",
+      "description": "**HexDB Playground · Synthetic data**\n\n**INC-1045**\n\nORD-1045 requested two units of SKU-17 from ten in stock. The screen shows six available.\n\n**Reproduce** — Match reservations by order, line and retry identifier. Compare distinct reservations with the stock movement history. Check whether the retry created a second movement.\n\n**Acceptance check** — One reservation accounts for two units and eight remain available. Route conflicting movements to inventory review.\n\n[INC-1045 recovery](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/524289)"
+    },
+    {
+      "key": "KAN-24",
+      "id": "10033",
+      "parent": "KAN-5",
+      "type": "Task",
+      "labels": [
+        "bug",
+        "hexdb-demo",
+        "inc-1046"
+      ],
+      "status": "To Do",
+      "summary": "Shipment status moved backward",
+      "description": "**HexDB Playground · Synthetic data**\n\n**INC-1046**\n\nORD-1046 shows In transit after a delivery scan.\n\n**Reproduce** — Sort the carrier events by event time and sequence, then compare arrival order. Find the last valid event for the same tracking number. Check for an explicit correction.\n\n**Acceptance check** — The order displays Delivered. If the sequence is ambiguous, retain both events for carrier review.\n\n[INC-1046 recovery](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/458753)"
+    },
+    {
+      "key": "KAN-28",
+      "id": "10037",
+      "parent": "KAN-5",
+      "type": "Task",
+      "labels": [
+        "bug",
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Dispatch queue omits paid orders without tracking",
+      "description": "**HexDB Playground · Synthetic data**\n\n**Reproduce** — Open the queue 31 minutes after payment for ORD-1047. No tracking number exists and the order is missing.\n\n**Acceptance check** — List the order once until a reference is recorded.\n\n[Order fulfillment and customer views](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/557057)"
+    },
+    {
+      "key": "KAN-14",
+      "id": "10023",
+      "parent": "KAN-6",
+      "type": "Story",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Preview the support role’s masked customer view",
+      "description": "**HexDB Playground · Synthetic data**\n\nAs a privacy reviewer, I want to see exactly what a support agent sees.\n\n**Acceptance check** — CUST-1048 returns a masked contact in both document lookup and Ask. No clear address appears in logs."
+    },
+    {
+      "key": "KAN-15",
+      "id": "10024",
+      "parent": "KAN-6",
+      "type": "Story",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Compare record age with the demo retention policy",
+      "description": "**HexDB Playground · Synthetic data**\n\nAs an auditor, I want to identify sample records beyond their retention period.\n\n**Acceptance check** — Flag a 31-day-old record and keep a 29-day-old record. Preview only, with no deletion."
+    },
+    {
+      "key": "KAN-19",
+      "id": "10028",
+      "parent": "KAN-6",
+      "type": "Task",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Review the public demo response fields",
+      "description": "**HexDB Playground · Synthetic data**\n\nInspect the CUST-1048 result and diagnostic logs for sensitive fields.\n\n**Acceptance check** — Only a synthetic record ID, masked preview and policy result may be returned."
+    },
+    {
+      "key": "KAN-20",
+      "id": "10029",
+      "parent": "KAN-6",
+      "type": "Task",
+      "labels": [
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Check retention boundaries using a fixed clock",
+      "description": "**HexDB Playground · Synthetic data**\n\nCompare samples aged 29, 30 and 31 days against a 30-day window.\n\n**Acceptance check** — Only the 31-day sample is flagged. Confirm no source records changed."
+    },
+    {
+      "key": "KAN-22",
+      "id": "10031",
+      "parent": "KAN-6",
+      "type": "Task",
+      "labels": [
+        "bug",
+        "hexdb-demo",
+        "inc-1048"
+      ],
+      "status": "To Do",
+      "summary": "Unmasked customer preview",
+      "description": "**HexDB Playground · Synthetic data**\n\n**INC-1048**\n\nThe support preview for CUST-1048 contains a clear synthetic address.\n\n**Reproduce** — Pause public use of this scenario. Compare the support and reviewer projections using synthetic inputs only. Check the lookup, Ask result and sanitized trace. Record only the field name and the role.\n\n**Acceptance check** — Support sees a masked value in both views. Keep the scenario disabled if any clear contact value appears.\n\n[INC-1048 recovery](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/491521)"
+    },
+    {
+      "key": "KAN-26",
+      "id": "10035",
+      "parent": "KAN-6",
+      "type": "Task",
+      "labels": [
+        "bug",
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Retention preview includes records exactly 30 days old",
+      "description": "**HexDB Playground · Synthetic data**\n\n**Reproduce** — Evaluate a November 28 noon record on December 28 at noon UTC. The preview flags it for deletion.\n\n**Acceptance check** — Exclude the boundary record. Flag the 31-day sample only and perform no deletion.\n\n[Demo policy — Customer data and retention](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/458771)"
+    },
+    {
+      "key": "KAN-29",
+      "id": "10038",
+      "parent": "KAN-6",
+      "type": "Task",
+      "labels": [
+        "bug",
+        "hexdb-demo"
+      ],
+      "status": "To Do",
+      "summary": "Demo displays a simulated result with a Live badge",
+      "description": "**HexDB Playground · Synthetic data**\n\n**Reproduce** — Use the offline fixture when a sample lookup is unavailable. The previous Live badge remains visible.\n\n**Acceptance check** — Show the failure, require explicit simulation selection and update the badge before rendering the fixture.\n\n[Public Playground access](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/589825)"
+    }
+  ],
+  "pages": [
+    {
+      "id": "65937",
+      "title": "Payment event and ledger model",
+      "body": "**HexDB Playground · Synthetic example**\n\nA payment can have many delivery attempts. The ledger counts distinct financial events. A retry changes the receipt count without changing the captured amount.\n\n## Data flow\n\nUse payment\\_id to join the processor snapshot and ledger. Use event\\_id for delivery deduplication and capture\\_id for financial reconciliation. Keep refunds as separate entries linked to the original capture.\n\n## Example\n\nPAY-1043 has two notifications for one USD 82.00 capture. PAY-1044 has a USD 70.00 capture and USD 20.00 refund. Together they contribute USD 132.00 net.\n\n[View the related Jira epic](https://hexdb.atlassian.net/browse/KAN-4)\n"
+    },
+    {
+      "id": "622593",
+      "title": "HexDB Playground — Architecture and incident directory",
+      "body": "**HexDB 3.3.0 Playground · Synthetic data**\n\nStart with a pending USD 49.00 payment. The processor has captured it once. What should support check before anyone retries the charge?\n\n## How the demo connects the records\n\nThe sample PAY-1042 record supplies the local payment state. Jira supplies the investigation status. Confluence supplies the two recovery steps. Compare the sources without charging the customer again. Only the first pair is intended for the public live demo.\n\n## Incident directory\n\n| Local sample | Jira | Runbook |\n| --- | --- | --- |\n| PAY-1042 | [KAN-7](https://hexdb.atlassian.net/browse/KAN-7) | [INC-1042 recovery](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/425985/INC-1042+recovery) |\n| PAY-1043 | [KAN-23](https://hexdb.atlassian.net/browse/KAN-23) | [INC-1043 recovery — Duplicate payment notification](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/295105/INC-1043+recovery+Duplicate+payment+notification) |\n| ORD-1045 | [KAN-21](https://hexdb.atlassian.net/browse/KAN-21) | [INC-1045 recovery — Repeated inventory reservation](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/524289/INC-1045+recovery+Repeated+inventory+reservation) |\n| ORD-1046 | [KAN-24](https://hexdb.atlassian.net/browse/KAN-24) | [INC-1046 recovery — Shipment status moved backward](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/458753/INC-1046+recovery+Shipment+status+moved+backward) |\n| CUST-1048 | [KAN-22](https://hexdb.atlassian.net/browse/KAN-22) | [INC-1048 recovery — Unmasked customer preview](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/491521/INC-1048+recovery+Unmasked+customer+preview) |\n\n## Architecture and policies\n\n- [Payment event and ledger model](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/65937/Payment+event+and+ledger+model)\n- [Order fulfillment and customer views](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/557057/Order+fulfillment+and+customer+views)\n- [Demo policy — Payment exceptions](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/524307/Demo+policy+Payment+exceptions)\n- [Demo policy — Customer data and retention](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/458771/Demo+policy+Customer+data+and+retention)\n- [Demo policy — Public Playground access](https://hexdb.atlassian.net/wiki/spaces/HexDB/pages/589825/Demo+policy+Public+Playground+access)\n\n## Jira workstreams\n\n- [KAN-4](https://hexdb.atlassian.net/browse/KAN-4) — Payment reconciliation\n- [KAN-5](https://hexdb.atlassian.net/browse/KAN-5) — Order fulfillment\n- [KAN-6](https://hexdb.atlassian.net/browse/KAN-6) — Customer access and retention\n\n[Browse all demo issues](https://hexdb.atlassian.net/issues/?jql=project%20%3D%20KAN%20AND%20labels%20%3D%20hexdb-demo)\n"
+    },
+    {
+      "id": "589825",
+      "title": "Demo policy — Public Playground access",
+      "body": "**HexDB Playground · Synthetic example**\n\nThe Atlassian scenario may read one approved Jira issue and one approved recovery page. Visitors cannot supply resource IDs or credentials.\n\n## Operating rules\n\nReturn only the incident identifier, ticket status and two approved steps. Use a server-side read-only identity. If either source changes unexpectedly, stop the live response and offer a labeled simulation.\n\n## Example\n\nTest both successful reads and a denied lookup. A failed lookup must never produce a simulated answer labeled Live.\n\n[View the related Jira epic](https://hexdb.atlassian.net/browse/KAN-6)\n"
+    },
+    {
+      "id": "557057",
+      "title": "Order fulfillment and customer views",
+      "body": "**HexDB Playground · Synthetic example**\n\nThe demo separates stock movements, shipping events and customer projections. Each read returns only the fields needed by the current role.\n\n## Data flow\n\nJoin stock movements by order and line. Order shipping updates by carrier sequence and event time. Apply the caller’s field mask before returning a customer view or passing context to Ask.\n\n## Example\n\nORD-1045 leaves eight units available. ORD-1046 remains Delivered after a late event. CUST-1048 exposes only a masked contact to support.\n\n[View the related Jira epic](https://hexdb.atlassian.net/browse/KAN-5)\n"
+    },
+    {
+      "id": "524307",
+      "title": "Demo policy — Payment exceptions",
+      "body": "**HexDB Playground · Synthetic example**\n\nA delayed confirmation alone never authorizes another charge. A repeated notification alone never authorizes a refund.\n\n## Operating rules\n\nCompare distinct capture IDs and net amounts. Keep ambiguous cases pending for finance review. Record the payment reference, observation time and the decision without account details.\n\n## Example\n\nFor PAY-1042, compare the pending ledger entry with the captured payment and consult the incident runbook. No payment mutation is permitted.\n\n[View the related Jira epic](https://hexdb.atlassian.net/browse/KAN-4)\n"
+    },
+    {
+      "id": "524289",
+      "title": "INC-1045 recovery — Repeated inventory reservation",
+      "body": "**HexDB Playground · Synthetic incident**\n\n## Reported symptom\n\nORD-1045 requested two units of SKU-17 from ten in stock. The screen shows six available.\n\n## Checks\n\n1. Match reservations by order, line and retry identifier.\n2. Compare distinct reservations with the stock movement history. Check whether the retry created a second movement.\n\n## Resolution criteria\n\nOne reservation accounts for two units and eight remain available. Route conflicting movements to inventory review.\n"
+    },
+    {
+      "id": "491521",
+      "title": "INC-1048 recovery — Unmasked customer preview",
+      "body": "**HexDB Playground · Synthetic incident**\n\n## Reported symptom\n\nThe support preview for CUST-1048 contains a clear synthetic address.\n\n## Checks\n\n1. Pause public use of this scenario. Compare the support and reviewer projections using synthetic inputs only.\n2. Check the lookup, Ask result and sanitized trace. Record only the field name and the role.\n\n## Resolution criteria\n\nSupport sees a masked value in both views. Keep the scenario disabled if any clear contact value appears.\n"
+    },
+    {
+      "id": "458771",
+      "title": "Demo policy — Customer data and retention",
+      "body": "**HexDB Playground · Synthetic example**\n\nAll examples use fictional records. The sample retention window is 30 days measured from creation at a fixed UTC evaluation time.\n\n## Operating rules\n\nFlag records older than 30 days. A record exactly 30 days old remains within the window. Run a preview only. Mask contacts before display and omit them from diagnostics.\n\n## Example\n\nAt 2026-12-28 12:00 UTC, a record created on November 27 at noon is flagged. November 28 and November 29 at noon are within the window.\n\n[View the related Jira epic](https://hexdb.atlassian.net/browse/KAN-6)\n"
+    },
+    {
+      "id": "458753",
+      "title": "INC-1046 recovery — Shipment status moved backward",
+      "body": "**HexDB Playground · Synthetic incident**\n\n## Reported symptom\n\nORD-1046 shows In transit after a delivery scan.\n\n## Checks\n\n1. Sort the carrier events by event time and sequence, then compare arrival order.\n2. Find the last valid event for the same tracking number. Check for an explicit correction.\n\n## Resolution criteria\n\nThe order displays Delivered. If the sequence is ambiguous, retain both events for carrier review.\n"
+    },
+    {
+      "id": "425985",
+      "title": "INC-1042 recovery",
+      "body": "1. Check the confirmation queue depth\n2. Verify the payment processor status\n"
+    },
+    {
+      "id": "295105",
+      "title": "INC-1043 recovery — Duplicate payment notification",
+      "body": "**HexDB Playground · Synthetic incident**\n\n## Reported symptom\n\nPAY-1043 shows two receipts for USD 82.00. The processor lists one capture.\n\n## Checks\n\n1. Group receipts by event ID EVT-1043 and compare capture references.\n2. Count distinct captured amounts once per capture ID. Compare the result with the posted ledger total.\n\n## Resolution criteria\n\nTwo receipts correspond to one USD 82.00 posting. If capture IDs differ, escalate for review before any refund.\n"
+    }
+  ]
+}
