@@ -130,6 +130,17 @@ impl HexDBEngine {
                 let guard = tokio::time::timeout(HOLD_WAIT, self.cuts.gate.clone().write_owned())
                     .await
                     .map_err(|_| anyhow!("decisions in this partition took longer than {} ms to finish", HOLD_WAIT.as_millis()))?;
+                // An Overseer still collecting slices after a failover doesn't have its partition's
+                // data yet: restored to that position, it would wait for them forever. The role
+                // is read on both sides, as it may change while this looks: a hex marks itself as
+                // collecting before it becomes the Overseer, and forgets it as it stops being one.
+                let collecting = if self.is_writable() { self.rebuilding() } else { None };
+                if let Some(note) = collecting {
+                    return Err(anyhow!("{}", note));
+                }
+                if !self.is_writable() {
+                    return Err(anyhow!("this hex isn't its partition's Overseer"));
+                }
                 let (release, released) = oneshot::channel::<()>();
                 // Read under the hold: every decision recorded here is at or before it.
                 let position = CutPosition { partition: self.my_partition().unwrap_or(0), history: self.history_id(), seq: self.changes.published_seq() };
@@ -433,6 +444,24 @@ impl HexDBEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cut at an Overseer that doesn't have all its slices yet would restore a partition
+    /// that never answers.
+    #[tokio::test]
+    async fn no_cut_while_the_overseer_is_collecting_slices() {
+        let (engine, dir) = crate::engine::test_engine().await;
+        engine.replication.lock().unwrap().rebuilding = Some("collecting slices".into());
+        let refused = engine.answer_cut(CutCall::Hold(Ulid::generate())).await.unwrap_err();
+        assert!(refused.to_string().contains("collecting slices"), "{:#}", refused);
+        assert!(tokio::time::timeout(Duration::from_secs(1), engine.cuts.crossing()).await.is_ok(), "a refused hold holds nothing");
+
+        engine.replication.lock().unwrap().rebuilding = None;
+        let cut = Ulid::generate();
+        engine.answer_cut(CutCall::Hold(cut)).await.unwrap();
+        assert_eq!(engine.answer_cut(CutCall::Release(cut)).await.unwrap()["whole"], true);
+        engine.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn a_hold_stops_decisions_until_released_or_expired() {
