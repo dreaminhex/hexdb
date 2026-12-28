@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { IconKey, IconPlayerPause, IconPlayerPlay, IconPlugConnected, IconPlus, IconTrash } from "@tabler/icons-react"
+import { IconKey, IconListCheck, IconPlayerPause, IconPlayerPlay, IconPlugConnected, IconPlus, IconTrash } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
 import { ConfirmDialog } from "@/components/confirm-dialog"
@@ -11,6 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Textarea } from "@/components/ui/textarea"
 import { usePoll } from "@/hooks/use-poll"
 import { api, errorMessage, type McpAuth, type McpConnection, type McpProvider } from "@/lib/api"
 
@@ -21,6 +22,17 @@ const AUTH_LABELS: Record<McpAuth, string> = {
   bearer: "Access token",
   client_credentials: "OAuth service account",
 }
+
+/** Providers whose reads name something: what to list, and an example. */
+const RESOURCES: Record<string, { label: string; hint: string; example: string }> = {
+  github: { label: "Repositories it may read", hint: "One owner/name per line. It can't read any other.", example: "octo-org/octo-repo" },
+}
+
+const lines = (text: string) =>
+  text
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
 
 const when = (ms: number) => new Date(ms).toLocaleString()
 
@@ -50,17 +62,29 @@ function ServerDialog({ existing, providers, onClose, onSaved }: { existing: Mcp
   const [endpoint, setEndpoint] = useState(existing?.endpoint ?? "")
   const [auth, setAuth] = useState<McpAuth>(existing?.auth ?? provider.auth[0])
   const [roles, setRoles] = useState<string[]>(existing?.roles ?? [])
+  const [resources, setResources] = useState((existing?.resources ?? []).join("\n"))
+  const [perDay, setPerDay] = useState(existing?.calls_per_day === undefined ? "" : String(existing.calls_per_day))
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const scope = RESOURCES[providerId]
   const custom = providerId === CUSTOM.id
   const moved = !!existing && custom && endpoint !== existing.endpoint
 
   const save = async () => {
     setBusy(true)
     setError(null)
+    const scoped = scope ? { resources: lines(resources) } : {}
     try {
-      if (existing) await api.updateMcpConnection(existing.id, { revision: existing.revision, label, roles, ...(moved ? { endpoint } : {}) })
-      else await api.createMcpConnection({ id, provider: providerId, label, auth, roles, ...(custom ? { endpoint } : {}) })
+      if (existing)
+        await api.updateMcpConnection(existing.id, {
+          revision: existing.revision,
+          label,
+          roles,
+          ...scoped,
+          ...(moved ? { endpoint } : {}),
+          ...(perDay ? { calls_per_day: Number(perDay) } : {}),
+        })
+      else await api.createMcpConnection({ id, provider: providerId, label, auth, roles, ...scoped, ...(custom ? { endpoint } : {}) })
       toast.success(existing ? "Saved." : "Added, and disabled until you enable it.")
       onSaved()
       onClose()
@@ -76,7 +100,7 @@ function ServerDialog({ existing, providers, onClose, onSaved }: { existing: Mcp
       <DialogContent className="max-w-xl">
         <DialogHeader>
           <DialogTitle>{existing ? `Edit ${existing.label}` : "Add an MCP server"}</DialogTitle>
-          <DialogDescription>A new server starts disabled. Store its credential and test it before you enable it.</DialogDescription>
+          <DialogDescription>A new server starts disabled. Store its credential, test it and approve what it may read before you enable it.</DialogDescription>
         </DialogHeader>
         <div className="grid gap-3">
           <div className="grid grid-cols-2 gap-3">
@@ -131,6 +155,19 @@ function ServerDialog({ existing, providers, onClose, onSaved }: { existing: Mcp
             <Input id="m-endpoint" value={custom ? endpoint : provider.endpoint} disabled={!custom} onChange={(e) => setEndpoint(e.target.value)} placeholder="https://mcp.example.com/mcp" />
             {moved && <p className="text-destructive text-xs">Changing the address disables the server and deletes its stored credentials.</p>}
           </div>
+          {scope && (
+            <div className="grid gap-1.5">
+              <Label htmlFor="m-resources">{scope.label}</Label>
+              <Textarea id="m-resources" rows={3} className="font-mono text-sm" value={resources} onChange={(e) => setResources(e.target.value)} placeholder={scope.example} />
+              <p className="text-muted-foreground text-xs">{scope.hint}</p>
+            </div>
+          )}
+          {existing?.calls_per_day !== undefined && (
+            <div className="grid gap-1.5">
+              <Label htmlFor="m-per-day">Most calls per day</Label>
+              <Input id="m-per-day" type="number" min={1} max={100000} value={perDay} onChange={(e) => setPerDay(e.target.value)} />
+            </div>
+          )}
           <div className="grid gap-1.5">
             <Label>Roles whose users may use it</Label>
             <RolePicker value={roles} onChange={setRoles} />
@@ -251,12 +288,107 @@ function CredentialDialog({ server, onClose }: { server: McpConnection; onClose:
   )
 }
 
+const STATES = {
+  new: { label: "not approved", note: "" },
+  approved: { label: "approved", note: "" },
+  changed: { label: "changed", note: "The provider changed this tool since it was approved, so it isn't used. Approving it again accepts the tool as it is now." },
+  missing: { label: "not offered", note: "The server doesn't offer this tool to this credential." },
+  incompatible: { label: "doesn't fit", note: "The provider's tool now needs something HexDB doesn't send. It needs a newer HexDB." },
+} as const
+
+/** What a server may be used for: nothing until an administrator approves it here. */
+function OperationsDialog({ server, onClose, onSaved }: { server: McpConnection; onClose: () => void; onSaved: () => void }) {
+  const found = usePoll(() => api.discoverMcp(server.id), 0, [server.id])
+  // Until changed here, what's approved and unchanged stays ticked; a changed tool has to be ticked again.
+  const [chosen, setChosen] = useState<string[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const operations = found.data?.operations ?? []
+  const ticked = chosen ?? operations.filter((o) => o.state === "approved").map((o) => o.id)
+
+  const save = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const approved = operations.flatMap((o) => (ticked.includes(o.id) && o.fingerprint ? [{ id: o.id, fingerprint: o.fingerprint }] : []))
+      await api.updateMcpConnection(server.id, { revision: server.revision, operations: approved })
+      toast.success(approved.length ? "Approved." : "Nothing is approved now.")
+      onSaved()
+      onClose()
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle>What {server.label} may be used for</DialogTitle>
+          <DialogDescription>
+            HexDB asks the server which tools it offers now and calls none of them. Only what you approve here can be used, and only to read.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid gap-3 text-sm">
+          {found.loading && !found.data && <p className="text-muted-foreground">Asking the server...</p>}
+          {found.error && <p className="text-destructive">{errorMessage(found.error)}</p>}
+          {found.data && !found.data.ok && (
+            <p className="text-destructive">
+              The server couldn't be asked ({found.data.code}). {found.data.recovery}
+            </p>
+          )}
+          {operations.map((o) => {
+            const usable = o.state !== "missing" && o.state !== "incompatible"
+            return (
+              <label key={o.id} className="flex items-start gap-3 rounded-md border p-3">
+                <Checkbox
+                  className="mt-0.5"
+                  checked={usable && ticked.includes(o.id)}
+                  disabled={!usable}
+                  onCheckedChange={(on) => setChosen(on === true ? [...ticked, o.id] : ticked.filter((id) => id !== o.id))}
+                />
+                <span className="grid gap-1">
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium">{o.title}</span>
+                    <Badge variant={o.state === "approved" ? "default" : o.state === "new" ? "outline" : "destructive"}>{STATES[o.state].label}</Badge>
+                  </span>
+                  <span className="text-muted-foreground font-mono text-xs">{o.tool}</span>
+                  {STATES[o.state].note && <span className="text-xs">{STATES[o.state].note}</span>}
+                  {o.says_read_only === false && <span className="text-xs">The server doesn't describe this tool as read-only. Check what the credential allows.</span>}
+                </span>
+              </label>
+            )
+          })}
+          {found.data?.ok && operations.length === 0 && <p className="text-muted-foreground">HexDB has no reads for this server yet, so there is nothing to approve.</p>}
+          {!!found.data?.other_tools && (
+            <p className="text-muted-foreground text-xs">
+              The server offers {found.data.other_tools} other {found.data.other_tools === 1 ? "tool" : "tools"}, which HexDB never uses.
+            </p>
+          )}
+          {error && <p className="text-destructive">{error}</p>}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button disabled={busy || !operations.length} onClick={() => void save()}>
+            Save approvals
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 /** The Integrations page's MCP servers: which there are, who may use them, their credentials and tests. */
 export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: boolean }) {
   const servers = usePoll(() => api.mcpConnections(), 0)
   const providers = usePoll(() => api.mcpProviders(), 0)
   const [editing, setEditing] = useState<McpConnection | null | undefined>(undefined)
   const [credential, setCredential] = useState<McpConnection | null>(null)
+  const [reviewing, setReviewing] = useState<McpConnection | null>(null)
   const [deleting, setDeleting] = useState<McpConnection | null>(null)
   const [testing, setTesting] = useState<string | null>(null)
   const error = servers.error ?? providers.error
@@ -321,6 +453,11 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
                     <IconKey /> Credential
                   </Button>
                 )}
+                {isAdmin && (
+                  <Button size="sm" variant="ghost" onClick={() => setReviewing(s)}>
+                    <IconListCheck /> Reads
+                  </Button>
+                )}
                 {s.enabled
                   ? canAct && (
                       <Button size="sm" variant="ghost" onClick={() => void turn(s, false)}>
@@ -345,7 +482,11 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
               </div>
             </div>
             <div className="text-muted-foreground text-xs">
-              {s.id} · {s.endpoint} · {AUTH_LABELS[s.auth]} · roles: {s.roles.join(", ") || "administrators only"}
+              {s.id} · {s.endpoint} · {AUTH_LABELS[s.auth] ?? s.auth} · roles: {s.roles.join(", ") || "administrators only"}
+            </div>
+            <div className="text-muted-foreground text-xs">
+              Approved reads: {s.operations?.map((o) => o.id).join(", ") || "none, so it isn't used yet"}
+              {RESOURCES[s.provider] ? ` · repositories: ${s.resources?.join(", ") || "none"}` : ""}
             </div>
             <div className={`text-xs ${s.last_test && !s.last_test.ok ? "text-destructive" : "text-muted-foreground"}`}>
               {s.last_test ? `Last test ${when(s.last_test.at)}: ${s.last_test.ok ? "passed" : s.last_test.code}` : "Not tested yet"}
@@ -354,6 +495,7 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
         ))}
       </CardContent>
       {editing !== undefined && providers.data && <ServerDialog existing={editing} providers={providers.data} onClose={() => setEditing(undefined)} onSaved={() => servers.refresh()} />}
+      {reviewing && <OperationsDialog server={reviewing} onClose={() => setReviewing(null)} onSaved={() => servers.refresh()} />}
       {credential && <CredentialDialog server={credential} onClose={() => setCredential(null)} />}
       <ConfirmDialog
         open={!!deleting}
