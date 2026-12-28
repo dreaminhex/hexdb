@@ -98,13 +98,11 @@ impl Default for ExtractQueue {
     }
 }
 
-/// Copying file content from other hexes: manifests to fetch, counters, and
-/// a client for hex-to-hex requests.
+/// Manifests to fetch from other hexes and counters for the copies.
 pub struct FileSync {
     tx: mpsc::UnboundedSender<SyncItem>,
     rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<SyncItem>>>,
     scan: tokio::sync::Notify,
-    client: std::sync::OnceLock<Option<reqwest::Client>>,
     pub(crate) fetched: std::sync::atomic::AtomicU64,
     pub(crate) failed: std::sync::atomic::AtomicU64,
     /// How far this replica holds the content of the files it applied (see `content`).
@@ -127,7 +125,6 @@ impl Default for FileSync {
             tx,
             rx: std::sync::Mutex::new(Some(rx)),
             scan: tokio::sync::Notify::new(),
-            client: std::sync::OnceLock::new(),
             fetched: Default::default(),
             failed: Default::default(),
             content: Default::default(),
@@ -963,19 +960,6 @@ impl HexDBEngine {
         self.file_sync.scan.notify_one();
     }
 
-    fn lattice_http(&self) -> Option<reqwest::Client> {
-        self.file_sync
-            .client
-            .get_or_init(|| match crate::replication::lattice_client(&self.config, Duration::from_secs(120)) {
-                Ok(client) => Some(client),
-                Err(e) => {
-                    warn!("⚠️ Can't talk to other hexes for file content: {:#}", e);
-                    None
-                }
-            })
-            .clone()
-    }
-
     /// Copy a chunk from another hex (the Overseer first) and keep it.
     pub(crate) async fn fetch_chunk(&self, id: ChunkId) -> Result<Arc<Vec<u8>>> {
         match self.fetch_chunk_if_any(id).await {
@@ -999,12 +983,12 @@ impl HexDBEngine {
         if peers.is_empty() {
             return Err(anyhow!("no other hex is reachable"));
         }
-        let client = self.lattice_http().ok_or_else(|| anyhow!("no client for other hexes"))?;
+        let client = self.peer_client().await?;
         let path = format!("/lattice/chunks/{}", blobs::chunk_hex(&id));
         let mut last = None;
         for peer in peers {
             let url = format!("{}{}", crate::replication::peer_base_url(&peer), path);
-            match self.signed_get(&client, &url, &path).await {
+            match self.signed_get(client, &url, &path).await {
                 Ok(Some((compress, sealed))) => {
                     let Some(plain) = self.lattice_keys.open(&sealed, &id) else {
                         last = Some(anyhow!("hex '{}' sent a chunk this hex can't open", peer.name));
@@ -1053,6 +1037,7 @@ impl HexDBEngine {
             let signature = keys.sign_request_with(index, "GET", path, b"");
             let response = client
                 .get(url)
+                .timeout(Duration::from_secs(120))
                 .header(crate::replication::LATTICE_SIGNATURE_HEADER, &signature)
                 .header(crate::kms::MANAGED_KEY_HEADER, self.config.storage.key.key_id.as_str())
                 .send()

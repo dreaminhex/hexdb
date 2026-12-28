@@ -501,7 +501,8 @@ fn restore_moments(
             Ok(report) => report,
             Err(e) => bail!("restoring to the cut at moment {} ({}) failed: {:#} (seed {})", n, moment, e, seed),
         };
-        println!("soak: moment {}: cut {} at {} (asked {}; {} later cut(s) passed over), hexes {:?}", n, report.cut, report.time, moment, report.skipped.len(), report.hexes);
+        println!("soak: moment {}: cut {} at {} (asked {}, searched through {}, {} later cut(s) passed over), hexes {:?}", n, report.cut, report.time, moment, report.search_until, report.skipped.len(), report.hexes);
+        assert!(report.time <= report.search_until && report.search_until <= *moment, "restore went past its bound: {:?}", report);
         // One hex per partition, on the restored folders, as one lattice.
         let rports = [TestServer::free_port()?, TestServer::free_port()?];
         let mut restored = Vec::new();

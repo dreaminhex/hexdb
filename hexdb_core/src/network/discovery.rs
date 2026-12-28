@@ -132,6 +132,9 @@ pub struct PeerHex {
     /// The history (Overseer) this hex's data follows: its applied_seq counts in it.
     #[serde(default)]
     pub replication_source: String,
+    /// Changes of leading history since the partition began tracking them.
+    #[serde(default)]
+    pub history_generation: u64,
     /// The Fly.io Machine the hex runs on (`FLY_MACHINE_ID`), for hosted rolling updates.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub machine_id: String,
@@ -263,18 +266,19 @@ fn advertised(config: &HexConfig, endpoint: &str) -> String {
 pub async fn local_identity(engine: &HexDBEngine) -> PeerHex {
     let config = &engine.config;
     let lattice_config = engine.lattice_config();
-    let replication = if engine.is_writable() {
-        ("leading".to_string(), engine.changes.published_seq(), None)
-    } else {
+    let (replication, slices_held, replication_source, history_generation) = {
         let status = engine.replication.lock().unwrap();
-        (status.state.clone(), status.applied_seq, status.lag_ms(crate::clock::UtcTime::now()))
-    };
-    let (slices_held, replication_source) = {
-        let status = engine.replication.lock().unwrap();
+        let leading = engine.is_writable();
+        let replication = if leading {
+            ("leading".to_string(), engine.changes.published_seq(), None)
+        } else {
+            (status.state.clone(), status.applied_seq, status.lag_ms(crate::clock::UtcTime::now()))
+        };
         // A copy in progress says so even as the Overseer (a lone hex starts as
         // one), so every election, its own included, passes it over.
         let copying = status.history.as_deref().filter(|h| h.starts_with(crate::replication::INTERRUPTED_SYNC)).map(String::from);
-        (status.slices_held, copying.unwrap_or_else(|| if engine.is_writable() { engine.history_id() } else { status.history.clone().unwrap_or_default() }))
+        let source = copying.unwrap_or_else(|| if leading { engine.history_id() } else { status.history.clone().unwrap_or_default() });
+        (replication, status.slices_held, source, status.history_generation)
     };
     PeerHex {
         id: engine.id.to_string(),
@@ -306,6 +310,7 @@ pub async fn local_identity(engine: &HexDBEngine) -> PeerHex {
         slice_copies: config.replication.slice_copies.max(1),
         slices_held,
         replication_source,
+        history_generation,
         machine_id: crate::updates::machine_id(),
         update_method: crate::updates::local_update_method().into(),
         region: config.identity.effective_region(),
@@ -464,7 +469,10 @@ async fn answer_identity(engine: &HexDBEngine) -> PeerHex {
             if engine.is_writable() {
                 identity.applied_seq = engine.changes.published_seq();
                 identity.replication_state = "leading".into();
+                identity.replication_source = engine.history_id();
+                identity.history_generation = engine.history_generation();
             } else if let Ok(status) = engine.replication.try_lock() {
+                identity.history_generation = status.history_generation;
                 identity.applied_seq = status.applied_seq;
                 identity.replication_state = status.state.clone();
                 identity.slices_held = status.slices_held;
@@ -840,12 +848,15 @@ pub fn follower_role(local: &PeerHex) -> String {
     }
 }
 
-/// The candidates that hold the most of the lattice's history: those following
-/// the history most of them follow (a hex that never followed one counts only
-/// if none has), furthest along it, and among those, the ones fully copied
-/// rather than still in a full sync. Positions in different histories aren't
-/// compared: they count different things.
-fn most_current(candidates: Vec<&PeerHex>) -> Vec<&PeerHex> {
+/// Consider only the latest applied generation. A returning former leader can
+/// otherwise win a tie by history ID against the successor's sole surviving
+/// replica. Within a generation prefer the most common nonempty history,
+/// then the furthest position in it, then a completed copy. Sequence numbers
+/// in different histories count different things.
+fn most_current(mut candidates: Vec<&PeerHex>) -> Vec<&PeerHex> {
+    if let Some(latest) = candidates.iter().map(|c| c.history_generation).max() {
+        candidates.retain(|c| c.history_generation == latest);
+    }
     let mut by_source: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for c in candidates.iter().filter(|c| !c.replication_source.is_empty()) {
         *by_source.entry(c.replication_source.as_str()).or_default() += 1;
@@ -1083,8 +1094,8 @@ pub fn release_vote(engine: &HexDBEngine, candidate: &str) {
 }
 
 /// A peer of this hex's partition asks for its vote to take over (see `win_votes`). Granted
-/// unless this hex leads, sees another hex of the partition leading, is further along the
-/// same history than the candidate (it would lose writes this hex has), or voted for
+/// unless this hex leads, sees another hex of the partition leading, holds a newer
+/// generation or a later position in the candidate's history, or voted for
 /// another candidate recently.
 pub async fn grant_vote(engine: &HexDBEngine, candidate: &PeerHex) -> bool {
     if !engine.in_my_group(&candidate.id) || candidate.id == engine.id.to_string() || engine.role() == ROLE_OVERSEER {
@@ -1095,7 +1106,7 @@ pub async fn grant_vote(engine: &HexDBEngine, candidate: &PeerHex) -> bool {
         return false;
     }
     let me = local_identity(engine).await;
-    if me.replication_source == candidate.replication_source && me.applied_seq > candidate.applied_seq {
+    if me.history_generation > candidate.history_generation || (me.replication_source == candidate.replication_source && me.applied_seq > candidate.applied_seq) {
         return false;
     }
     take_vote(engine, &candidate.id, &lost_members(engine).await)
@@ -1204,6 +1215,71 @@ mod tests {
         assert!(engine.in_my_group("anyone"));
     }
 
+    // Soak 52212121289: A was down while B took over and C acknowledged B's
+    // write. Now B is down and A has missed all of B's history. A's history
+    // sorts first and its local sequence may even be higher than B's.
+    #[tokio::test]
+    async fn a_returning_overseer_cannot_displace_an_acknowledged_successor_write() {
+        use crate::engine::{test_engine, ReplicaCursor, ReplicaWrite};
+        use crate::partitioning::{Partition, PartitionMap};
+        let (a, dir_a) = test_engine().await;
+        let (b, dir_b) = test_engine().await;
+        let (c, dir_c) = test_engine().await;
+        let (a, b) = if a.history_id() < b.history_id() { (a, b) } else { (b, a) };
+        let low = (1u64 << 32) - 1;
+        let map = PartitionMap {
+            epoch: 2,
+            generations: Default::default(),
+            partitions: vec![
+                Partition { id: 0, slices: low, hexes: vec![a.id.to_string(), b.id.to_string(), c.id.to_string()] },
+                Partition { id: 1, slices: !low, hexes: vec!["other".into()] },
+            ],
+        };
+        for engine in [&a, &b, &c] {
+            engine.set_partition_map_for_test(map.clone());
+            engine.set_role(ROLE_HARVESTER);
+            let cursor = ReplicaCursor { source_id: a.history_id(), history_generation: 0, applied_seq: 1, held_slices: crate::slicing::ALL_SLICES };
+            engine.apply_replicated(vec![], Some(&cursor)).await.unwrap();
+            engine.restore_replication_state().await;
+        }
+        b.set_role(ROLE_OVERSEER);
+        let mut live = b.live();
+        live.min_acks = 1;
+        b.set_live(live);
+        let doc = crate::document::Document { id: Ulid::generate(), tessellation: "transfers".into(), data: Default::default(), ttl: None };
+        let key = crate::hex::DocKey::new("transfers", doc.id);
+        b.apply_replicated(vec![ReplicaWrite::Put(doc.clone())], None).await.unwrap();
+        let seq = b.changes.published_seq();
+        let cursor = ReplicaCursor { source_id: b.history_id(), history_generation: b.snapshot_meta().history_generation, applied_seq: seq, held_slices: crate::slicing::ALL_SLICES };
+        c.apply_replicated(vec![ReplicaWrite::Put(doc)], Some(&cursor)).await.unwrap();
+        b.record_replica_progress(&c.id.to_string(), seq);
+        b.wait_for_acks(seq, &["transfers"]).await.unwrap();
+        // Restore C's election state from storage, without a live copy of B.
+        *c.replication.lock().unwrap() = Default::default();
+        c.restore_replication_state().await;
+        let mut old = local_identity(&a).await;
+        old.applied_seq = seq + 100;
+        let current = local_identity(&c).await;
+        assert_eq!(current.history_generation, 1);
+        // Lose the first vote request, then let the two remaining peers talk.
+        let mut unreachable = current.clone();
+        unreachable.api_endpoint = "127.0.0.1:0".into();
+        assert!(!win_votes(&a, &old, &[unreachable]).await);
+        let stale_wins = elect_in_group(&a, &old, vec![current.clone()]) == ROLE_OVERSEER && grant_vote(&c, &old).await;
+        let elected = if stale_wins { &a } else { &c };
+        assert!(elected.read_latest(&key).await.unwrap().0.is_some(), "the elected history lost the confirmed transfer");
+        assert!(!grant_vote(&c, &old).await, "a stale candidate cannot win even with an incomplete view");
+        assert_eq!(elect_in_group(&c, &current, vec![old]), ROLE_OVERSEER);
+        assert!(grant_vote(&a, &current).await);
+        c.set_role(ROLE_OVERSEER);
+        assert_eq!(c.history_generation(), 2);
+        assert!(c.read_latest(&key).await.unwrap().0.is_some());
+        drop((a, b, c));
+        for dir in [dir_a, dir_b, dir_c] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     fn hex(id: &str, role: &str, preference: &str, ram_mb: u64) -> PeerHex {
         PeerHex {
             id: id.into(),
@@ -1229,6 +1305,7 @@ mod tests {
             slice_copies: 1,
             slices_held: crate::slicing::ALL_SLICES,
             replication_source: String::new(),
+            history_generation: 0,
             machine_id: String::new(),
             update_method: String::new(),
             region: String::new(),
@@ -1312,7 +1389,7 @@ mod tests {
         // 2.1.0 called slices shards; during an upgrade its announcements must still be understood.
         let mut old = serde_json::to_value(hex("a", ROLE_HARVESTER, "auto", 100)).unwrap();
         let fields = old.as_object_mut().unwrap();
-        for field in ["slicing", "slice_copies", "slices_held"] {
+        for field in ["slicing", "slice_copies", "slices_held", "history_generation"] {
             fields.remove(field);
         }
         fields.insert("sharding".into(), true.into());
@@ -1320,6 +1397,7 @@ mod tests {
         fields.insert("shards_held".into(), 0b1011u64.into());
         let read: PeerHex = serde_json::from_value(old).unwrap();
         assert!(read.slicing);
+        assert_eq!(read.history_generation, 0);
         assert_eq!(read.slice_copies, 2);
         assert_eq!(read.slices_held, 0b1011);
     }

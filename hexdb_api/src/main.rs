@@ -226,6 +226,7 @@ async fn server() -> anyhow::Result<()> {
         slice_copies: config.replication.slice_copies.max(1),
         slices_held: hexdb_core::slicing::ALL_SLICES,
         replication_source: String::new(),
+        history_generation: 0,
         machine_id: hexdb_core::updates::machine_id(),
         update_method: hexdb_core::updates::local_update_method().into(),
         region: config.identity.effective_region(),
@@ -281,6 +282,13 @@ async fn server() -> anyhow::Result<()> {
         error!("❌ Failed to hold integration delivery on restored data: {:#}", e);
         std::process::exit(1);
     }
+    // The provisional election knew neither the partition map nor the saved
+    // history. A split partition must vote before this hex can advertise leadership.
+    if !engine.partition_map().is_single() && engine.is_writable() {
+        engine.set_role(&hexdb_core::network::discovery::follower_role(&provisional));
+    }
+    // Advertise the saved history, position and held slices from the first probe.
+    engine.restore_replication_state().await;
     // Answer other hexes' discovery handshakes from here on. Bound here, so a
     // hex that can't be reached stops instead of running without its lattice.
     let discovery = bind_discovery(&config.network.discovery_endpoint).await?;
@@ -296,9 +304,6 @@ async fn server() -> anyhow::Result<()> {
             info!("🤝 Found the lattice on a second look.");
         }
     }
-    // A sliced replica's slices, history and position; one starting as the
-    // Overseer with only some slices collects the rest before serving data.
-    engine.restore_replication_state().await;
     // The election above ran before storage was open, so it couldn't know how
     // far along this hex is or which slices it holds. Run it again with what
     // was restored: a restarted Overseer that holds everything gets its role

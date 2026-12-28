@@ -893,8 +893,15 @@ async fn run() -> Result<()> {
                 // A split lattice: every partition at one cut, so cross-partition commits are whole.
                 let keys = Arc::new(keys);
                 let report = hexdb_core::restore::restore_to_cut(store, &prefix, until, &to, &config, keys.clone()).await?;
+                if let Some(requested) = until.filter(|t| *t > report.search_until) {
+                    println!(
+                        "Partition 0 could not prove the requested time {}. Searched for a common cut at or before {}.",
+                        when(requested),
+                        when(report.search_until)
+                    );
+                }
                 println!(
-                    "Restored the split lattice to cut {} ({}, the latest at or before the moment asked; cuts are taken every partitioning.cut_interval_ms), map epoch {}:",
+                    "Restored the split lattice to cut {} ({}, the latest available common cut), map epoch {}:",
                     report.cut,
                     when(report.time),
                     report.epoch

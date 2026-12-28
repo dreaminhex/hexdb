@@ -317,6 +317,7 @@ pub async fn changes(
         still_overseer(&engine)?;
         return Ok(Json(ChangeBatch {
             source_id: engine.history_id(),
+            history_generation: engine.history_generation(),
             changes,
             last_seq,
             published_seq: engine.changes.published_seq(),
@@ -345,6 +346,7 @@ pub async fn changes(
             still_overseer(&engine)?;
             return Ok(Json(ChangeBatch {
                 source_id: engine.history_id(),
+                history_generation: engine.history_generation(),
                 changes,
                 last_seq,
                 published_seq: engine.changes.published_seq(),
