@@ -1676,6 +1676,14 @@ export interface McpConnection {
 export interface McpApproval {
   id: string
   fingerprint: string
+  /** For a custom server's tool: what may go out, and what may come back. */
+  policy?: McpPolicy
+}
+
+export interface McpPolicy {
+  argument: string
+  values: string[]
+  fields: string[]
 }
 
 /** What HexDB can read through a provider, next to what its server offers now. */
@@ -1687,6 +1695,8 @@ export interface McpDiscovery extends ConnectionTest {
     state: "new" | "approved" | "changed" | "missing" | "incompatible"
     fingerprint: string | null
     says_read_only: boolean | null
+    /** A custom server's tool: its one text argument, or null when it takes something else. */
+    argument?: string | null
   }[]
   other_tools?: number
   complete?: boolean
@@ -1768,6 +1778,10 @@ export const api = {
   mcpConnections: () => request<{ connections: McpConnection[] }>("GET", "/integrations/mcp/connections").then((r) => r.connections),
   createMcpConnection: (c: NewMcpConnection) => request<McpConnection>("POST", "/integrations/mcp/connections", c),
   updateMcpConnection: (id: string, change: McpConnectionChange) => request<McpConnection>("PATCH", `/integrations/mcp/connections/${enc(id)}`, change),
+  /** Sign in at a provider as yourself: where to go, then the code it came back with. */
+  startMcpSignIn: (id: string) => request<{ authorization_url: string }>("POST", `/integrations/mcp/connections/${enc(id)}/oauth/start`),
+  finishMcpSignIn: (id: string, returned: { code: string; state: string; iss?: string }) =>
+    request<McpCredential>("POST", `/integrations/mcp/connections/${enc(id)}/oauth/finish`, returned),
   discoverMcp: (id: string) => request<McpDiscovery>("POST", `/integrations/mcp/connections/${enc(id)}/discover`),
   deleteMcpConnection: (id: string) => request<void>("DELETE", `/integrations/mcp/connections/${enc(id)}`),
   testMcpConnection: (id: string) => request<McpTest>("POST", `/integrations/mcp/connections/${enc(id)}/test`),

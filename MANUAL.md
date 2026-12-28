@@ -2414,6 +2414,7 @@ To set one up in the admin UI, under Integrations, MCP servers:
 1. *Add* it: the provider, a label, the roles whose users may use it, and what
    it may read (below).
 2. *Credential*: store the shared one. Give it read-only access at the provider.
+   With OAuth it's *Application* instead, and then *Sign in* (below).
 3. *Test*: signs in and counts the server's tools, calling none.
 4. *Reads*: HexDB shows what it can read there. Approve what you want used.
    Nothing else the server offers is ever used.
@@ -2422,9 +2423,13 @@ To set one up in the admin UI, under Integrations, MCP servers:
 | Provider | Credential |
 |---|---|
 | `microsoft-learn` | None |
-| `github` | `bearer`: a personal access token |
-| `atlassian` | `client_credentials`: an OAuth 2.0 service account's ID and secret |
-| `custom` | None or `bearer`; you give the address (`endpoint`) |
+| `github` | `bearer`: a personal access token, or `oauth` |
+| `atlassian` | `client_credentials`: an OAuth 2.0 service account's ID and secret; `oauth`; or `bearer` |
+| `stripe`, `notion`, `sentry`, `supabase`, `linear` | `oauth` |
+| `custom` | None, `bearer` or `oauth`; you give the address (`endpoint`) |
+
+The five OAuth-only presets were tested against made-up answers, not the real
+services. If a provider's tools don't match, that read stays off and says so.
 
 What a connection may read is a list, `resources`. A credential that can see
 more doesn't widen it, and an empty list allows none of these reads.
@@ -2432,25 +2437,46 @@ more doesn't widen it, and an empty list allows none of these reads.
 | Provider | An entry | What it reads |
 |---|---|---|
 | `microsoft-learn` | None | Searches Microsoft's public documentation, using only words from the question |
-| `github` | `owner/name` | A repository's latest release |
-| `atlassian` | `site:example.atlassian.net` and `cloud:<cloud ID>`, one of each, then `jira:OPS-12` or `confluence:<space ID>/<page ID>` for each item | An issue's status; a page's text |
+| `github` | `dreaminhex/hexdb`, the only one in 3.3 | The latest release |
+| `atlassian` | `site:example.atlassian.net` and `cloud:<cloud ID>`, one of each, then `jira:OPS-12` or `confluence:<space ID>/<page ID>` for each item | An issue's summary and status; a page's text |
+| `stripe` | `sandbox:<invoice ID>` | A sandbox invoice's status and amount |
+| `notion` | A page ID | The page's title and text |
+| `sentry` | `organization/project/issue`, all in one project | An issue's status, title and event count |
+| `supabase` | `development:<project ID>`, one project | Table and column names, no rows |
+| `linear` | An issue, such as `ENG-12` | Its status |
+| `custom` | None: each tool has its own limits (below) | The fields you name |
 
 | Request | What it does | Who |
 |---|---|---|
 | `GET /integrations/mcp/providers` | The providers and their addresses | `integrations` |
 | `GET /integrations/mcp/connections`, `.../{id}` | Connections, with the last test's result | `integrations` |
 | `POST /integrations/mcp/connections` | Create: `id`, `provider`, `label`, `auth`, `roles` (whose users may use it) | admin |
-| `PATCH .../{id}` | Change `label`, `roles`, `resources`, `operations` (the approved reads, each `id` and `fingerprint`), `calls_per_day`, `enabled` or a custom `endpoint`; needs the current `revision` | admin; `integrations` may only disable |
+| `PATCH .../{id}` | Change `label`, `roles`, `resources`, `operations` (the approved reads, each `id` and `fingerprint`, and `policy` for a custom server), `calls_per_day`, `enabled` or a custom `endpoint`; needs the current `revision` | admin; `integrations` may only disable |
 | `DELETE .../{id}` | Delete it and every credential stored for it | admin |
 | `PUT .../{id}/credential` | Store or replace a credential: `kind` with `token`, or with `client_id` and `client_secret`; `"shared": true` for everyone the connection allows | admin for a shared one; users with one of the connection's roles for their own |
 | `GET .../{id}/credential` | Kind, version, state and time of the stored credentials, never their contents | admin: all; others: their own |
 | `DELETE .../{id}/credential` | Delete your own, or the shared one with `?shared=true` | as for storing |
 | `POST .../{id}/test` | Sign in, count the server's tools, call none of them | `integrations` |
 | `POST .../{id}/discover` | The reads HexDB has for this server, each with its `state` and `fingerprint`; calls none of the server's tools | admin |
+| `POST .../{id}/oauth/start`, `.../oauth/finish` | Sign in at the provider as yourself; the admin UI's *Sign in* does both | users with one of the connection's roles |
 | `POST .../{id}/read` | Run one approved read without AI: `operation` and `input` | `integrations`, with one of the connection's roles |
 
 A user's own credential is used before the shared one. A service account is
 always shared.
+
+*OAuth.* Register an application with the provider, using the callback address
+the admin UI shows, and store its client ID (and secret, if it has one) under
+*Application*. It reads nothing itself: each user signs in with their own
+account, under *MCP servers* or on the Ask Tess page, and reads only what that
+account may see. Set `email.link_url` to the lattice's public `https` address
+first, and open the admin UI there. A sign-in lasts ten minutes and has to be
+started again after a failover. Replacing the application signs everyone out.
+
+*Custom servers.* HexDB offers only tools that say they only read, have a name
+starting with `get_`, `read_`, `lookup_`, `fetch_` or `list_`, and take one text
+argument. For each one you approve, list the values it may send and the fields
+that may come back. Everything else in an answer is dropped. A tool's name and
+description are the server's own claims, so check what it does first.
 
 *Approval.* An approval is for the tool as the server described it then: its
 name, its arguments and whether it says it only reads. If the provider changes

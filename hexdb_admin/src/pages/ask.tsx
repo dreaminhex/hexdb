@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
 import { IconAlertTriangle, IconExternalLink, IconSend, IconTool, IconTrash } from "@tabler/icons-react"
 
+import { McpSignIn } from "@/components/mcp-sign-in"
 import { TessIcon } from "@/components/tess-icon"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -98,9 +99,12 @@ function Answer({ text }: { text: string }) {
 const LOCAL = "local"
 
 const NOT_READY: Record<Exclude<McpChoice["state"], "ready">, string> = {
-  credential_needed: "needs a credential",
-  reconnect_needed: "needs its credential entered again",
+  credential_needed: "not signed in",
+  reconnect_needed: "has to be signed in again",
 }
+
+/** Providers each user signs in to themselves. Elsewhere an administrator stores the credential. */
+const SIGN_IN = new Set(["stripe", "notion", "sentry", "supabase", "linear"])
 
 const AI_NAMES: Record<string, string> = { anthropic: "Anthropic", openai: "OpenAI", github: "GitHub Models", azure_openai: "Azure OpenAI", openai_compatible: "an OpenAI-compatible server" }
 
@@ -346,6 +350,14 @@ export function AskPage() {
                 </SelectContent>
               </Select>
             </div>
+            {connections
+              .filter((c) => c.state !== "ready" && SIGN_IN.has(c.provider))
+              .map((c) => (
+                <p key={c.id} className="text-muted-foreground flex flex-wrap items-center gap-1 text-xs">
+                  {c.label} needs you to sign in with your own account.
+                  <McpSignIn id={c.id} label={c.label} onDone={() => void api.chatStatus().then(setStatus, () => undefined)} />
+                </p>
+              ))}
             <p id="ask-connection-note" className="text-muted-foreground text-xs">
               {chosen
                 ? `Search words from your question may go to ${chosen.provider_name}. What it returns goes to the lattice's AI provider${status?.ai_provider ? ` (${AI_NAMES[status.ai_provider] ?? status.ai_provider})` : ""}, like the data it looks up here.`
