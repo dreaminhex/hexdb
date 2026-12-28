@@ -423,6 +423,8 @@ pub struct HexDBEngine {
     pub(crate) partitions: crate::partitioning::PartitionState,
     /// Documents held by prepared cross-partition transactions (see `prepared`).
     pub(crate) prepared: prepared::PreparedState,
+    /// Live coordinators collecting the versions returned by their participants.
+    coordinating: std::sync::Mutex<std::collections::HashSet<Ulid>>,
     /// Bytes the data directory uses (refreshed by the metrics task and after flushes).
     pub(crate) disk_used: AtomicU64,
     /// Set once indexes are loaded at startup; snapshots are saved only after.
@@ -739,6 +741,7 @@ impl HexDBEngine {
             lattice_config: Default::default(),
             partitions: Default::default(),
             prepared: prepared::PreparedState::with_timeout(prepare_timeout),
+            coordinating: Default::default(),
             disk_used: AtomicU64::new(0),
             replica_progress: std::sync::Mutex::new(HashMap::new()),
             progress_notify: tokio::sync::Notify::new(),

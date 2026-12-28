@@ -7,7 +7,8 @@
 // crash at any point leaves enough to finish:
 //
 // - The coordinator's partition recovers its `_tx` records (`recover_transactions`): one
-//   still preparing after the prepare timeout is aborted; a decided one is sent again.
+//   still preparing after the prepare timeout is aborted; a decision left behind by
+//   its coordinator is sent again.
 // - A participant with a prepared record older than twice the timeout asks the
 //   coordinator for the decision (`resolve_prepared`). No `_tx` record means aborted: a
 //   transaction is begun before anything is prepared, and its record is only deleted once
@@ -100,6 +101,20 @@ fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
+/// Only the first finish gets the versions. Leave it to the live coordinator, including
+/// while it waits for replica acknowledgements. Cancellation or failure frees the record
+/// for recovery immediately, and a new Overseer starts with an empty set.
+struct ActiveCoordinator<'a> {
+    engine: &'a HexDBEngine,
+    tx: Ulid,
+}
+
+impl Drop for ActiveCoordinator<'_> {
+    fn drop(&mut self) {
+        self.engine.coordinating.lock().unwrap().remove(&self.tx);
+    }
+}
+
 impl HexDBEngine {
     /// Run a transaction across partitions, coordinated by this hex, the Overseer of
     /// partition `me`. Some(the version of each document written) once every partition has
@@ -147,6 +162,9 @@ impl HexDBEngine {
         }
         self.prepared.crash_point("prepared")?;
 
+        // Register before the decision becomes visible to either recovery path.
+        self.coordinating.lock().unwrap().insert(tx);
+        let _active = ActiveCoordinator { engine: self, tx };
         // Decide. Recovery may have aborted it meanwhile; then that stands.
         record.state = self.decide(&record, if commit { TxState::Committed } else { TxState::Aborted }).await?;
         if record.state == TxState::Aborted && commit {
@@ -269,6 +287,10 @@ impl HexDBEngine {
                 }
                 record.state = self.decide(&record, TxState::Aborted).await?;
             }
+            // Even an attempted abort can find that the live coordinator just committed.
+            if record.state == TxState::Committed && self.coordinating.lock().unwrap().contains(&record.tx) {
+                continue;
+            }
             // Act on a decision only once it's replicated: a successor without it would
             // find the transaction preparing, and abort it.
             let (_, seq) = self.read_latest(&DocKey::new(TX_TESSELLATION, record.tx)).await?;
@@ -284,13 +306,15 @@ impl HexDBEngine {
     }
 
     /// The decision for `tx`, asked by a participant: Some(true) committed, Some(false)
-    /// aborted or unknown (never begun, or long finished), None while it's being decided.
+    /// aborted or unknown (never begun, or long finished), None while it's being decided
+    /// or its coordinator is still collecting the versions.
     pub(crate) async fn tx_decision(&self, tx: Ulid) -> Result<Option<bool>> {
         let (doc, seq) = self.read_latest(&DocKey::new(TX_TESSELLATION, tx)).await?;
         let Some(doc) = doc else { return Ok(Some(false)) };
         let record: TxRecord = record_of(&doc)?;
         match record.state {
             TxState::Preparing => Ok(None),
+            TxState::Committed if self.coordinating.lock().unwrap().contains(&tx) => Ok(None),
             state => {
                 self.wait_for_acks(seq, &[TX_TESSELLATION]).await?;
                 Ok(Some(state == TxState::Committed))
@@ -727,6 +751,15 @@ mod tests {
         }
 
         async fn finish(&self, partition: u32, tx: Ulid, commit: bool) -> Result<Vec<(DocKey, u64)>> {
+            if self.fault("recover", partition).is_some() {
+                // Run both recovery paths between the decision and the live finish.
+                self.engines[0].recover_transactions(self).await?;
+                let participant = &self.engines[partition as usize];
+                let timeout = participant.prepared.timeout();
+                participant.prepared.set_timeout(Duration::ZERO);
+                participant.resolve_prepared(self).await?;
+                participant.prepared.set_timeout(timeout);
+            }
             let fault = self.fault("finish", partition);
             if fault == Some(false) {
                 return Err(anyhow!("unreachable"));
@@ -1084,8 +1117,13 @@ mod tests {
             ]
         };
 
+        // Recovery must leave a live coordinator the versions for its answer and replay.
+        net.faults.lock().unwrap().push(("recover", 0, false));
         let first = net.engines[0].run_transaction(&ops(30), Some(key("t")), &net).await.unwrap();
         assert!(!first.replayed);
+        for (i, id) in [a, b].into_iter().enumerate() {
+            assert_eq!(first.value.results[i].version.map(|v| v.seq), Some(balance(&net.engines[i], id).await.1));
+        }
         let again = net.engines[0].run_transaction(&ops(30), Some(key("t")), &net).await.unwrap();
         assert!(again.replayed, "the retry replays the stored result");
         assert_eq!(again.value, first.value);
