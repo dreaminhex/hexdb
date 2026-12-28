@@ -1,6 +1,6 @@
 # External MCP connections for Ask (3.3)
 
-Status: approved 2026-12-28. Stage 1 (the transport) is built; see [Progress](#progress). The maintainer's decisions are at the end.
+Status: approved 2026-12-28. The transport and credential storage are built; see [Progress](#progress). The maintainer's decisions are at the end.
 
 This note takes the 3.3.0 handoff spec ("External MCP connections and Playground demos", updated 2026-12-28 with the Atlassian demo data) and fits it to the code as it stands. Where it departs from that spec, it says so and why.
 
@@ -171,7 +171,7 @@ Regression tests, in stage 3: on an Oracle, opening an MCP credential fails; a q
 
 ## Playground demos
 
-The spec puts `POST /playground/mcp/demo` in HexDB. The proposal is to keep it in the website, whose server functions already stand between visitors and the playground:
+The spec puts `POST /playground/mcp/demo` in HexDB. It stays in the website instead, whose server functions already stand between visitors and the playground:
 
 - **HexDB** gets one general route, `POST /integrations/mcp/connections/{id}/read`: run one approved operation without a model, through the same policy and client as Ask. Administrators use it as the explicit read test. The website's server calls it for live demos.
 - **The website** owns the scenario IDs, fixtures, comparison code, badges, 5-minute cache and per-visitor limit. A visitor sends only a scenario ID.
@@ -218,6 +218,7 @@ Not in 3.3: remote writes, more than one connection per question, scheduled impo
 ## Progress
 
 - **Stage 1, 2026-12-28: done.** `hexdb_core/src/mcp_client/transport.rs`, tested by `hexdb_tests/tests/mcp_client.rs` against `hexdb_tests/src/mcp_mock.rs`. Nothing calls it yet, so the server behaves as before. No live server has been called. The Atlassian snapshot from the spec is in `hexdb_tests/fixtures/mcp/`; the shape of the answers around it is ours until a real one has been seen.
+- **Stage 3's credential storage, 2026-12-28: done, ahead of stage 2** at the maintainer's request. `hexdb_core/src/mcp_client/store.rs` (connections, sealed credentials, the one place they're opened) and `token.rs` (a service account's access tokens), with the management API under `/integrations/mcp` and `integrations.mcp.enabled`, off by default. Tested by `hexdb_tests/tests/mcp_connections.rs`, which includes an Oracle: asked to use a credential, it hands the request to the Overseer, and the provider sees that one call. Providers so far: Microsoft Learn, GitHub, Atlassian, Custom. No live provider has been called, and no approved operations exist yet, so Ask can't use a connection.
 
 ## Decisions (maintainer, 2026-12-28)
 

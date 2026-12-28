@@ -8,6 +8,7 @@ use axum::{
 use hexdb_core::integrations::{
     DeliveryIntent, ImportJob, IntegrationConnection, NotificationRule, RestoredWork,
 };
+use hexdb_core::mcp_client::store::{McpConnectionChange, NewMcpConnection, NewMcpCredential, PROVIDERS};
 use serde_json::json;
 use serde::Deserialize;
 use ulid::Ulid;
@@ -294,4 +295,59 @@ pub async fn reconcile_delivery(Path(partition): Path<u32>, State(engine): Engin
         _ => return Err(ApiError::invalid("action must be release_hold (with restored) or resume_capture.")),
     };
     Ok(Json(control).into_response())
+}
+
+// --- external MCP servers (see `hexdb_core::mcp_client`) ----------------------------
+
+/// The servers HexDB knows, and how each signs in.
+pub async fn mcp_providers(State(_): Engine, Auth(principal): Auth) -> ApiResult {
+    require_manage(&principal)?;
+    Ok(Json(json!({"providers": PROVIDERS})).into_response())
+}
+
+pub async fn mcp_connections(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    Ok(Json(json!({"connections": engine.list_mcp_connections(&principal).await?})).into_response())
+}
+
+pub async fn create_mcp_connection(State(engine): Engine, Auth(principal): Auth, body: Result<Json<NewMcpConnection>, JsonRejection>) -> ApiResult {
+    Ok(Json(engine.create_mcp_connection(input(body)?, &principal).await?).into_response())
+}
+
+pub async fn mcp_connection(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    Ok(Json(engine.get_mcp_connection(&id, &principal).await?).into_response())
+}
+
+pub async fn update_mcp_connection(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth, body: Result<Json<McpConnectionChange>, JsonRejection>) -> ApiResult {
+    Ok(Json(engine.update_mcp_connection(&id, input(body)?, &principal).await?).into_response())
+}
+
+pub async fn delete_mcp_connection(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    engine.delete_mcp_connection(&id, &principal).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+}
+
+/// Which credentials are stored (never what's in them): the caller's own, or every one
+/// for an administrator.
+pub async fn mcp_credentials(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    Ok(Json(json!({"credentials": engine.list_mcp_grants(&id, &principal).await?})).into_response())
+}
+
+pub async fn put_mcp_credential(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth, body: Result<Json<NewMcpCredential>, JsonRejection>) -> ApiResult {
+    Ok(Json(engine.put_mcp_credential(&id, input(body)?, &principal).await?).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct WhichCredential {
+    #[serde(default)]
+    shared: bool,
+}
+
+pub async fn delete_mcp_credential(Path(id): Path<String>, Query(which): Query<WhichCredential>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    engine.delete_mcp_credential(&id, which.shared, &principal).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+}
+
+/// Reach the server with the stored credential and count its tools; calls none of them.
+pub async fn test_mcp_connection(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    Ok(Json(engine.test_mcp_connection(&id, &principal).await?).into_response())
 }

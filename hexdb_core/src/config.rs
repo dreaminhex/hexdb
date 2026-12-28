@@ -295,6 +295,11 @@ pub struct IntegrationsConfig {
     /// HubSpot's API, for imports. Change it only for a relay or a test.
     #[serde(default = "default_hubspot_api")]
     pub hubspot_api: String,
+    /// Where the MCP providers in the catalog are reached instead of their own addresses:
+    /// `<relay>/<provider>/mcp`, and `/token` for access tokens. For a relay or a test;
+    /// it receives the credentials. Empty: the providers themselves.
+    #[serde(default)]
+    pub mcp_relay: String,
 }
 
 impl Default for IntegrationsConfig {
@@ -306,6 +311,7 @@ impl Default for IntegrationsConfig {
             slack_hosts: default_slack_hosts(),
             private_networks: false,
             hubspot_api: default_hubspot_api(),
+            mcp_relay: String::new(),
         }
     }
 }

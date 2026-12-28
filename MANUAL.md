@@ -2123,6 +2123,7 @@ retention_days = 30    # how long finished deliveries are kept
 concurrency = 4        # sends in flight per hex (one at a time per connection)
 slack_hosts = ["hooks.slack.com"]  # hosts a Slack webhook may be on
 hubspot_api = "https://api.hubapi.com"  # HubSpot's API (change only for a relay)
+mcp_relay = ""                   # reach MCP providers through a relay; it receives the credentials
 private_networks = false  # true lets webhooks and the HubSpot API use http and private addresses (a relay)
 ```
 
@@ -2395,6 +2396,62 @@ Setting one up:
 **Can a plugin write back to the tessellation it watches?** Yes, with `[access]`. Guard against loops: skip changes your plugin made, for example by checking a field it sets.
 
 **How do I ship the audit trail to a SIEM?** Use a `stream` plugin with `audit = true` and `tessellations = []` (or just `_audit`).
+
+### External MCP servers
+
+HexDB can connect to other companies' MCP servers. (Its own MCP server, at
+`/mcp`, is separate and offers none of their tools.) An administrator makes a
+connection, stores a credential for it and tests it. Nothing is sent anywhere
+until `integrations.mcp.enabled` is on, and a connection starts disabled.
+
+| Provider | Credential |
+|---|---|
+| `microsoft-learn` | None |
+| `github` | `bearer`: a personal access token |
+| `atlassian` | `client_credentials`: an OAuth 2.0 service account's ID and secret |
+| `custom` | None or `bearer`; you give the address (`endpoint`) |
+
+| Request | What it does | Who |
+|---|---|---|
+| `GET /integrations/mcp/providers` | The providers and their addresses | `integrations` |
+| `GET /integrations/mcp/connections`, `.../{id}` | Connections, with the last test's result | `integrations` |
+| `POST /integrations/mcp/connections` | Create: `id`, `provider`, `label`, `auth`, `roles` (whose users may use it) | admin |
+| `PATCH .../{id}` | Change `label`, `roles`, `enabled` or a custom `endpoint`; needs the current `revision` | admin; `integrations` may only disable |
+| `DELETE .../{id}` | Delete it and every credential stored for it | admin |
+| `PUT .../{id}/credential` | Store or replace a credential: `kind` with `token`, or with `client_id` and `client_secret`; `"shared": true` for everyone the connection allows | admin for a shared one; users with one of the connection's roles for their own |
+| `GET .../{id}/credential` | Kind, version, state and time of the stored credentials, never their contents | admin: all; others: their own |
+| `DELETE .../{id}/credential` | Delete your own, or the shared one with `?shared=true` | as for storing |
+| `POST .../{id}/test` | Sign in, count the server's tools, call none of them | `integrations` |
+
+A user's own credential is used before the shared one. A service account is
+always shared.
+
+*What protects a credential.* It's encrypted with the lattice key and bound to
+its connection, user and address. No API returns it, and it isn't in errors,
+logs or the audit trail, which records who stored, replaced, deleted or tested
+one and its version. Replacing one takes effect on the next call. Changing a
+custom server's address deletes its credentials. Deleting a user deletes
+theirs. Deleting a credential in HexDB doesn't revoke it at the provider; do
+that there too.
+
+*Where it's used.* Only the Overseer (partition zero's, in a split lattice)
+opens credentials and calls the servers. Every hex, the Oracle included, holds
+the encrypted records and the lattice key, so this is a rule in HexDB's code,
+not cryptographic isolation: protect an Oracle like any other hex. A service
+account's access tokens are kept in the Overseer's memory only.
+
+*After a restore or a clone,* every connection is disabled and every credential
+must be entered again, so a copy never uses the original's.
+
+*What a call may do.* `https` to public addresses only, no redirects, 3 seconds
+to connect and 10 in all, at most 1 MiB per answer. For servers on your own
+network, set `private_networks` under `[integrations]`; it also allows `http`,
+which sends the credential unencrypted.
+
+A failed test says why (`code`): `mcp_reauthorization_required` (enter the
+credential again), `mcp_denied` (its scopes or access), `mcp_throttled`,
+`mcp_timeout`, `mcp_unavailable`, `mcp_destination_blocked`,
+`mcp_unsupported_version` or `mcp_invalid_response`.
 
 ## 19. Security
 
@@ -3359,6 +3416,7 @@ hexdb config rollback 3 -m "bad key"
 | `ai.embeddings.model`, `base_url`, `api_key` | empty | Embedding model, API base URL and key (empty key with `same`: `ai.api_key`) |
 | `ai.embeddings.user_daily_tokens` | 200,000 | Tokens one user's similarity searches by text may use per day (0: no limit) |
 | `a2a.enabled` | false | Answer other agents over A2A (needs `ai.chat.enabled`; see [A2A](#a2a-agent2agent)) |
+| `integrations.mcp.enabled` | false | Let the lattice read from external MCP servers through the connections an administrator sets up (see [External MCP servers](#external-mcp-servers)) |
 | `streams.private_networks` | false | Let stream destinations reach private, loopback and link-local addresses (see [Streams](#15-streams)) |
 | `a2a.push_private_networks` | false | Let A2A webhooks use `http` and private addresses (see [A2A](#a2a-agent2agent)) |
 | `oauth.issuer`, `oauth.audience` | empty | Accept access tokens from this OpenID Connect provider for this audience (see [OAuth](#oauth-access-tokens)) |

@@ -8,7 +8,12 @@
 // `transport` talks to one server: it finds out which protocol revision the server
 // speaks, lists its tools and calls one, once. It knows nothing about users, roles or
 // which tools are approved.
+//
+// `store` keeps the connections administrators set up and their credentials, sealed,
+// and is the only place one is opened. `token` gets a service account's access tokens.
 
+pub mod store;
+mod token;
 pub mod transport;
 
 pub use transport::{Connection, Failure, Limits, Listing, Reply, Target, Tool};

@@ -90,6 +90,18 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// A 429, from its Retry-After header: seconds, or a date.
+    pub(super) fn throttled(retry_after: Option<&str>) -> Failure {
+        let wait = retry_after.and_then(|v| {
+            let v = v.trim();
+            v.parse::<u64>().ok().map(|s| s.saturating_mul(1000)).or_else(|| {
+                let at = jiff::fmt::rfc2822::parse(v).ok()?.timestamp().as_millisecond();
+                Some((at - jiff::Timestamp::now().as_millisecond()).max(0) as u64)
+            })
+        });
+        Failure::Throttled(wait.unwrap_or(DEFAULT_RETRY_AFTER_MS).min(MAX_RETRY_AFTER_MS))
+    }
+
     /// The stable code the API reports.
     pub fn code(&self) -> &'static str {
         match self {
@@ -181,7 +193,7 @@ impl Connection {
     }
 
     async fn open_inner(target: &Target, limits: Limits, deadline: Instant) -> Result<Connection, Failure> {
-        let (host, addrs) = check(target).await?;
+        let (host, addrs) = check_destination(&target.endpoint, &target.hosts, target.private_networks).await?;
         let http = egress::pinned_builder(&host, &addrs, limits.total)
             .connect_timeout(limits.connect)
             .retry(reqwest::retry::never())
@@ -291,15 +303,14 @@ async fn in_time<T>(deadline: Instant, work: impl Future<Output = Result<T, Fail
     tokio::time::timeout_at(deadline, work).await.unwrap_or(Err(Failure::Timeout))
 }
 
-/// The endpoint's host and addresses, if HexDB may call it.
-async fn check(target: &Target) -> Result<(String, Vec<std::net::SocketAddr>), Failure> {
-    let url = &target.endpoint;
-    let scheme_ok = url.scheme() == "https" || (target.private_networks && url.scheme() == "http");
+/// An address's host and what it resolves to, if HexDB may call it.
+pub(super) async fn check_destination(url: &Url, hosts: &[String], private_networks: bool) -> Result<(String, Vec<std::net::SocketAddr>), Failure> {
+    let scheme_ok = url.scheme() == "https" || (private_networks && url.scheme() == "http");
     let host = url.host_str().ok_or(Failure::Blocked)?;
-    if !scheme_ok || url.fragment().is_some() || !target.hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) || crate::lattice_config::is_metadata_host(url.as_str()) {
+    if !scheme_ok || url.fragment().is_some() || !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) || crate::lattice_config::is_metadata_host(url.as_str()) {
         return Err(Failure::Blocked);
     }
-    match egress::check(url, target.private_networks, "integrations.private_networks").await {
+    match egress::check(url, private_networks, "integrations.private_networks").await {
         Ok(checked) => Ok(checked),
         Err(_) if egress::resolve(url).await.is_err() => Err(Failure::Unavailable("dns")),
         Err(_) => Err(Failure::Blocked),
@@ -364,15 +375,7 @@ impl Gate {
             StreamableHttpError::AuthRequired(_) => Failure::Reauthorize,
             StreamableHttpError::InsufficientScope(_) => Failure::Denied,
             StreamableHttpError::HttpStatus(status) if status.status == 429 => {
-                // Seconds, or a date.
-                let wait = status.retry_after.as_deref().and_then(|v| {
-                    let v = v.trim();
-                    v.parse::<u64>().ok().map(|s| s.saturating_mul(1000)).or_else(|| {
-                        let at = jiff::fmt::rfc2822::parse(v).ok()?.timestamp().as_millisecond();
-                        Some((at - jiff::Timestamp::now().as_millisecond()).max(0) as u64)
-                    })
-                });
-                Failure::Throttled(wait.unwrap_or(DEFAULT_RETRY_AFTER_MS).min(MAX_RETRY_AFTER_MS))
+                Failure::throttled(status.retry_after.as_deref())
             }
             StreamableHttpError::HttpStatus(_) => Failure::Unavailable("server_error"),
             StreamableHttpError::Client(e) if e.is_timeout() => Failure::Timeout,

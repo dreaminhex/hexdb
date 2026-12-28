@@ -301,6 +301,8 @@ pub struct HexDBEngine {
     pub(crate) users_lock: Mutex<()>,
     /// Serializes integration configuration changes and their reference checks.
     pub(crate) integrations_lock: Mutex<()>,
+    /// Service accounts' access tokens for MCP servers, in memory only.
+    pub(crate) mcp_tokens: crate::mcp_client::store::AccessTokens,
     /// Integration delivery (see `crate::integrations`): what commits capture, the worker's
     /// wake-ups and schedule, the adapters, and sends under way.
     pub(crate) integration_capture: std::sync::RwLock<Arc<crate::integrations::CaptureIndex>>,
@@ -668,6 +670,7 @@ impl HexDBEngine {
             inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
             users_lock: Mutex::new(()),
             integrations_lock: Mutex::new(()),
+            mcp_tokens: Default::default(),
             integration_capture: Default::default(),
             integration_refresh_pending: Default::default(),
             integration_missed: AtomicU64::new(0),

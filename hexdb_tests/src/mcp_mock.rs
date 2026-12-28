@@ -2,7 +2,8 @@
 //
 // It speaks the current protocol revision (no handshake) or an older one (`initialize`
 // and a session), records every request, and answers `tools/call` from a script: well,
-// badly, late or not at all. No vendor account is involved.
+// badly, late or not at all. It can require a token, and issue them to a service account
+// (`POST .../token`). No vendor account is involved.
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -42,6 +43,7 @@ pub enum McpReply {
 #[derive(Clone, Debug)]
 pub struct McpRequest {
     pub http_method: String,
+    pub path: String,
     pub headers: HashMap<String, String>,
     pub body: Value,
 }
@@ -59,7 +61,18 @@ pub struct SimulatedMcp {
     state: Arc<State>,
 }
 
+/// Who a server lets in.
+#[derive(Default)]
+struct Access {
+    /// The bearer token MCP requests need, when set.
+    token: Option<String>,
+    /// The service account tokens are issued to: its ID, its secret, how long they last (s).
+    account: Option<(String, String, u64)>,
+    issued: usize,
+}
+
 struct State {
+    access: Mutex<Access>,
     version: String,
     tools: Vec<Value>,
     page_size: usize,
@@ -90,6 +103,7 @@ impl SimulatedMcp {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let state = Arc::new(State {
+            access: Mutex::default(),
             version: version.into(),
             tools,
             page_size,
@@ -107,6 +121,23 @@ impl SimulatedMcp {
             }
         });
         Ok(SimulatedMcp { url, state })
+    }
+
+    /// Refuse MCP requests without this bearer token.
+    pub fn require_token(&self, token: &str) {
+        self.state.access.lock().unwrap().token = Some(token.into());
+    }
+
+    /// Issue tokens to this service account, and refuse MCP requests without the last one.
+    pub fn require_account(&self, id: &str, secret: &str, expires_in: u64) {
+        let mut access = self.state.access.lock().unwrap();
+        access.account = Some((id.into(), secret.into(), expires_in));
+        access.token = Some("none-issued-yet".into());
+    }
+
+    /// How many tokens were asked for.
+    pub fn token_requests(&self) -> usize {
+        self.received().iter().filter(|r| r.path.ends_with("/token")).count()
     }
 
     /// Answer the next `tools/call` like this (a plain result when nothing is queued).
@@ -143,7 +174,8 @@ impl State {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line)?;
-        let http_method = line.split(' ').next().unwrap_or_default().to_string();
+        let mut words = line.split(' ').map(str::to_string);
+        let (http_method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
         let mut headers = HashMap::new();
         loop {
             let mut line = String::new();
@@ -156,7 +188,9 @@ impl State {
         }
         let mut body = vec![0; headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)];
         reader.read_exact(&mut body)?;
-        let request = McpRequest { http_method, headers, body: serde_json::from_slice(&body).unwrap_or(Value::Null) };
+        // A form is kept as a string.
+        let body = serde_json::from_slice(&body).unwrap_or_else(|_| if body.is_empty() { Value::Null } else { json!(String::from_utf8_lossy(&body)) });
+        let request = McpRequest { http_method, path, headers, body };
         self.received.lock().unwrap().push(request.clone());
         let mut out = reader.into_inner();
         let always = self.always.lock().unwrap().clone();
@@ -166,7 +200,29 @@ impl State {
         if request.http_method != "POST" {
             return http(&mut out, "405 Method Not Allowed", "", "");
         }
+        if request.path.ends_with("/token") {
+            return self.issue_token(&mut out, &request);
+        }
+        let expected = self.access.lock().unwrap().token.as_ref().map(|t| format!("Bearer {t}"));
+        if expected.is_some_and(|expected| request.headers.get("authorization") != Some(&expected)) {
+            // Quotes what it was sent, as a careless server might.
+            let sent = request.headers.get("authorization").cloned().unwrap_or_default();
+            return http(&mut out, "401 Unauthorized", "www-authenticate: Bearer\r\ncontent-type: text/plain\r\n", &format!("refused {sent}"));
+        }
         self.answer(&mut out, &request)
+    }
+
+    fn issue_token(&self, out: &mut TcpStream, request: &McpRequest) -> Result<()> {
+        let mut access = self.access.lock().unwrap();
+        let form = request.body.as_str().unwrap_or_default();
+        let Some((id, secret, expires_in)) = access.account.clone() else { return http(out, "404 Not Found", "", "") };
+        if form != format!("grant_type=client_credentials&client_id={id}&client_secret={secret}") {
+            return http(out, "401 Unauthorized", "content-type: application/json\r\n", &json!({ "error": "invalid_client", "error_description": form }).to_string());
+        }
+        access.issued += 1;
+        let token = format!("access-token-{}", access.issued);
+        access.token = Some(token.clone());
+        json_reply(out, &json!({ "access_token": token, "token_type": "Bearer", "expires_in": expires_in }).to_string())
     }
 
     fn answer(&self, out: &mut TcpStream, request: &McpRequest) -> Result<()> {
