@@ -290,7 +290,7 @@ function IndexAdvice({ tessellation, onChanged }: { tessellation: string; onChan
           {loading === "rules" ? <IconLoader2 className="animate-spin" /> : <IconBulb />} From recent queries
         </Button>
         <Button variant="outline" size="sm" disabled={!!loading} onClick={() => void load(true)} title="Sends the query shapes (field names, never values) to Claude">
-          {loading === "ai" ? <IconLoader2 className="animate-spin" /> : <IconSparkles />} Ask Claude
+          {loading === "ai" ? <IconLoader2 className="animate-spin" /> : <IconSparkles />} Ask Tess
         </Button>
       </div>
       {error && <p className="text-destructive text-sm">{error}</p>}

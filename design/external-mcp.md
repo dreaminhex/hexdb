@@ -222,10 +222,21 @@ Not in 3.3: remote writes, more than one connection per question, scheduled impo
 - **Stage 1, 2026-12-28: done.** `hexdb_core/src/mcp_client/transport.rs`, tested by `hexdb_tests/tests/mcp_client.rs` against `hexdb_tests/src/mcp_mock.rs`. Nothing calls it yet, so the server behaves as before. No live server has been called. The Atlassian snapshot from the spec is in `hexdb_tests/fixtures/mcp/`; the shape of the answers around it is ours until a real one has been seen.
 - **Stage 3's credential storage, 2026-12-28: done, ahead of stage 2** at the maintainer's request. `hexdb_core/src/mcp_client/store.rs` (connections, sealed credentials, the one place they're opened) and `token.rs` (a service account's access tokens), with the management API under `/integrations/mcp` and `integrations.mcp.enabled`, off by default. Tested by `hexdb_tests/tests/mcp_connections.rs`, which includes an Oracle: asked to use a credential, it hands the request to the Overseer, and the provider sees that one call. Providers so far: Microsoft Learn, GitHub, Atlassian, Custom. No live provider has been called, and no approved operations exist yet, so Tess can't use a connection.
 
+- **Admin UI and demos, 2026-12-28: built, checked against a made-up API only.** The MCP servers tab limits, tests and approves reads; Ask has the *Also read from* picker and shows sources. Custom servers take limits per tool, and OAuth providers an application and a sign-in. The website has all eight demos, simulated and off by default, with fixed live reads ready for GitHub, Atlassian and Microsoft Learn. Run against the runtime (3ad0471) with Microsoft Learn: setup, test, approval and a read in the admin UI, and the website's live demo with a non-admin key. The rest ran against a made-up API.
+- **OAuth sign-in doesn't complete in a browser: open, runtime.** Seen with Chromium against the real server on 2026-12-28. Two causes, both on the callback page (`mcp_callback` in `hexdb_api/src/integrations.rs`):
+  1. `security_headers` (`hexdb_api/src/auth.rs`) replaces the page's `Content-Security-Policy` with `default-src 'none'`, so its script never runs, and the code stays in the address bar. Let that one path keep its own policy, preferably with a hash or a script file rather than `'unsafe-inline'`.
+  2. Every response carries `Cross-Origin-Opener-Policy: same-origin`, so once the window has been to the provider, `window.opener` is null and `postMessage` has nowhere to go. Send the same object on `new BroadcastChannel("hexdb-mcp-oauth")` instead. It reaches same-origin tabs only, and the code is bound to its session and `state`. The admin UI already listens there and ignores any other `state`. Keep the opener policy as it is.
+
+  A test should load the callback through the real server and check the policy it's sent with; the present one calls `finish` directly.
+
 ## Decisions (maintainer, 2026-12-28)
 
 1. **Presets:** all eight plus Custom, labeled by how each was tested.
 2. **Demos:** all eight, simulated until each live connection passes its own test.
 3. **Sealed credentials on the Oracle:** accepted, never opened there, and documented as a rule in the code rather than cryptographic isolation. Keys per role may come later.
 4. **Credential storage:** sealed in the lattice for every provider, set in the admin UI or the API. No environment variables. The Atlassian service account is ready; the maintainer enters it in the admin UI once this is built.
-5. **Who builds it:** one agent, stage by stage, a commit after each.
+5. **Who builds it:** superseded the same day. Codex builds the Rust runtime (`features/3.3.0-runtime`); Claude Code builds the admin UI, the website demos and the operator documentation (`features/3.3.0-ui`, and `features/external-mcp-demos` in the website). The interface between them is [the runtime contract](mcp-runtime-contract.md), on the runtime branch.
+6. **GitHub:** `https://api.githubcopilot.com/mcp/x/repos/readonly`, for the demo limited to one repository and `get_latest_release`. The read-only token exists.
+7. **Atlassian demo:** still KAN-7 and page 425985 only. Confluence now has 13 demo pages; the others, among them the walkthrough (65958) and the manual guide (295123), aren't on the allowlist. No more seeding.
+8. **Credentials** are entered by hand in the finished admin UI. Until then live authentication is Pending, not passed.
+9. **Name:** the agent this note calls Ask is **Tess** from 3.3.0, shown as "Ask Tess". Routes, permissions and settings keep their names (`/ai/chat`, `chat`, `ai.chat.*`).

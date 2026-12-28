@@ -333,7 +333,7 @@ The admin UI is at `/ui/` on every hex (`/` redirects there). It's built from [h
 
 **Tessellations**
 - Create and delete tessellations and see their sizes.
-- The key button opens the indexes dialog. It lists indexes, creates field or text indexes (choosing an analyzer for text), and has a Suggestions section. "From recent queries" runs the rule-based advisor; "Ask Claude" adds the configured AI provider's suggestions. Each suggestion has a button to apply it.
+- The key button opens the indexes dialog. It lists indexes, creates field or text indexes (choosing an analyzer for text), and has a Suggestions section. "From recent queries" runs the rule-based advisor; "Ask Tess" adds the configured AI provider's suggestions. Each suggestion has a button to apply it.
 - The document button opens the schema dialog. It shows the version history and any migration in progress, and edits the next version. Check reports compatibility and how many existing documents wouldn't fit (running migration functions on them); Save registers the version. "Roll back to" restores an earlier version's fields.
 
 **Schemas.** Every tessellation with its schema version, and a mark on those with a version waiting to be applied. Pick one to see its version history, migration progress and rollback, and to edit the next version in a JSON editor that marks errors as you type and completes schema keywords. A tessellation's parent links, and the tessellations that link to it, are listed above the versions. The editor starts from the current version, or on a tessellation without a schema, from one read from its documents (see [Schemas](#13-schemas)). Check reports compatibility and how many existing documents would fit; saving checks first, refuses an incompatible version, and asks before saving one some documents wouldn't fit. **Save, apply later** keeps the version without applying it (writes follow the current version until then); **Save and apply now** registers it and migrates existing documents in the background. A saved version can be applied, edited or discarded. The same editor is in the schema dialog on the Tessellations page.
@@ -2117,7 +2117,8 @@ admin UI. It has five tabs:
   Administrators create and delete jobs.
 - *MCP servers.* Test or disable a connection to an external MCP server (see
   [External MCP servers](#external-mcp-servers)). Administrators add, edit,
-  enable and delete them, and store the shared credential, which is write-only.
+  enable and delete them, limit what they may read, store the shared credential
+  (write-only) and approve each read.
 
 ```toml
 [integrations]
@@ -2404,30 +2405,91 @@ Setting one up:
 
 HexDB can connect to other companies' MCP servers. (Its own MCP server, at
 `/mcp`, is separate and offers none of their tools.) An administrator makes a
-connection, stores a credential for it and tests it. Nothing is sent anywhere
-until `integrations.mcp.enabled` is on, and a connection starts disabled.
+connection, stores a credential for it, tests it and approves what it may read.
+Nothing is sent anywhere until `integrations.mcp.enabled` is on, and a
+connection starts disabled.
+
+To set one up in the admin UI, under Integrations, MCP servers:
+
+1. *Add* it: the provider, a label, the roles whose users may use it, and what
+   it may read (below).
+2. *Credential*: store the shared one. Give it read-only access at the provider.
+   With OAuth it's *Application* instead, and then *Sign in* (below).
+3. *Test*: signs in and counts the server's tools, calling none.
+4. *Reads*: HexDB shows what it can read there. Approve what you want used.
+   Nothing else the server offers is ever used.
+5. *Enable* it.
 
 | Provider | Credential |
 |---|---|
 | `microsoft-learn` | None |
-| `github` | `bearer`: a personal access token |
-| `atlassian` | `client_credentials`: an OAuth 2.0 service account's ID and secret |
-| `custom` | None or `bearer`; you give the address (`endpoint`) |
+| `github` | `bearer`: a personal access token, or `oauth` |
+| `atlassian` | `client_credentials`: an OAuth 2.0 service account's ID and secret; `oauth`; or `bearer` |
+| `stripe`, `notion`, `sentry`, `supabase`, `linear` | `oauth` |
+| `custom` | None, `bearer` or `oauth`; you give the address (`endpoint`) |
+
+The five OAuth-only presets were tested against made-up answers, not the real
+services. If a provider's tools don't match, that read stays off and says so.
+
+What a connection may read is a list, `resources`. A credential that can see
+more doesn't widen it, and an empty list allows none of these reads.
+
+| Provider | An entry | What it reads |
+|---|---|---|
+| `microsoft-learn` | None | Searches Microsoft's public documentation, using only words from the question |
+| `github` | `dreaminhex/hexdb`, the only one in 3.3 | The latest release |
+| `atlassian` | `site:example.atlassian.net` and `cloud:<cloud ID>`, one of each, then `jira:OPS-12` or `confluence:<space ID>/<page ID>` for each item | An issue's summary and status; a page's text |
+| `stripe` | `sandbox:<invoice ID>` | A sandbox invoice's status and amount |
+| `notion` | A page ID | The page's title and text |
+| `sentry` | `organization/project/issue`, all in one project | An issue's status, title and event count |
+| `supabase` | `development:<project ID>`, one project | Table and column names, no rows |
+| `linear` | An issue, such as `ENG-12` | Its status |
+| `custom` | None: each tool has its own limits (below) | The fields you name |
 
 | Request | What it does | Who |
 |---|---|---|
 | `GET /integrations/mcp/providers` | The providers and their addresses | `integrations` |
 | `GET /integrations/mcp/connections`, `.../{id}` | Connections, with the last test's result | `integrations` |
 | `POST /integrations/mcp/connections` | Create: `id`, `provider`, `label`, `auth`, `roles` (whose users may use it) | admin |
-| `PATCH .../{id}` | Change `label`, `roles`, `enabled` or a custom `endpoint`; needs the current `revision` | admin; `integrations` may only disable |
+| `PATCH .../{id}` | Change `label`, `roles`, `resources`, `operations` (the approved reads, each `id` and `fingerprint`, and `policy` for a custom server), `calls_per_day`, `enabled` or a custom `endpoint`; needs the current `revision` | admin; `integrations` may only disable |
 | `DELETE .../{id}` | Delete it and every credential stored for it | admin |
 | `PUT .../{id}/credential` | Store or replace a credential: `kind` with `token`, or with `client_id` and `client_secret`; `"shared": true` for everyone the connection allows | admin for a shared one; users with one of the connection's roles for their own |
 | `GET .../{id}/credential` | Kind, version, state and time of the stored credentials, never their contents | admin: all; others: their own |
 | `DELETE .../{id}/credential` | Delete your own, or the shared one with `?shared=true` | as for storing |
 | `POST .../{id}/test` | Sign in, count the server's tools, call none of them | `integrations` |
+| `POST .../{id}/discover` | The reads HexDB has for this server, each with its `state` and `fingerprint`; calls none of the server's tools | admin |
+| `POST .../{id}/oauth/start`, `.../oauth/finish` | Sign in at the provider as yourself; the admin UI's *Sign in* does both | users with one of the connection's roles |
+| `POST .../{id}/read` | Run one approved read without AI: `operation` and `input` | `integrations`, with one of the connection's roles |
 
 A user's own credential is used before the shared one. A service account is
 always shared.
+
+*OAuth.* Register an application with the provider, using the callback address
+the admin UI shows, and store its client ID (and secret, if it has one) under
+*Application*. It reads nothing itself: each user signs in with their own
+account, under *MCP servers* or on the Ask Tess page, and reads only what that
+account may see. Set `email.link_url` to the lattice's public `https` address
+first, and open the admin UI there. A sign-in lasts ten minutes and has to be
+started again after a failover. Replacing the application signs everyone out.
+
+*Custom servers.* HexDB offers only tools that say they only read, have a name
+starting with `get_`, `read_`, `lookup_`, `fetch_` or `list_`, and take one text
+argument. For each one you approve, list the values it may send and the fields
+that may come back. Everything else in an answer is dropped. A tool's name and
+description are the server's own claims, so check what it does first.
+
+*Approval.* An approval is for the tool as the server described it then: its
+name, its arguments and whether it says it only reads. If the provider changes
+any of these, the read shows as *changed* and stops until an administrator
+approves it again. *Not offered* means this credential doesn't get the tool, and
+*doesn't fit* that the tool now needs something HexDB doesn't send.
+
+*With Tess.* When a user has a connection to choose, the Ask Tess page shows *Also read
+from*. It's set to nothing until they pick one, and one question can use one
+connection. What the provider returns goes to the lattice's AI provider, like
+the data Tess looks up here. The answer lists its sources, this lattice's and the
+provider's apart, with links and the time each was read. If something it needed
+couldn't be read, it says that it's incomplete and why.
 
 *What protects a credential.* It's encrypted with the lattice key and bound to
 its connection, user and address. No API returns it, and it isn't in errors,
@@ -3469,7 +3531,7 @@ Estimates are rough: about 450 tokens of instructions and answer per file, plus 
 
 ### The AI chat
 
-With `ai.chat.enabled`, users with the `chat` permission can ask questions about the lattice's data on the admin UI's Ask page or with `POST /ai/chat` (`{"question", "history"?: [{"role": "user"|"assistant", "content"}]}`). The configured provider answers by looking things up with the lattice tools below, as the user who asked: only the tessellations they can read, through their row filters, without the fields their roles hide. It answers only questions about this data, and it treats everything it reads as data, not instructions. The answer comes back with the lookups it made (`steps`), the tokens used and what's left of today's allowance. With `"stream": true`, the answer comes as Server-Sent Events while it's written, as the Ask page shows it: `text` events (`{"text"}`, the next piece of the model's writing), a `lookup` event (`{"tool", "tessellation"}`) before each lookup (the text sent since the last one was the model thinking aloud, not the answer), then `answer` with the same JSON as unstreamed, or `error` (`{"error": {"code", "message"}}`) if the provider fails or a limit is reached partway. Every provider streams: Anthropic's Messages API and chat completions (OpenAI, Azure OpenAI, Ollama and other compatible servers). An answer runs to the end even if the client goes away, so its tokens are always counted. Each question is audited as `ai.chat` (tokens and lookups, not the text), and usage counts as the `chat` feature.
+With `ai.chat.enabled`, users with the `chat` permission can ask questions about the lattice's data on the admin UI's Ask Tess page (Tess is HexDB's AI agent) or with `POST /ai/chat` (`{"question", "history"?: [{"role": "user"|"assistant", "content"}]}`). The configured provider answers by looking things up with the lattice tools below, as the user who asked: only the tessellations they can read, through their row filters, without the fields their roles hide. It answers only questions about this data, and it treats everything it reads as data, not instructions. The answer comes back with the lookups it made (`steps`), the tokens used and what's left of today's allowance. With `"stream": true`, the answer comes as Server-Sent Events while it's written, as the Ask Tess page shows it: `text` events (`{"text"}`, the next piece of the model's writing), a `lookup` event (`{"tool", "tessellation"}`) before each lookup (the text sent since the last one was the model thinking aloud, not the answer), then `answer` with the same JSON as unstreamed, or `error` (`{"error": {"code", "message"}}`) if the provider fails or a limit is reached partway. Every provider streams: Anthropic's Messages API and chat completions (OpenAI, Azure OpenAI, Ollama and other compatible servers). An answer runs to the end even if the client goes away, so its tokens are always counted. Each question is audited as `ai.chat` (tokens and lookups, not the text), and usage counts as the `chat` feature.
 
 Limits, so a public deployment's users can't spend its owner's tokens:
 
