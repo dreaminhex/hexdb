@@ -182,6 +182,7 @@ export interface ChatStatus {
 }
 
 export interface McpChoice {
+  auth: McpAuth
   id: string
   label: string
   provider: string

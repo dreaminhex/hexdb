@@ -103,9 +103,6 @@ const NOT_READY: Record<Exclude<McpChoice["state"], "ready">, string> = {
   reconnect_needed: "has to be signed in again",
 }
 
-/** Providers each user signs in to themselves. Elsewhere an administrator stores the credential. */
-const SIGN_IN = new Set(["stripe", "notion", "sentry", "supabase", "linear"])
-
 const AI_NAMES: Record<string, string> = { anthropic: "Anthropic", openai: "OpenAI", github: "GitHub Models", azure_openai: "Azure OpenAI", openai_compatible: "an OpenAI-compatible server" }
 
 /** Why an external read gave nothing, for the person who asked. */
@@ -351,7 +348,7 @@ export function AskPage() {
               </Select>
             </div>
             {connections
-              .filter((c) => c.state !== "ready" && SIGN_IN.has(c.provider))
+              .filter((c) => c.state !== "ready" && c.auth === "oauth")
               .map((c) => (
                 <p key={c.id} className="text-muted-foreground flex flex-wrap items-center gap-1 text-xs">
                   {c.label} needs you to sign in with your own account.
