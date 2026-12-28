@@ -53,7 +53,7 @@ const PAGES: Record<string, Page> = {
   "/": { title: "Overview", element: OverviewPage, requires: "status" },
   "/queries": { title: "Query Console", element: QueriesPage },
   "/queries/performance": { title: "Query Performance", element: QueryPerformancePage },
-  "/ask": { title: "Ask", element: AskPage, requires: "chat" },
+  "/ask": { title: "Ask Tess", element: AskPage, requires: "chat" },
   "/tessellations": { title: "Tessellations", element: TessellationsPage },
   "/schemas": { title: "Schemas", element: SchemasPage },
   "/documents": { title: "Documents", element: DocumentsPage },

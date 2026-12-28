@@ -1642,7 +1642,7 @@ export interface ConnectionTest {
   recovery: string | null
 }
 
-export type McpAuth = "none" | "bearer" | "client_credentials"
+export type McpAuth = "none" | "bearer" | "client_credentials" | "oauth"
 
 /** An external MCP server HexDB knows. */
 export interface McpProvider {

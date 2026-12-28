@@ -220,10 +220,16 @@ Not in 3.3: remote writes, more than one connection per question, scheduled impo
 - **Stage 1, 2026-12-28: done.** `hexdb_core/src/mcp_client/transport.rs`, tested by `hexdb_tests/tests/mcp_client.rs` against `hexdb_tests/src/mcp_mock.rs`. Nothing calls it yet, so the server behaves as before. No live server has been called. The Atlassian snapshot from the spec is in `hexdb_tests/fixtures/mcp/`; the shape of the answers around it is ours until a real one has been seen.
 - **Stage 3's credential storage, 2026-12-28: done, ahead of stage 2** at the maintainer's request. `hexdb_core/src/mcp_client/store.rs` (connections, sealed credentials, the one place they're opened) and `token.rs` (a service account's access tokens), with the management API under `/integrations/mcp` and `integrations.mcp.enabled`, off by default. Tested by `hexdb_tests/tests/mcp_connections.rs`, which includes an Oracle: asked to use a credential, it hands the request to the Overseer, and the provider sees that one call. Providers so far: Microsoft Learn, GitHub, Atlassian, Custom. No live provider has been called, and no approved operations exist yet, so Ask can't use a connection.
 
+- **Admin UI and demos, 2026-12-28: built, checked against a made-up API only.** The MCP servers tab limits, tests and approves reads; Ask has the *Also read from* picker and shows sources. OAuth-only providers are listed but can't be added until there's a sign-in route. The website has all eight demos, simulated and off by default, with fixed live reads ready for GitHub, Atlassian and Microsoft Learn. Neither has run against the runtime yet.
+
 ## Decisions (maintainer, 2026-12-28)
 
 1. **Presets:** all eight plus Custom, labeled by how each was tested.
 2. **Demos:** all eight, simulated until each live connection passes its own test.
 3. **Sealed credentials on the Oracle:** accepted, never opened there, and documented as a rule in the code rather than cryptographic isolation. Keys per role may come later.
 4. **Credential storage:** sealed in the lattice for every provider, set in the admin UI or the API. No environment variables. The Atlassian service account is ready; the maintainer enters it in the admin UI once this is built.
-5. **Who builds it:** one agent, stage by stage, a commit after each.
+5. **Who builds it:** superseded the same day. Codex builds the Rust runtime (`features/3.3.0-runtime`); Claude Code builds the admin UI, the website demos and the operator documentation (`features/3.3.0-ui`, and `features/external-mcp-demos` in the website). The interface between them is [the runtime contract](mcp-runtime-contract.md), on the runtime branch.
+6. **GitHub:** `https://api.githubcopilot.com/mcp/x/repos/readonly`, for the demo limited to one repository and `get_latest_release`. The read-only token exists.
+7. **Atlassian demo:** still KAN-7 and page 425985 only. Confluence now has 13 demo pages; the others, among them the walkthrough (65958) and the manual guide (295123), aren't on the allowlist. No more seeding.
+8. **Credentials** are entered by hand in the finished admin UI. Until then live authentication is Pending, not passed.
+9. **Name:** the agent this note calls Ask is **Tess** from 3.3.0, shown as "Ask Tess". Routes, permissions and settings keep their names (`/ai/chat`, `chat`, `ai.chat.*`).

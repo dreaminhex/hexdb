@@ -17,7 +17,6 @@ import {
   IconWorld,
   IconTrashX,
   IconMathFunction,
-  IconMessageChatbot,
   IconLink,
   IconStack2,
   IconArrowsSplit,
@@ -32,6 +31,7 @@ import {
   type Icon,
 } from "@tabler/icons-react"
 
+import { TessIcon } from "@/components/tess-icon"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -69,7 +69,7 @@ const SECTIONS: { label?: string; items: NavItem[] }[] = [
       { title: "Dashboard", route: "/", icon: IconDashboard, requires: "status" },
       { title: "Queries", route: "/queries", icon: IconBrandGoogleBigQuery },
       { title: "Query Performance", route: "/queries/performance", icon: IconGauge },
-      { title: "Ask", route: "/ask", icon: IconMessageChatbot, requires: "chat" },
+      { title: "Ask Tess", route: "/ask", icon: TessIcon, requires: "chat" },
     ],
   },
   {

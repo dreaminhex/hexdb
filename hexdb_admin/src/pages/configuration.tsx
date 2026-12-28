@@ -478,7 +478,7 @@ const GROUPS: { id: string; title: string; description: string; prefixes: string
   { id: "quotas", title: "Quotas", description: "How much each user may upload. A user's own quota (Users page) comes first; 0 means no limit.", prefixes: ["quotas."] },
   { id: "sharing", title: "Sharing", description: "Links that give people without an account a file or a folder (users with the share permission make them on the Files page).", prefixes: ["sharing."] },
   { id: "streams", title: "Streams", description: "Stream processing.", prefixes: ["streams."] },
-  { id: "a2a", title: "A2A", description: "Other AI agents can ask this lattice questions over the Agent2Agent protocol, answered by the chat as the calling user.", prefixes: ["a2a."] },
+  { id: "a2a", title: "A2A", description: "Other AI agents can ask this lattice questions over the Agent2Agent protocol, answered by Tess as the calling user.", prefixes: ["a2a."] },
   { id: "integrations", title: "Integrations", description: "Whether this lattice may read from other companies' MCP servers. The connections themselves are on the Integrations page.", prefixes: ["integrations."] },
   { id: "cors", title: "Cross-origin access", description: "Web apps on other sites that may call the API from a browser, with an API key or bearer token of their own.", prefixes: ["cors."] },
   {

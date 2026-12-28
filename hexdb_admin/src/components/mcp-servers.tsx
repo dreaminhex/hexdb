@@ -21,11 +21,25 @@ const AUTH_LABELS: Record<McpAuth, string> = {
   none: "No sign-in",
   bearer: "Access token",
   client_credentials: "OAuth service account",
+  oauth: "OAuth sign-in",
 }
+
+/** What can be set up here. OAuth sign-in has no page yet, so a server that needs it can't be added. */
+const signIns = (p: McpProvider) => p.auth.filter((a) => a !== "oauth")
 
 /** Providers whose reads name something: what to list, and an example. */
 const RESOURCES: Record<string, { label: string; hint: string; example: string }> = {
   github: { label: "Repositories it may read", hint: "One owner/name per line. It can't read any other.", example: "octo-org/octo-repo" },
+  atlassian: {
+    label: "Issues and pages it may read",
+    hint: "One per line: your site, its cloud ID, then each Jira issue and each Confluence page as space ID/page ID. It can't read any other.",
+    example: "site:example.atlassian.net\ncloud:00000000-0000-0000-0000-000000000000\njira:OPS-12\nconfluence:1001/2002",
+  },
+  stripe: { label: "Sandbox invoices it may read", hint: "One per line. Live invoices are refused.", example: "sandbox:in_example" },
+  notion: { label: "Pages it may read", hint: "One page ID per line.", example: "00000000000000000000000000000000" },
+  sentry: { label: "Issues it may read", hint: "One organization/project/issue per line, all in one project.", example: "example-org/web/WEB-12" },
+  supabase: { label: "Development project it may read", hint: "One project. Only table and column names are read.", example: "development:abcdefghijklmnopqrst" },
+  linear: { label: "Issues it may read", hint: "One issue per line.", example: "ENG-12" },
 }
 
 const lines = (text: string) =>
@@ -60,7 +74,7 @@ function ServerDialog({ existing, providers, onClose, onSaved }: { existing: Mcp
   const [id, setId] = useState(existing?.id ?? "")
   const [label, setLabel] = useState(existing?.label ?? "")
   const [endpoint, setEndpoint] = useState(existing?.endpoint ?? "")
-  const [auth, setAuth] = useState<McpAuth>(existing?.auth ?? provider.auth[0])
+  const [auth, setAuth] = useState<McpAuth>(existing?.auth ?? signIns(provider)[0])
   const [roles, setRoles] = useState<string[]>(existing?.roles ?? [])
   const [resources, setResources] = useState((existing?.resources ?? []).join("\n"))
   const [perDay, setPerDay] = useState(existing?.calls_per_day === undefined ? "" : String(existing.calls_per_day))
@@ -111,7 +125,8 @@ function ServerDialog({ existing, providers, onClose, onSaved }: { existing: Mcp
                 disabled={!!existing}
                 onValueChange={(v) => {
                   setProviderId(v)
-                  setAuth((choices.find((p) => p.id === v) ?? CUSTOM).auth[0])
+                  setAuth(signIns(choices.find((p) => p.id === v) ?? CUSTOM)[0])
+                  setResources("")
                 }}
               >
                 <SelectTrigger id="m-provider">
@@ -119,8 +134,9 @@ function ServerDialog({ existing, providers, onClose, onSaved }: { existing: Mcp
                 </SelectTrigger>
                 <SelectContent>
                   {choices.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
+                    <SelectItem key={p.id} value={p.id} disabled={signIns(p).length === 0}>
                       {p.name}
+                      {signIns(p).length === 0 ? " (OAuth sign-in, not available yet)" : ""}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -128,12 +144,12 @@ function ServerDialog({ existing, providers, onClose, onSaved }: { existing: Mcp
             </div>
             <div className="grid gap-1.5">
               <Label htmlFor="m-auth">Sign-in</Label>
-              <Select value={auth} disabled={!!existing || provider.auth.length === 1} onValueChange={(v) => setAuth(v as McpAuth)}>
+              <Select value={auth} disabled={!!existing || signIns(provider).length === 1} onValueChange={(v) => setAuth(v as McpAuth)}>
                 <SelectTrigger id="m-auth">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {provider.auth.map((a) => (
+                  {(existing ? [existing.auth] : signIns(provider)).map((a) => (
                     <SelectItem key={a} value={a}>
                       {AUTH_LABELS[a]}
                     </SelectItem>
@@ -158,7 +174,7 @@ function ServerDialog({ existing, providers, onClose, onSaved }: { existing: Mcp
           {scope && (
             <div className="grid gap-1.5">
               <Label htmlFor="m-resources">{scope.label}</Label>
-              <Textarea id="m-resources" rows={3} className="font-mono text-sm" value={resources} onChange={(e) => setResources(e.target.value)} placeholder={scope.example} />
+              <Textarea id="m-resources" rows={4} className="font-mono text-sm" value={resources} onChange={(e) => setResources(e.target.value)} placeholder={scope.example} />
               <p className="text-muted-foreground text-xs">{scope.hint}</p>
             </div>
           )}
@@ -448,7 +464,7 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
                     <IconPlugConnected /> Test
                   </Button>
                 )}
-                {isAdmin && s.auth !== "none" && (
+                {isAdmin && s.auth !== "none" && s.auth !== "oauth" && (
                   <Button size="sm" variant="ghost" onClick={() => setCredential(s)}>
                     <IconKey /> Credential
                   </Button>
@@ -486,7 +502,7 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
             </div>
             <div className="text-muted-foreground text-xs">
               Approved reads: {s.operations?.map((o) => o.id).join(", ") || "none, so it isn't used yet"}
-              {RESOURCES[s.provider] ? ` · repositories: ${s.resources?.join(", ") || "none"}` : ""}
+              {RESOURCES[s.provider] ? ` · limited to: ${s.resources?.join(", ") || "nothing yet"}` : ""}
             </div>
             <div className={`text-xs ${s.last_test && !s.last_test.ok ? "text-destructive" : "text-muted-foreground"}`}>
               {s.last_test ? `Last test ${when(s.last_test.at)}: ${s.last_test.ok ? "passed" : s.last_test.code}` : "Not tested yet"}

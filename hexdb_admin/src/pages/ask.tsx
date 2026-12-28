@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
-import { IconAlertTriangle, IconExternalLink, IconLoader2, IconMessageChatbot, IconSend, IconTool, IconTrash } from "@tabler/icons-react"
+import { IconAlertTriangle, IconExternalLink, IconSend, IconTool, IconTrash } from "@tabler/icons-react"
 
+import { TessIcon } from "@/components/tess-icon"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -153,7 +154,7 @@ function Sources({ sources, complete, names }: { sources: AnswerSource[]; comple
   )
 }
 
-/** Ask the AI about the data you can read. It looks things up with your permissions and nothing else. */
+/** Ask Tess, the AI agent, about the data you can read. It looks things up with your permissions and nothing else. */
 export function AskPage() {
   const [status, setStatus] = useState<ChatStatus | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
@@ -214,14 +215,14 @@ export function AskPage() {
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 p-4 lg:p-6">
       <p className="text-muted-foreground text-sm">
-        Ask about the data in this lattice. The AI looks things up with your permissions, so it sees only what you can, and it answers only
+        Tess is this lattice's AI agent. It looks things up with your permissions, so it sees only what you can, and it answers only
         questions about this data{connections.length > 0 ? ", or about an external service you choose below" : ""}.
       </p>
       {statusError && <p className="text-destructive text-sm">{statusError}</p>}
       {status && !status.enabled && (
         <Card>
           <CardContent className="text-muted-foreground text-sm">
-            The AI chat isn't available: an administrator turns it on (<code>ai.chat.enabled</code>) and sets up an AI provider on the
+            Tess isn't available yet: an administrator turns the AI chat on (<code>ai.chat.enabled</code>) and sets up an AI provider on the
             Configuration page.
           </CardContent>
         </Card>
@@ -230,7 +231,11 @@ export function AskPage() {
       <div className="flex flex-1 flex-col gap-3">
         {messages.length === 0 && status?.enabled && (
           <div className="text-muted-foreground flex flex-col items-center gap-3 py-10 text-sm">
-            <IconMessageChatbot className="size-8" />
+            <TessIcon className="text-primary size-14" />
+            <div className="text-center">
+              <p className="text-foreground text-lg font-medium">Hi, I'm Tess.</p>
+              <p>Short for tessellation. What would you like to know about your data?</p>
+            </div>
             <div className="flex flex-wrap justify-center gap-2">
               {EXAMPLES.map((e) => (
                 <Button key={e} variant="outline" size="sm" onClick={() => void send(e)}>
@@ -243,7 +248,13 @@ export function AskPage() {
         {messages
           .filter((m) => !(m.streaming && !m.content))
           .map((m, i) => (
-            <div key={i} className={cn("flex", m.role === "user" ? "justify-end" : "justify-start")}>
+            <div key={i} className={cn("flex gap-2", m.role === "user" ? "justify-end" : "justify-start")}>
+              {m.role === "assistant" && (
+                <>
+                  <TessIcon className="text-primary mt-1.5 size-6" thinking={m.streaming} />
+                  <span className="sr-only">Tess:</span>
+                </>
+              )}
               <div
                 className={cn(
                   "max-w-[85%] rounded-lg px-3 py-2",
@@ -274,7 +285,8 @@ export function AskPage() {
           ))}
         {busy && (
           <div className="text-muted-foreground flex items-center gap-2 text-sm" role="status">
-            <IconLoader2 className="size-4 animate-spin" /> {lookup ? `Looking things up: ${lookup}…` : messages[messages.length - 1]?.content ? "Writing…" : "Thinking…"}
+            <TessIcon className="text-primary size-6" thinking />
+            {lookup ? `Tess is looking things up: ${lookup}…` : messages[messages.length - 1]?.content ? "Tess is writing…" : "Tess is thinking…"}
           </div>
         )}
         <div ref={end} />
@@ -292,7 +304,7 @@ export function AskPage() {
             className="border-input bg-background focus-visible:ring-ring min-h-10 flex-1 resize-none rounded-md border px-3 py-2 text-sm focus-visible:ring-2 focus-visible:outline-none"
             rows={2}
             maxLength={status?.max_question_chars ?? 2000}
-            placeholder={status?.enabled ? "Ask about the data…" : "The AI chat is off"}
+            placeholder={status?.enabled ? "Ask Tess about your data…" : "Tess is off"}
             disabled={!status?.enabled || busy}
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
@@ -302,10 +314,10 @@ export function AskPage() {
                 void send(question)
               }
             }}
-            aria-label="Question"
+            aria-label="Question for Tess"
           />
           <div className="flex flex-col gap-2">
-            <Button type="submit" disabled={!status?.enabled || busy || !question.trim()} aria-label="Ask">
+            <Button type="submit" disabled={!status?.enabled || busy || !question.trim()} aria-label="Ask Tess">
               <IconSend />
             </Button>
             <Button type="button" variant="ghost" disabled={messages.length === 0 || busy} onClick={() => setMessages([])} aria-label="Clear the conversation" title="Clear the conversation">
