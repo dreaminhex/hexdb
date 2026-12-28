@@ -29,3 +29,22 @@ The [runtime contract](mcp-runtime-contract.md) covers connection scopes, sign-i
 - `hexdb_tests/tests/mcp_client.rs`, `mcp_connections.rs`, `agent.rs` and `oracle.rs` exercise the protocol, credentials, scope and combined answers. Native integration and upgrade tests are in `integrations.rs` and `integrations_rehearsal.rs`. The simulated provider is in `hexdb_tests/src/mcp_mock.rs`.
 - `bench/src/mcp.rs` exercises the upgrade and the three storage workloads through the real server API.
 - Admin UI, website activation, screenshots and browser verification belong to the companion changes. No customer credentials are required for the offline suites.
+
+## Verification commands and outcomes
+
+The Windows run used the stable workspace toolchain and a local server from `target/debug/hexdb_api.exe` via the existing `HEXDB_SERVER_BIN` test override.
+
+| Command | Result |
+| --- | --- |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | Passed |
+| `cargo build --locked --workspace --all-targets` | Passed |
+| `cargo test --locked --workspace --no-fail-fast` | 792 passed, 0 failed, 6 ignored |
+| `cargo test --locked --workspace --no-fail-fast --test agent --test mcp_connections --test mcp_client --test oracle` | 31 passed on the rebuilt server at `41a19f2`. The anonymous smoke test runs separately. |
+| `python .github/scripts/check_coverage.py target/mcp-workspace.log` | All 19 required tests reported success |
+| `python scripts/openapi.py` | 211 operations, including 15 for external MCP. The generated JSON matched the generator and operation IDs were unique. |
+
+The full suite ignores two release microbenchmarks, the optional external YARA rules test, two long partition soak scenarios and the anonymous Learn smoke test. The Learn test passed in a separate manual run. The two partition soaks passed on the 3.2.6 release commit. They were not repeated on the 3.3.0 branch. Credential-dependent tests of other services can return early when their credentials are absent.
+
+Both Tess cases use a synthetic model. The local query enforces the caller's EU row restriction and hides the card field. The GitHub case uses a simulated token. The Learn case includes instructions in returned text and verifies that the next model turn has no tools. Both run directly and through an Oracle, deny a user who has chat permission without connection access and mark an outage incomplete. The independent Learn smoke check uses the real anonymous service without a model.
+
+At UI commit `5cb0d77`, a read-only review identified three integration tasks for the companion branch. Use `dreaminhex/hexdb` as the GitHub resource, expose the delegated OAuth flow and include the approved argument, resource list and output fields for Custom. At website commit `082ad6f`, the fixed demo requests matched the runtime. Move the provider-specific connection ID settings to one server-owned mapping to complete the configuration change there. Keep all vendor credentials in the encrypted lattice grants.
