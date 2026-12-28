@@ -146,10 +146,10 @@ def collect(today):
 
 
 def report(history, daily, today, failed):
-    """The digest's table: the last day, the last 7 days and the total of each source.
+    """The digest's table: the last day, the last 7 days and the total of each source, and of all.
 
     A source that only has a total is compared with the totals recorded a day and a week ago; a
-    dash means there's nothing to compare with yet.
+    dash means there's nothing to compare with yet, and the last row leaves it out.
     """
     now = history.get(str(today), {})
 
@@ -166,7 +166,11 @@ def report(history, daily, today, failed):
         else:
             last, week = since(key, 1), since(key, 7)
         rows.append([name, last, week, now.get(key, "-")])
+    known = [[n for n in column if n != "-"] for column in list(zip(*rows))[1:]]
     note = f"Counted {today} (UTC) by each registry. They include mirrors, scanners and CI, most of all on release days."
+    if any(len(numbers) < len(rows) for numbers in known):
+        note += " The last row adds up the numbers shown; places with a dash aren't in it."
+    rows.append(["All places", *(sum(numbers) if numbers else "-" for numbers in known)])
     if failed:
         note += f" No answer from {', '.join(failed)}."
     return {"title": "HexDB downloads", "columns": ["Where", "Last day", "Last 7 days", "Total"], "rows": rows, "note": note}
