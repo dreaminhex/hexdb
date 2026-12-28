@@ -19,6 +19,32 @@ fn toml(mock: &SimulatedMcp) -> String {
     )
 }
 
+#[test]
+fn only_the_oauth_callback_allows_its_own_script() -> Result<()> {
+    let server = TestServer::start()?;
+    let path = format!("/integrations/mcp/oauth/callback?code={MARK}&state={MARK}&iss=https%3A%2F%2Fissuer.example");
+    let mut previous = String::new();
+    for _ in 0..2 {
+        let (status, headers, body) = server.get_bytes_as(None, &path, &[])?;
+        assert_eq!(status, 200);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["referrer-policy"], "no-referrer");
+        assert_eq!(headers["cross-origin-opener-policy"], "same-origin");
+        let html = String::from_utf8(body)?;
+        assert!(!html.contains(MARK));
+        let nonce = html.split_once("<script nonce=\"").unwrap().1.split_once('"').unwrap().0;
+        assert!(nonce.len() >= 24 && nonce != previous);
+        previous = nonce.to_owned();
+        let policy = headers["content-security-policy"].to_str()?;
+        assert!(policy.contains(&format!("script-src 'nonce-{nonce}';")));
+        assert!(policy.contains("default-src 'none'") && !policy.contains("unsafe-inline"));
+        assert!(html.contains("BroadcastChannel") && html.contains("hexdb-mcp-oauth"));
+    }
+    let (_, headers, _) = server.get_bytes_as(None, "/health", &[])?;
+    assert_eq!(headers["content-security-policy"], "default-src 'none'; frame-ancestors 'none'");
+    assert_no_secret(&server)
+}
+
 /// Manual smoke test. No account, customer data or hosted deployment is involved.
 #[test]
 #[ignore = "contacts the public Microsoft Learn MCP endpoint anonymously"]

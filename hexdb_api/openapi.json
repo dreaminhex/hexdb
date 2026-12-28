@@ -2769,7 +2769,7 @@
         "tags": [
           "External MCP"
         ],
-        "summary": "Return the sign-in response to the same-origin opener",
+        "summary": "Return the sign-in response to the initiating same-origin tab",
         "operationId": "get_integrations_mcp_oauth_callback",
         "security": [],
         "responses": {

@@ -334,8 +334,10 @@ pub(crate) fn access_entry(headers: &HeaderMap, login: &str, auth: &str, outcome
 
 /// Security headers on every response.
 pub async fn security_headers(State(engine): State<Arc<HexDBEngine>>, request: Request, next: Next) -> Response {
+    let callback = request.method() == Method::GET && request.uri().path() == hexdb_core::mcp_client::oauth::CALLBACK;
     let ui = crate::routes::is_ui_path(request.uri().path()) || request.uri().path() == "/";
     let mut response = next.run(request).await;
+    let callback_page = callback && response.status() == StatusCode::OK;
     let headers = response.headers_mut();
     let set = |headers: &mut HeaderMap, name: &'static str, value: &'static str| {
         headers.insert(name, HeaderValue::from_static(value));
@@ -356,7 +358,10 @@ pub async fn security_headers(State(engine): State<Arc<HexDBEngine>>, request: R
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         );
     } else {
-        set(headers, "content-security-policy", "default-src 'none'; frame-ancestors 'none'");
+        // Only the OAuth callback supplies its own per-response script nonce.
+        if !callback_page || !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+            set(headers, "content-security-policy", "default-src 'none'; frame-ancestors 'none'");
+        }
         if !headers.contains_key(header::CACHE_CONTROL) {
             set(headers, "cache-control", "no-store");
         }

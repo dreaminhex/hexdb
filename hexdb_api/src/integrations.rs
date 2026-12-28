@@ -31,22 +31,33 @@ pub async fn mcp_finish(Path(id): Path<String>, State(engine): Engine, Auth(prin
 /// Pass a short-lived code back to the initiating Admin tab. The exchange
 /// requires an authenticated POST from that same principal.
 pub async fn mcp_callback() -> impl IntoResponse {
-    ([
-        ("cache-control","no-store"),
-        ("referrer-policy","no-referrer"),
-        ("content-security-policy","default-src 'none'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"),
-    ], axum::response::Html(r#"<!doctype html><meta charset="utf-8"><title>HexDB sign-in</title>
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let nonce = STANDARD.encode(hexdb_core::random_bytes(24));
+    let policy = format!("default-src 'none'; script-src 'nonce-{nonce}'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    let page = r#"<!doctype html><meta charset="utf-8"><title>HexDB sign-in</title>
 <p>Return to the HexDB tab to finish signing in.</p>
-<script>
+<script nonce="NONCE">
 const params = new URLSearchParams(location.search);
 history.replaceState(null, "", location.pathname);
-if (window.opener) {
-  const result = {type:"hexdb-mcp-oauth"};
-  for (const key of ["code","state","iss"]) if (params.getAll(key).length === 1) result[key] = params.get(key);
-  window.opener.postMessage(result, location.origin);
+const one = key => params.getAll(key).length === 1 ? params.get(key) : null;
+const state = one("state");
+if (state) {
+  const result = {type:"hexdb-mcp-oauth", state};
+  const code = one("code"), iss = one("iss");
+  if (code && iss && !params.has("error")) Object.assign(result, {code, iss});
+  // Cross-origin navigation can sever the reference to the initiating tab.
+  if (window.opener) {
+    window.opener.postMessage(result, location.origin);
+  } else if (typeof BroadcastChannel !== "undefined") {
+    const channel = new BroadcastChannel(result.type);
+    channel.postMessage(result);
+    channel.close();
+  }
   window.close();
 }
-</script>"#))
+</script>"#.replace("NONCE", &nonce);
+    ([("content-security-policy", policy)], axum::response::Html(page))
 }
 
 fn input<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {

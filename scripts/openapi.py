@@ -133,7 +133,7 @@ ROUTES = [
         "type": "object", "additionalProperties": False, "required": ["code", "state", "iss"],
         "properties": {key: {"type": "string", "writeOnly": True} for key in ("code", "state", "iss")},
     })}),
-    ("get", "/integrations/mcp/oauth/callback", "External MCP", "Return the sign-in response to the same-origin opener", {
+    ("get", "/integrations/mcp/oauth/callback", "External MCP", "Return the sign-in response to the initiating same-origin tab", {
         "security": [], "responses": {"200": {"description": "Static callback page", "content": {"text/html": {"schema": STRING}}}},
     }),
     ("get", "/auth/quota", "Authentication", "Your upload quota and what you use of it", {"responses": ok()}),

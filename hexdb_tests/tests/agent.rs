@@ -795,6 +795,7 @@ fn tess_read(provider: &str) -> Result<()> {
     loop {
         let response = server.request_as(Some(&user), Method::GET, "/ai/chat", None, &[])?;
         if response.headers.contains_key("x-hexdb-forwarded-to") && response.body["mcp_connections"][0]["id"] == "external" {
+            assert_eq!(response.body["mcp_connections"][0]["auth"], if github { "bearer" } else { "none" });
             break;
         }
         assert!(std::time::Instant::now() < deadline, "Oracle didn't get the connection: {}", response.body);

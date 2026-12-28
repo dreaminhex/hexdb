@@ -82,6 +82,8 @@ pub struct McpChoice {
     pub label: String,
     pub provider: String,
     pub provider_name: String,
+    /// Whether the user needs a delegated sign-in depends on the connection, even for one provider.
+    pub auth: AuthKind,
     /// `ready`, `credential_needed` or `reconnect_needed`.
     pub state: &'static str,
 }
@@ -141,6 +143,7 @@ impl HexDBEngine {
             label: connection.label.clone(),
             provider: connection.provider.clone(),
             provider_name,
+            auth: connection.auth,
             state,
         })
     }

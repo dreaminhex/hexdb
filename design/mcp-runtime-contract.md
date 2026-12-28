@@ -20,7 +20,7 @@ GitHub uses the fixed read-only repository endpoint. An Atlassian connection nee
 2. POST `/{id}/test` checks connectivity. POST `/{id}/discover` lists reviewed operations with `id`, `title`, `tool`, `state`, `fingerprint` and `says_read_only`. Neither calls a business tool.
 3. After review, PATCH `/{id}` with `revision`, `resources`, `operations` (an array of `{id,fingerprint}`), `calls_per_day` and `enabled`. A missing, incompatible or changed schema blocks that read.
 4. POST `/{id}/read` with `{"operation":"jira.issue","input":{"issue":"KAN-7"}}`. Inspect `code` before consuming the bounded `content`, `links` and `retrieved_at` (UTC epoch milliseconds). A provider failure has a fixed code and no content.
-5. GET `/ai/chat` advertises `mcp_connections` and `ai_provider` when available. POST accepts one optional `mcp_connection_id`. The answer adds `complete` and `sources` only when a connection was chosen, including the final streaming event.
+5. GET `/ai/chat` advertises `mcp_connections` and `ai_provider` when available. Each choice lists its `auth` mode. Offer personal sign-in for `auth: "oauth"` even when the same provider supports other credentials. POST accepts one optional `mcp_connection_id`. The answer adds `complete` and `sources` only when a connection was chosen, including the final streaming event.
 
 All live demonstrations remain disabled until the operator validates the matching connection. Never send a browser-supplied URL, identifier or prompt through the public demo handler.
 
@@ -28,7 +28,7 @@ All live demonstrations remain disabled until the operator validates the matchin
 
 Use `auth: "oauth"` on the connection. An administrator stores a registered application with `PUT /integrations/mcp/connections/{id}/credential` using `{"kind":"oauth","shared":true,"client_id":"…","client_secret":"…"}`. The client secret is optional for public clients. This supplies the application identity only. Each user signs in separately.
 
-POST `/integrations/mcp/connections/{id}/oauth/start` returns `authorization_url`. Open that URL in a popup. Register the exact HTTPS URL formed from `email.link_url` and `/integrations/mcp/oauth/callback` with the vendor. The callback returns `{type:"hexdb-mcp-oauth",code,state,iss}` to the opener at the lattice origin. Verify the window and origin, then POST just `{code,state,iss}` to `/integrations/mcp/connections/{id}/oauth/finish` in the initiating session. Never log, store or render these values. Restart after a failover, credential change or ten-minute timeout.
+POST `/integrations/mcp/connections/{id}/oauth/start` returns `authorization_url`. Open that URL in a popup. Register the exact HTTPS URL formed from `email.link_url` and `/integrations/mcp/oauth/callback` with the vendor. Listen on the same-origin `hexdb-mcp-oauth` BroadcastChannel before navigating. The callback sends `{type:"hexdb-mcp-oauth",code,state,iss}` directly to the opener if it still exists, or over the channel if browser isolation detached it. Verify the type and exact pending state on both paths, plus the origin and window for direct messages. A missing code or issuer means sign-in failed. Close the listener and POST just `{code,state,iss}` to `/integrations/mcp/connections/{id}/oauth/finish` in the initiating session. Never log, store or render these values. Restart after a failover, credential change or ten-minute timeout.
 
 | Provider | Resource example | Operation | Input field |
 | --- | --- | --- | --- |
