@@ -99,6 +99,8 @@ impl ReplicaWrite {
 pub struct ReplicaCursor {
     /// The Overseer's hex ID (a new ID means a new Overseer or a restart: resync).
     pub source_id: String,
+    /// Number of changes of leading history in this partition. Zero for legacy cursors.
+    pub history_generation: u64,
     /// The Overseer sequence number applied up to.
     pub applied_seq: u64,
     /// The slices this hex keeps (see `crate::slicing`).
@@ -114,6 +116,10 @@ fn kind_for(name: &str) -> &'static str {
 }
 
 impl HexDBEngine {
+    pub fn history_generation(&self) -> u64 {
+        self.replication.lock().unwrap().history_generation
+    }
+
     /// The ID of this data directory's change history (see `Catalog::history_id`).
     pub fn history_id(&self) -> String {
         self.history_id.clone()
@@ -315,7 +321,7 @@ impl HexDBEngine {
         }
         let (doc, _) = self.read_latest(&DocKey::new(REPLICATION_TESSELLATION, system_cursor_id())).await.ok()?;
         let data = doc?.data_json();
-        Some(ReplicaCursor { source_id: data.get("source_id")?.as_str()?.to_string(), applied_seq: data.get("applied_seq")?.as_u64()?, held_slices: 0 })
+        Some(ReplicaCursor { source_id: data.get("source_id")?.as_str()?.to_string(), history_generation: 0, applied_seq: data.get("applied_seq")?.as_u64()?, held_slices: 0 })
     }
 
     /// Apply writes from the Overseer atomically, with the new cursor.
@@ -352,6 +358,7 @@ impl HexDBEngine {
             data.insert("source_id".into(), FieldValue::String(cursor.source_id.clone()));
             data.insert("applied_seq".into(), FieldValue::Integer(cursor.applied_seq as i64));
             data.insert("held_slices".into(), FieldValue::Integer(cursor.held_slices as i64));
+            data.insert("history_generation".into(), FieldValue::Integer(cursor.history_generation as i64));
             let doc = Document { id: cursor_id(), tessellation: REPLICATION_TESSELLATION.into(), data, ttl: None };
             items.push(BatchItem { key: DocKey::new(REPLICATION_TESSELLATION, doc.id), op: WalOp::Put(doc), expected_seq: None });
         }
@@ -371,6 +378,15 @@ impl HexDBEngine {
         // Fetch the content of the files that arrived; until it's here, the
         // content position stays before this batch.
         if let Some(cursor) = cursor {
+            // A voter must advertise the generation of the data it actually applied,
+            // never one it merely saw in discovery or on an unfinished snapshot.
+            if !self.is_writable() {
+                let mut status = self.replication.lock().unwrap();
+                status.history = Some(cursor.source_id.clone());
+                status.history_generation = cursor.history_generation;
+                status.applied_seq = cursor.applied_seq;
+                status.slices_held = cursor.held_slices;
+            }
             self.track_content(&cursor.source_id, cursor.applied_seq, &manifests);
         }
         for manifest in manifests {
@@ -401,6 +417,7 @@ impl HexDBEngine {
         };
         if led {
             let mut status = self.replication.lock().unwrap();
+            status.history_generation = cursor.as_ref().map_or(0, |c| c.history_generation);
             status.slices_held = self.owned_slices();
             status.history = Some(own);
             status.applied_seq = self.changes.published_seq();
@@ -414,6 +431,7 @@ impl HexDBEngine {
         let mut status = self.replication.lock().unwrap();
         status.slices_held = cursor.held_slices;
         status.history = Some(cursor.source_id.clone());
+        status.history_generation = cursor.history_generation;
         status.applied_seq = cursor.applied_seq;
         if writable && cursor.held_slices & owned != owned {
             status.rebuilding = Some("This hex started as the Overseer with only some of the lattice's slices and is collecting the rest; try again shortly.".into());
@@ -459,6 +477,7 @@ impl HexDBEngine {
         let data = doc?.data_json();
         Some(ReplicaCursor {
             source_id: data.get("source_id")?.as_str()?.to_string(),
+            history_generation: data.get("history_generation").and_then(|v| v.as_u64()).unwrap_or_default(),
             applied_seq: data.get("applied_seq")?.as_u64()?,
             // Saved by 2.1 and later; before that every hex kept everything.
             // 2.1.0 saved it as held_shards.

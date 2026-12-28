@@ -404,23 +404,13 @@ fn copy_headers(from: &HeaderMap, to: &mut HeaderMap) {
     }
 }
 
-/// The client used for forwarding, made once.
-fn forward_client(engine: &HexDBEngine) -> Option<reqwest::Client> {
-    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| match hexdb_core::replication::lattice_client(&engine.config, Duration::from_secs(300)) {
-            Ok(client) => Some(client),
-            Err(e) => {
-                warn!("⚠️ Can't forward writes to the Overseer: {:#}", e);
-                None
-            }
-        })
-        .clone()
+async fn forward_client(engine: &HexDBEngine) -> Option<&reqwest::Client> {
+    engine.peer_client().await.inspect_err(|e| warn!("⚠️ Can't forward writes to the Overseer: {:#}", e)).ok()
 }
 
 /// Stream a file upload to the Overseer.
 async fn forward_upload(engine: &Arc<HexDBEngine>, overseer: hexdb_core::network::discovery::PeerHex, request: Request) -> Response {
-    let Some(http) = forward_client(engine) else { return crate::handlers::ApiError::new(StatusCode::BAD_GATEWAY, "overseer_unreachable", "This hex can't reach the Overseer.").into_response() };
+    let Some(http) = forward_client(engine).await else { return crate::handlers::ApiError::new(StatusCode::BAD_GATEWAY, "overseer_unreachable", "This hex can't reach the Overseer.").into_response() };
     let (parts, body) = request.into_parts();
     let incoming = parts.extensions.get::<ForwardSignature>().map(|s| s.0.clone());
     let client = crate::auth::client_address(&parts.extensions);
@@ -475,7 +465,7 @@ fn respond(status: StatusCode, headers: HeaderMap, answer: Answer, overseer: &he
 /// with server-sent events). Err: the Oracle couldn't be reached, so the request
 /// is handed back to be answered here.
 async fn forward_to_oracle(engine: &Arc<HexDBEngine>, oracle: &hexdb_core::network::discovery::PeerHex, request: Request) -> Result<Response, Box<Request>> {
-    let Some(http) = forward_client(engine) else { return Err(Box::new(request)) };
+    let Some(http) = forward_client(engine).await else { return Err(Box::new(request)) };
     let (parts, body) = request.into_parts();
     let bytes: Bytes = match axum::body::to_bytes(body, crate::routes::bulk_body_limit(engine)).await {
         Ok(bytes) => bytes,
@@ -704,7 +694,7 @@ async fn route_write(engine: Arc<HexDBEngine>, request: Request, next: Next) -> 
 
     let client = crate::auth::client_address(&parts.extensions);
     let path_and_query = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or(path.clone());
-    let Some(http) = forward_client(&engine) else {
+    let Some(http) = forward_client(&engine).await else {
         return next.run(Request::from_parts(parts, Body::from(bytes))).await;
     };
     // Long-running routes (A2A streams) keep their own limits; forwarding mustn't cut them off.
@@ -1002,7 +992,7 @@ async fn ask_partition(engine: &HexDBEngine, partition: u32, parts: &axum::http:
             .into_response())
     };
     let Some(overseer) = overseer_for(engine, Instant::now() + Duration::from_secs(5), Some(partition)).await else { return Err(unavailable()) };
-    let Some(http) = forward_client(engine) else { return Err(unavailable()) };
+    let Some(http) = forward_client(engine).await else { return Err(unavailable()) };
     let client = crate::auth::client_address(&parts.extensions);
     let mut headers = HeaderMap::new();
     copy_headers(&parts.headers, &mut headers);

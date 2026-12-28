@@ -180,8 +180,8 @@ fn a_split_lattice_restores_to_one_cut() -> Result<()> {
     let prefix = format!("t-{}", ulid::Ulid::generate().to_string().to_ascii_lowercase());
 
     let ports = [TestServer::free_port()?, TestServer::free_port()?];
-    let a = TestServer::start_with(lattice_hex(&ports, 0))?;
-    let b = TestServer::start_with(lattice_hex(&ports, 1))?;
+    let mut a = TestServer::start_with(lattice_hex(&ports, 0))?;
+    let mut b = TestServer::start_with(lattice_hex(&ports, 1))?;
     let role = |s: &TestServer| -> Result<String> { Ok(s.request(Method::GET, "/status", None, &[])?.body["hex_type"].as_str().unwrap_or_default().to_string()) };
     wait_for("one Overseer and a replica", || Ok(role(&a)? == "Overseer" && role(&b)? != "Overseer"))?;
     let id = |s: &TestServer| -> Result<String> { Ok(s.request(Method::GET, "/status", None, &[])?.body["id"].as_str().unwrap_or_default().to_string()) };
@@ -204,7 +204,8 @@ fn a_split_lattice_restores_to_one_cut() -> Result<()> {
     });
     let res = a.request(Method::PUT, "/config", Some(&json!({ "changes": changes, "comment": "cut restore test" })), &[])?;
     assert!(res.status.is_success(), "{}", res.body);
-    let (mut through_a, mut through_b) = (wait_shipped(&a, 0)?, wait_shipped(&b, 0)?);
+    wait_shipped(&a, 0)?;
+    wait_shipped(&b, 0)?;
 
     // One account in each partition: an insert's ID lands in the receiving hex's partition.
     let account = |s: &TestServer, low: bool| -> Result<String> {
@@ -223,27 +224,44 @@ fn a_split_lattice_restores_to_one_cut() -> Result<()> {
         ] });
         let res = a.request(Method::POST, "/transactions", Some(&tx), &[])?;
         assert!(res.status.is_success(), "{}", res.body);
+        for i in 0..2 {
+            assert!(!res.body["results"][i]["version"].is_null(), "{}", res.body);
+        }
         Ok(())
     };
     for n in 1..=10 {
         set(n)?;
     }
-    std::thread::sleep(Duration::from_millis(1500));
+    // The first cut recorded after the writes might already have held its positions
+    // during the last transfer. The next one includes it, even on a slow server.
+    let next_cut = |after: i64| -> Result<i64> {
+        let mut last = 0;
+        wait_for("a new recorded cut", || {
+            last = status(&a)?["cuts"]["last"].as_i64().unwrap_or(0);
+            Ok(last > after)
+        })?;
+        Ok(last)
+    };
+    let first = next_cut(jiff::Timestamp::now().as_millisecond())?;
+    let included = next_cut(first)?;
     let moment = jiff::Timestamp::now().as_millisecond();
-    std::thread::sleep(Duration::from_millis(1500));
+    next_cut(moment)?;
     for n in 11..=15 {
         set(n)?;
     }
-    through_a = wait_shipped(&a, through_a)?;
-    through_b = wait_shipped(&b, through_b)?;
-    let _ = (through_a, through_b);
+    // The start of a shipped segment alone doesn't prove the requested time.
+    wait_for("both partitions to ship past the target", || {
+        Ok(status(&a)?["latest_restorable"].as_i64().unwrap_or(0) > moment && status(&b)?["latest_restorable"].as_i64().unwrap_or(0) > moment)
+    })?;
 
     // Restore both partitions to the latest cut at or before the moment.
     let to = a.dir().join("restored");
     let hex_config = hexdb_core::config::load_config_from(Some(&a.dir().join("hexdb.toml")))?;
     let keys = std::sync::Arc::new(hexdb_core::crypt::KeyRing::new(&hexdb_core::crypt::decode_encryption_key(TEST_ENCRYPTION_KEY)?, &[]));
-    let report = tokio::runtime::Runtime::new()?.block_on(hexdb_core::restore::restore_to_cut(config.clone(), &prefix, Some(moment), &to, &hex_config, keys))?;
-    assert!(report.time <= moment && report.time > moment - 1500, "{:?}", report);
+    let runtime = tokio::runtime::Runtime::new()?;
+    let report = runtime.block_on(hexdb_core::restore::restore_to_cut(config.clone(), &prefix, Some(moment), &to, &hex_config, keys.clone()))?;
+    assert_eq!(report.search_until, moment);
+    assert!(report.time <= moment && report.time >= included, "{:?}", report);
     assert_eq!(report.partitions.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![0, 1], "{:?}", report);
 
     // Each partition, started by itself, holds the counter from before the moment.
@@ -256,5 +274,21 @@ fn a_split_lattice_restores_to_one_cut() -> Result<()> {
         let doc = server.get_doc("accounts", account)?;
         assert_eq!(doc.as_ref().map(|d| d["n"].clone()), Some(json!(10)), "partition {}: {:?}", partition, doc);
     }
+
+    // Freeze shipping. A target just beyond partition 0's last proof must still find a
+    // common cut. A request for that exact moment on one partition must still fail.
+    a.kill();
+    b.kill();
+    let p0 = format!("{}/partition-0", prefix);
+    let latest = runtime.block_on(hexdb_core::restore::restore(config.clone(), &p0, None, &a.dir().join("latest"), &keys))?.target.unwrap();
+    let gap = latest + 2_000;
+    let exact = a.dir().join("exact");
+    let error = runtime.block_on(hexdb_core::restore::restore(config.clone(), &p0, Some(gap), &exact, &keys)).unwrap_err();
+    assert!(error.to_string().contains("later than this history can prove"), "{:#}", error);
+    assert!(!exact.exists());
+    let earlier = runtime.block_on(hexdb_core::restore::restore_to_cut(config, &prefix, Some(gap), &a.dir().join("earlier"), &hex_config, keys))?;
+    assert_eq!(earlier.search_until, latest);
+    assert!(earlier.time >= report.time && earlier.time <= latest, "{:?}", earlier);
+    assert_eq!(earlier.partitions.len(), 2);
     Ok(())
 }

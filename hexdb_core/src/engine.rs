@@ -345,6 +345,8 @@ pub struct HexDBEngine {
     pub overseer_endpoint: std::sync::RwLock<Option<String>>,
     /// What this hex's replication is doing.
     pub replication: std::sync::Mutex<crate::replication::ReplicationStatus>,
+    /// Shared by signed peer calls made with this engine's TLS configuration.
+    pub(crate) peer_http: tokio::sync::OnceCell<reqwest::Client>,
     /// The history this hex took over as Overseer, if it was promoted (see `crate::replication`).
     pub(crate) continuation: std::sync::RwLock<Option<crate::replication::Continuation>>,
     /// As a replica: the Overseer's history and position it last applied, with
@@ -423,6 +425,8 @@ pub struct HexDBEngine {
     pub(crate) partitions: crate::partitioning::PartitionState,
     /// Documents held by prepared cross-partition transactions (see `prepared`).
     pub(crate) prepared: prepared::PreparedState,
+    /// Live coordinators collecting the versions returned by their participants.
+    coordinating: std::sync::Mutex<std::collections::HashSet<Ulid>>,
     /// Bytes the data directory uses (refreshed by the metrics task and after flushes).
     pub(crate) disk_used: AtomicU64,
     /// Set once indexes are loaded at startup; snapshots are saved only after.
@@ -698,6 +702,7 @@ impl HexDBEngine {
             indexes: std::sync::RwLock::new(crate::index::Indexes::default()),
             overseer_endpoint: std::sync::RwLock::new(None),
             replication: std::sync::Mutex::new(crate::replication::ReplicationStatus::default()),
+            peer_http: tokio::sync::OnceCell::new(),
             continuation: std::sync::RwLock::new(None),
             replica_position: std::sync::Mutex::new(None),
             scanner: scanner.clone(),
@@ -739,6 +744,7 @@ impl HexDBEngine {
             lattice_config: Default::default(),
             partitions: Default::default(),
             prepared: prepared::PreparedState::with_timeout(prepare_timeout),
+            coordinating: Default::default(),
             disk_used: AtomicU64::new(0),
             replica_progress: std::sync::Mutex::new(HashMap::new()),
             progress_notify: tokio::sync::Notify::new(),
@@ -849,7 +855,14 @@ impl HexDBEngine {
         // A replica becoming the Overseer continues the history it followed, from
         // exactly where it is: taken before it can accept a write as the Overseer.
         if role == crate::network::discovery::ROLE_OVERSEER && self.role() != role {
-            if let Some(position) = self.replica_position.lock().unwrap().take().filter(|p| p.source_id != self.history_id()) {
+            let position = self.replica_position.lock().unwrap().take();
+            if let Some(position) = position.filter(|p| p.source_id != self.history_id()) {
+                // A split partition has elected a successor. Its sequence numbers
+                // start in a different history and cannot order the two histories.
+                if !self.partition_map().is_single() {
+                    let mut status = self.replication.lock().unwrap();
+                    status.history_generation = status.history_generation.saturating_add(1);
+                }
                 *self.continuation.write().unwrap() = Some(position);
             }
         }
