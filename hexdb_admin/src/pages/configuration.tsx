@@ -631,7 +631,7 @@ export function ConfigurationPage() {
       {readOnly && (
         <div className="border-primary/40 bg-primary/10 flex items-center gap-2 rounded-md border px-3 py-2 text-sm">
           <IconAlertTriangle className="text-primary size-4" /> Demo mode: you can look around, but only an administrator can change the
-          configuration. Secret values are never shown to anyone.
+          configuration or see contact details. Secret values are never shown to anyone.
         </div>
       )}
       <div className="bg-background/95 sticky top-0 z-10 -mx-1 flex flex-col gap-2 px-1 py-2 backdrop-blur">

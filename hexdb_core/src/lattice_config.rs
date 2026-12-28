@@ -566,6 +566,18 @@ fn without_retired(mut scope: ConfigScope) -> ConfigScope {
 // Changes
 // ---------------------------------------------------------------------------
 
+/// Settings that say how to reach someone. On a public demo, only administrators see their
+/// values (secrets are never shown to anyone).
+pub const CONTACT_SETTINGS: &[&str] = &[
+    "email.from",
+    "security.review.recipients",
+    "security.digest.recipients",
+    "alerts.twilio.account_sid",
+    "alerts.twilio.from",
+    "alerts.twilio.to",
+    "alerts.webhook.url",
+];
+
 /// A change request: `changes` maps setting keys to new values (`null` clears).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

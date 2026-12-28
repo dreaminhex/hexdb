@@ -14,10 +14,12 @@
 //
 // Secret values are accepted by PUT and never returned, logged or audited.
 // With `security.demo_mode`, any signed-in user may view the configuration,
-// its history, AI usage and estimates; everything else stays admin-only.
+// its history, AI usage and estimates, with contact details hidden (see `demo`);
+// everything else stays admin-only.
 // Writes are forwarded to the Overseer like other writes.
 
 use crate::auth::Auth;
+use crate::demo::{hide_contacts, is_visitor};
 use crate::handlers::{ApiError, ApiResult, Engine};
 use axum::{
     extract::{
@@ -40,9 +42,25 @@ fn require_view(engine: &hexdb_core::engine::HexDBEngine, principal: &hexdb_core
     principal.require_admin().map_err(Into::into)
 }
 
+/// `value` as this caller may see it: visitors of a public demo get no contact details.
+fn for_viewer(engine: &hexdb_core::engine::HexDBEngine, principal: &hexdb_core::Principal, value: serde_json::Value) -> serde_json::Value {
+    if is_visitor(engine, principal) {
+        hide_contacts(value)
+    } else {
+        value
+    }
+}
+
 pub async fn get_config(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     require_view(&engine, &principal)?;
-    Ok(Json(engine.lattice_config_view().await?).into_response())
+    let mut view = engine.lattice_config_view().await?;
+    if is_visitor(&engine, &principal) {
+        // The schema's descriptions are HexDB's own text, with example addresses.
+        let schema = view["schema"].take();
+        view = hide_contacts(view);
+        view["schema"] = schema;
+    }
+    Ok(Json(view).into_response())
 }
 
 pub async fn put_config(State(engine): Engine, Auth(principal): Auth, body: Result<Json<ConfigChange>, JsonRejection>) -> ApiResult {
@@ -73,13 +91,13 @@ pub async fn config_history(params: Result<Query<HistoryParams>, QueryRejection>
     require_view(&engine, &principal)?;
     let Query(params) = params?;
     let (versions, total) = engine.lattice_config_history(params.limit.unwrap_or(50).clamp(1, 500), params.offset.unwrap_or(0)).await?;
-    Ok(Json(json!({ "versions": versions, "total": total })).into_response())
+    Ok(Json(for_viewer(&engine, &principal, json!({ "versions": versions, "total": total }))).into_response())
 }
 
 pub async fn config_version(Path(version): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     require_view(&engine, &principal)?;
     let version: u64 = version.parse().map_err(|_| ApiError::invalid("The version must be a number."))?;
-    Ok(Json(engine.lattice_config_version(version).await?).into_response())
+    Ok(Json(for_viewer(&engine, &principal, engine.lattice_config_version(version).await?)).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,7 +120,7 @@ pub async fn rollback_config(State(engine): Engine, Auth(principal): Auth, body:
 
 pub async fn ai_status(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     require_view(&engine, &principal)?;
-    Ok(Json(json!({ "ai": engine.ai_summary(), "usage": engine.ai_usage_view().await? })).into_response())
+    Ok(Json(for_viewer(&engine, &principal, json!({ "ai": engine.ai_summary(), "usage": engine.ai_usage_view().await? }))).into_response())
 }
 
 pub async fn ai_test(State(engine): Engine, Auth(principal): Auth) -> ApiResult {

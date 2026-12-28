@@ -117,6 +117,7 @@ These are selected security and data integrity changes. See [release notes](http
 
 | Version | What changed |
 | --- | --- |
+| 3.2.5 | With `security.demo_mode` on (it's off by default, and meant for public demos), every signed-in user could read the contact details in the lattice configuration and its history: email addresses, alert phone numbers and the alert webhook's URL. Only administrators see them now, and email addresses in the logs. |
 | 3.2.4 | Line breaks in a login name typed at sign-in, or in an API key's name, could add lines to the daily digest's plain-text version. The digest and the security review could miss sign-ins and new places on a busy lattice, and the digest left out API keys created and revoked. |
 | [3.2.3](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.2.1-3.2.3_release_notes.md) | Creating an index gives null `documents` and `keys` to a caller whose reads are restricted, as listing indexes does since 3.2.2. |
 | [3.2.2](https://github.com/dreaminhex/hexdb/blob/main/podcast/hexdb_3.2.1-3.2.3_release_notes.md) | A role with a row filter could recover indexed values of rows it can't see from `plan.index_entries` in query answers (2.5.6 to 3.2.1). Index statistics also counted hidden rows. Reported by Adam Palmer (CWA Security). |
