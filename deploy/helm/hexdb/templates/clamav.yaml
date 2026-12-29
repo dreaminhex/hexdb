@@ -84,18 +84,16 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.clamav.resources | nindent 12 }}
+          # Keep the image's preloaded signatures visible at /var/lib/clamav.
+          # FreshClam updates that writable directory as long as the pod runs.
           volumeMounts:
             - name: config
               mountPath: /etc/clamav/clamd.conf
               subPath: clamd.conf
-            - name: signatures
-              mountPath: /var/lib/clamav
       volumes:
         - name: config
           configMap:
             name: {{ include "hexdb.fullname" . }}-clamav
-        - name: signatures
-          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

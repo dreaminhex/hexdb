@@ -73,6 +73,8 @@ services:
     # later fixes with: docker compose build --pull --no-cache clamav
     build: deploy/clamav
     image: hexdb-clamav:local
+    # The local tag must always come from the Dockerfile in this checkout.
+    pull_policy: build
     restart: unless-stopped
     volumes:
       - clamav:/var/lib/clamav

@@ -1,7 +1,7 @@
 name: Scanner availability
 on:
   pull_request:
-    paths: ['deploy/helm/hexdb/**', '.github/workflows/scanner-ha.yml']
+    paths: ['deploy/helm/hexdb/**', 'docker-compose.yml', '.github/workflows/scanner-ha.yml']
 permissions:
   contents: read
 jobs:
@@ -9,6 +9,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check that Compose builds the scanner locally
+        env:
+          HEXDB_LATTICE_SECRET: compose-config-test
+        run: |
+          docker compose config --format json | jq -e '
+            .services.clamav | .pull_policy == "build" and (.build.context | endswith("/deploy/clamav"))
+          '
       - name: Check single, HA and disabled scanner profiles
         run: |
           helm lint deploy/helm/hexdb
@@ -24,6 +31,9 @@ jobs:
               spec = docs['Deployment']['spec']
               assert spec['replicas'] == (2 if ha else 1)
               pod = spec['template']['spec']
+              mounts = pod['containers'][0]['volumeMounts']
+              assert not any(m['mountPath'] == '/var/lib/clamav' for m in mounts)
+              assert any(m['mountPath'] == '/etc/clamav/clamd.conf' for m in mounts)
               assert '--ping=1' in pod['containers'][0]['readinessProbe']['exec']['command']
               assert ('PodDisruptionBudget' in docs) == ha
               if ha:
