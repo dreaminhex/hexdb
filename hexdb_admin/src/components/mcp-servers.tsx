@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { IconArrowLeft, IconDotsVertical, IconPlus, IconTrash } from "@tabler/icons-react"
+import { IconArrowLeft, IconBooks, IconLayoutKanban, IconPlugConnected, IconShieldCheck, IconDotsVertical, IconPlus, IconTrash } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
 import { McpSignIn } from "@/components/mcp-sign-in"
@@ -16,7 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea"
 import { usePoll } from "@/hooks/use-poll"
 import { api, errorMessage, type McpAuth, type McpConnection, type McpDiscovery, type McpPolicy, type McpProvider } from "@/lib/api"
-import { atlassianResources, atlassianSite, itemLink, itemName, itemsOf, readItems, siteOf } from "@/lib/mcp-links"
+import { accessText, atlassianResources, atlassianSite, itemLink, itemName, itemsOf, readItems, siteOf } from "@/lib/mcp-links"
 
 const CUSTOM: McpProvider = { id: "custom", name: "Another MCP server", endpoint: "", auth: ["bearer", "none", "oauth"], docs: "" }
 /** The lattice setting that lets any of this reach the network. */
@@ -39,10 +39,8 @@ const SETUP: Record<string, { about: string; token?: string; tokenHelp?: string;
     tokenHelp: "Create one on GitHub under Settings, Developer settings, Personal access tokens. Read-only access to public repositories is enough.",
   },
   atlassian: {
-    about: "Jira issues and Confluence pages",
-    items: "Jira issues and Confluence pages Tess may read",
-    example: "https://yourcompany.atlassian.net/browse/OPS-12",
-    help: "Paste their links from your browser, one per line. Tess can't search or open anything else.",
+    about: "Jira boards and Confluence spaces",
+    items: "Atlassian access",
   },
   stripe: { about: "Test invoices", items: "Test invoices Tess may read", example: "https://dashboard.stripe.com/test/invoices/in_example", help: "Paste their links or IDs, one per line. Live invoices are refused." },
   notion: { about: "Pages", items: "Pages Tess may read", example: "https://www.notion.so/Plan-0123456789abcdef0123456789abcdef", help: "Paste their links, one per line." },
@@ -67,14 +65,21 @@ function RolePicker({ value, onChange }: { value: string[]; onChange: (roles: st
   const roles = usePoll(() => api.roles(), 0)
   if (roles.error) return <p className="text-destructive text-sm">{errorMessage(roles.error)}</p>
   return (
-    <div className="grid max-h-40 grid-cols-2 gap-2 overflow-y-auto rounded-md border p-3">
+    <div className="grid max-h-52 gap-3 overflow-y-auto rounded-md border p-4">
       {(roles.data ?? [])
         .filter((r) => r.name !== "admin")
         .map((r) => (
-          <label key={r.name} className="flex items-center gap-2 text-sm">
+          <div key={r.name} className="flex items-start gap-3 text-sm">
+            <label className="flex items-center gap-2 font-medium">
             <Checkbox checked={value.includes(r.name)} onCheckedChange={(on) => onChange(on === true ? [...value, r.name] : value.filter((v) => v !== r.name))} />
             {r.name}
-          </label>
+            </label>
+            <details className="text-muted-foreground text-xs leading-relaxed">
+              <summary className="cursor-pointer underline underline-offset-2">What does {r.name} allow?</summary>
+              <p className="mt-1">{r.description || "Custom role"}</p>
+              <p>Permissions · {r.permissions.join(", ") || "None"}</p>
+            </details>
+          </div>
         ))}
     </div>
   )
@@ -85,7 +90,8 @@ function WhoMayUse({ roles, onChange }: { roles: string[]; onChange: (roles: str
   const [some, setSome] = useState(roles.length > 0)
   return (
     <div className="grid gap-1.5">
-      <Label htmlFor="m-who">Who can use it</Label>
+      <Label htmlFor="m-who"><IconShieldCheck className="size-4" /> Who can use this source?</Label>
+      <p className="text-muted-foreground text-xs leading-relaxed">Administrators manage access. People with any selected role can use these reads if they also have chat permission. Shared credentials apply to everyone you allow.</p>
       <Select
         value={some ? "some" : "admins"}
         onValueChange={(v) => {
@@ -93,12 +99,12 @@ function WhoMayUse({ roles, onChange }: { roles: string[]; onChange: (roles: str
           if (v !== "some") onChange([])
         }}
       >
-        <SelectTrigger id="m-who">
+        <SelectTrigger id="m-who" className="w-full">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
           <SelectItem value="admins">Only administrators</SelectItem>
-          <SelectItem value="some">Administrators and people with these roles</SelectItem>
+          <SelectItem value="some">Administrators and selected roles</SelectItem>
         </SelectContent>
       </Select>
       {some && <RolePicker value={roles} onChange={onChange} />}
@@ -106,10 +112,62 @@ function WhoMayUse({ roles, onChange }: { roles: string[]; onChange: (roles: str
   )
 }
 
+function AtlassianAccess({ value, onChange }: { value: string; onChange: (text: string) => void }) {
+  const initial = lines(value)
+  const [boards, setBoards] = useState(() => initial.filter((r) => r.startsWith("board:")).map((r) => r.slice(6)).join(", "))
+  const [spaces, setSpaces] = useState(() => initial.filter((r) => r.startsWith("space:")).map((r) => r.slice(6)).join(", "))
+  const [individual, setIndividual] = useState(() => initial.filter((r) => !/^(space|board):/.test(r)).join("\n"))
+  const [showIndividual, setShowIndividual] = useState(!!individual)
+  const { resources, problems } = readItems("atlassian", value)
+  return (
+    <section className="bg-muted/25 grid min-w-0 grid-cols-1 gap-4 rounded-xl border p-4">
+      <div>
+        <h3 className="text-sm font-semibold">What can Tess read?</h3>
+        <p className="text-muted-foreground mt-1 text-xs leading-relaxed">Paste links or enter IDs separated by commas. Boards and spaces include new items automatically.</p>
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor="m-boards"><IconLayoutKanban className="size-4" /> Jira boards</Label>
+        <Input id="m-boards" placeholder="Board link or number, e.g. 2" value={boards} onChange={(e) => {
+          setBoards(e.target.value)
+          onChange(accessText(e.target.value, spaces, individual))
+        }} />
+        <p className="text-muted-foreground text-xs">Open issues and backlog items, including keys, summaries and status.</p>
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor="m-spaces"><IconBooks className="size-4" /> Confluence spaces</Label>
+        <Input id="m-spaces" placeholder="Space home link, key or ID" value={spaces} onChange={(e) => {
+          setSpaces(e.target.value)
+          onChange(accessText(boards, e.target.value, individual))
+        }} />
+        <p className="text-muted-foreground text-xs">Published page titles and IDs. Approve page reads to include text from a named page.</p>
+      </div>
+      <details open={showIndividual} onToggle={(e) => setShowIndividual(e.currentTarget.open)} className="border-t pt-3">
+        <summary className="cursor-pointer text-sm font-medium">Individual issues or pages <span className="text-muted-foreground font-normal">(optional)</span></summary>
+        <Textarea className="mt-2 text-sm" aria-label="Individual issues or pages" rows={2} placeholder="Issue keys, page IDs or links" value={individual} onChange={(e) => {
+          setIndividual(e.target.value)
+          onChange(accessText(boards, spaces, e.target.value))
+        }} />
+      </details>
+      {!!problems.length && <p role="alert" className="text-destructive text-xs break-words">{problems[0].startsWith("invalid:") ? "Use the matching field for each link. For a whole board or space, copy its home address with no issue or page selected." : problems[0]}</p>}
+      {!!resources.length && <div className="flex flex-wrap gap-1.5" role="status">{resources.map((item) => <Badge key={item} variant="secondary" className="max-w-full break-all whitespace-normal">{itemName(item)}</Badge>)}</div>}
+    </section>
+  )
+}
+
+function Endpoint({ url }: { url: string }) {
+  return <p className="text-muted-foreground rounded-lg border px-3 py-2 text-xs leading-relaxed">MCP endpoint · provided automatically<br /><span className="text-foreground font-mono break-all">{url}</span></p>
+}
+
+function applies(id: string, resources: string[] = []) {
+  const prefixes: Record<string, string[]> = { "jira.issue": ["jira:"], "jira.board": ["board:"], "confluence.page": ["confluence:", "space:"], "confluence.space": ["space:"] }
+  return !prefixes[id] || resources.some((r) => prefixes[id].some((p) => r.startsWith(p)))
+}
+
 /** What a server may read, as pasted links, with what they were understood as. */
 function ItemsField({ provider, value, onChange }: { provider: string; value: string; onChange: (text: string) => void }) {
   const setup = SETUP[provider] ?? nothing
   if (!setup.items) return null
+  if (provider === "atlassian") return <AtlassianAccess value={value} onChange={onChange} />
   const read = readItems(provider, value)
   return (
     <div className="grid gap-1.5">
@@ -137,9 +195,9 @@ function scopeOf(provider: McpProvider, items: string, site: string, before: str
   if (!SETUP[provider.id]?.items) return { resources: provider.only_resources ?? [], missing: null }
   const read = readItems(provider.id, items)
   if (read.problems.length) return { resources: [], missing: read.problems[0] }
-  if (!read.resources.length) return { resources: [], missing: "Paste at least one link to something Tess may read." }
+  if (!read.resources.length) return { resources: [], missing: "Add at least one board, space, issue or page." }
   if (provider.id !== "atlassian") return { resources: read.resources, missing: null }
-  const host = atlassianSite(site)
+  const host = site.trim() ? atlassianSite(site) : read.site
   if (!host) return { resources: [], missing: "Give your Atlassian site, such as yourcompany.atlassian.net." }
   if (read.site && read.site !== host) return { resources: [], missing: `Those links are on ${read.site}, not ${host}.` }
   return { resources: atlassianResources(host, read.resources, before), missing: null }
@@ -170,7 +228,7 @@ function ConnectDialog({ providers, taken, on, onClose, onChanged, onConnected }
   const cancel = useRef(onClose)
   return (
     <Dialog open onOpenChange={(o) => !o && (provider ? cancel.current() : onClose())}>
-      <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto" onInteractOutside={(e) => provider && e.preventDefault()}>
+      <DialogContent className="max-h-[90vh] grid-cols-1 gap-5 overflow-y-auto p-5 sm:max-w-xl sm:p-7 [&_textarea]:min-w-0 [&_textarea]:[field-sizing:fixed] [&_.grid]:min-w-0" onInteractOutside={(e) => provider && e.preventDefault()}>
         {provider ? (
           <ConnectForm key={provider.id} provider={provider} taken={taken} on={on} onCancelable={(how) => (cancel.current = how)} onBack={() => setProvider(null)} onClose={onClose} onChanged={onChanged} onConnected={onConnected} />
         ) : (
@@ -311,7 +369,7 @@ function ConnectForm({
 
   return (
     <form
-      className="grid gap-4"
+      className="grid min-w-0 grid-cols-1 gap-4"
       onSubmit={(e) => {
         e.preventDefault()
         void connect()
@@ -345,6 +403,7 @@ function ConnectForm({
           </div>
         </>
       )}
+      {!custom && <Endpoint url={provider.endpoint} />}
       {provider.id === "atlassian" && <SiteField value={site} onChange={setSite} />}
       {provider.auth.length > 1 && (custom || auth !== provider.auth[0]) && <AuthField provider={provider} value={auth} disabled={!!made} onChange={setAuth} />}
       {auth === "bearer" && (
@@ -365,8 +424,9 @@ function ConnectForm({
           if (from && !site.trim()) setSite(from)
         }}
       />
+      <WhoMayUse roles={roles} onChange={setRoles} />
       <details className="text-sm">
-        <summary className="text-muted-foreground cursor-pointer text-xs">More options</summary>
+        <summary className="text-muted-foreground cursor-pointer text-xs">Name and sign-in options</summary>
         <div className="mt-3 grid gap-3">
           {!custom && (
             <div className="grid gap-1.5">
@@ -375,7 +435,6 @@ function ConnectForm({
             </div>
           )}
           {!custom && provider.auth.length > 1 && auth === provider.auth[0] && <AuthField provider={provider} value={auth} disabled={!!made} onChange={setAuth} />}
-          <WhoMayUse roles={roles} onChange={setRoles} />
         </div>
       </details>
       {!on && <p className="text-muted-foreground text-xs">Connecting also turns on outside MCP servers for this lattice.</p>}
@@ -441,7 +500,7 @@ function AccountFields({ app, id, secret, onId, onSecret }: { app: boolean; id: 
   )
 }
 
-function EditDialog({ server, provider, onClose, onSaved }: { server: McpConnection; provider: McpProvider; onClose: () => void; onSaved: () => void }) {
+function EditDialog({ server, provider, onClose, onSaved, onReview }: { server: McpConnection; provider: McpProvider; onClose: () => void; onSaved: () => void; onReview: (c: McpConnection) => void }) {
   const before = server.resources ?? []
   const [label, setLabel] = useState(server.label)
   const [endpoint, setEndpoint] = useState(server.endpoint)
@@ -464,7 +523,7 @@ function EditDialog({ server, provider, onClose, onSaved }: { server: McpConnect
     if (missing) return
     setBusy(true)
     try {
-      await api.updateMcpConnection(server.id, {
+      const saved = await api.updateMcpConnection(server.id, {
         revision: server.revision,
         label: label.trim(),
         roles,
@@ -472,9 +531,10 @@ function EditDialog({ server, provider, onClose, onSaved }: { server: McpConnect
         ...(moved ? { endpoint } : {}),
         ...(perDay ? { calls_per_day: Number(perDay) } : {}),
       })
-      toast.success("Saved.")
       onSaved()
       onClose()
+      if (server.provider === "atlassian") onReview(saved)
+      else toast.success("Saved.")
     } catch (e) {
       setError(errorMessage(e))
     } finally {
@@ -484,9 +544,10 @@ function EditDialog({ server, provider, onClose, onSaved }: { server: McpConnect
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
+      <DialogContent className="max-h-[90vh] grid-cols-1 gap-5 overflow-y-auto p-5 sm:max-w-xl sm:p-7 [&_textarea]:min-w-0 [&_textarea]:[field-sizing:fixed] [&_.grid]:min-w-0">
         <DialogHeader>
-          <DialogTitle>Edit {server.label}</DialogTitle>
+          <DialogTitle>Manage access · {server.label}</DialogTitle>
+          <DialogDescription>Changes apply to everyone who can use this connection.</DialogDescription>
         </DialogHeader>
         <div className="grid gap-4">
           <div className="grid gap-1.5">
@@ -500,6 +561,7 @@ function EditDialog({ server, provider, onClose, onSaved }: { server: McpConnect
               {moved && <p className="text-destructive text-xs">Changing the address turns the server off and deletes its stored credentials.</p>}
             </div>
           )}
+          {!custom && <details className="text-muted-foreground text-xs"><summary className="mb-2 cursor-pointer">MCP endpoint · set automatically</summary><span className="font-mono break-all">{server.endpoint}</span></details>}
           {server.provider === "atlassian" && <SiteField value={site} onChange={setSite} />}
           <ItemsField provider={server.provider} value={items} onChange={setItems} />
           <WhoMayUse roles={roles} onChange={setRoles} />
@@ -520,7 +582,7 @@ function EditDialog({ server, provider, onClose, onSaved }: { server: McpConnect
             Cancel
           </Button>
           <Button disabled={busy || !label.trim() || (custom && !endpoint)} onClick={() => void save()}>
-            Save
+            {server.provider === "atlassian" ? "Save and review reads" : "Save"}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -673,7 +735,7 @@ function OperationsDialog({ server, onClose, onSaved }: { server: McpConnection;
   const custom = server.provider === CUSTOM.id
   // Setting up a provider HexDB knows: its reads start ticked, and the button is the approval.
   const first = !custom && !server.enabled && !server.operations?.length
-  const ticked = chosen ?? operations.filter((o) => o.state === "approved" || (first && o.state === "new")).map((o) => o.id)
+  const ticked = chosen ?? operations.filter((o) => o.state === "approved" || ((first || server.provider === "atlassian") && o.state === "new" && applies(o.id, server.resources))).map((o) => o.id)
   const [limits, setLimits] = useState<Record<string, Limits>>(() =>
     Object.fromEntries((server.operations ?? []).flatMap((o) => (o.policy ? [[o.id, { values: o.policy.values.join("\n"), fields: o.policy.fields.join("\n") }]] : []))),
   )
@@ -701,7 +763,7 @@ function OperationsDialog({ server, onClose, onSaved }: { server: McpConnection;
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-xl">
+      <DialogContent className="max-h-[90vh] grid-cols-1 overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>What may Tess read in {server.label}?</DialogTitle>
           <DialogDescription>
@@ -716,7 +778,7 @@ function OperationsDialog({ server, onClose, onSaved }: { server: McpConnection;
               The server couldn't be asked ({found.data.code}). {found.data.recovery}
             </p>
           )}
-          {operations.map((o) => {
+          {operations.filter((o) => server.provider !== "atlassian" || applies(o.id, server.resources) || o.state === "approved").map((o) => {
             const usable = o.state !== "missing" && o.state !== "incompatible"
             return (
               <div key={o.id} className="grid gap-2 rounded-md border p-3">
@@ -757,7 +819,7 @@ function OperationsDialog({ server, onClose, onSaved }: { server: McpConnection;
             Cancel
           </Button>
           <Button disabled={busy || !operations.length || unlimited || (turnOn && !ticked.length)} onClick={() => void save()}>
-            {turnOn ? "Allow and turn on" : "Save"}
+            {turnOn ? "Allow and turn on" : "Save approved reads"}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -806,19 +868,19 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
   const turn = (s: McpConnection, enabled: boolean) => change(() => api.updateMcpConnection(s.id, { revision: s.revision, enabled }), enabled ? `${s.label} is on.` : `${s.label} is off.`)
 
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-start justify-between gap-2">
+    <Card className="gap-5 py-5 sm:py-6">
+      <CardHeader className="flex flex-wrap items-center justify-between gap-4 px-4 sm:px-6">
         <div className="grid gap-1.5">
-          <CardTitle>MCP servers</CardTitle>
-          <CardDescription>Connect Tess to GitHub, Jira, Confluence and others, so answers can use them as well as this lattice.</CardDescription>
+          <CardTitle className="text-lg">Sources for Tess</CardTitle>
+          <CardDescription>Choose what Tess can read and who can ask. Each source uses a read-only MCP connection.</CardDescription>
         </div>
         {isAdmin && (
           <Button size="sm" disabled={!providers.data || !servers.data || !config.data} onClick={() => setConnecting(true)}>
-            <IconPlus /> Connect
+            <IconPlus /> Add source
           </Button>
         )}
       </CardHeader>
-      <CardContent className="grid gap-2">
+      <CardContent className="grid gap-4 px-4 sm:px-6">
         {error && <p className="text-destructive text-sm">{errorMessage(error)}</p>}
         {config.data && !on && !!servers.data?.length && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3 text-sm">
@@ -828,30 +890,49 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
             </Button>
           </div>
         )}
-        {servers.data?.length === 0 && <p className="text-muted-foreground text-sm">Nothing connected yet.</p>}
+        {servers.data?.length === 0 && <div className="bg-muted/30 grid justify-items-center gap-3 rounded-xl border border-dashed px-6 py-10 text-center">
+          <IconPlugConnected className="text-muted-foreground size-7" />
+          <p className="font-medium">Bring Jira, Confluence or GitHub into Ask Tess</p>
+          <p className="text-muted-foreground max-w-md text-sm">Add a source, sign in and review its reads. Until then Tess can only answer from this lattice.</p>
+        </div>}
         {(servers.data ?? []).map((s) => {
           const unfinished = !s.enabled && !s.operations?.length
           const items = itemsOf(s.resources ?? [])
+          const approved = new Set(s.operations?.map((o) => o.id))
+          const boardReady = approved.has("jira.board") && items.some((r) => r.startsWith("board:"))
+          const spaceReady = approved.has("confluence.space") && items.some((r) => r.startsWith("space:"))
+          const advice = s.provider === "atlassian" && !boardReady
+            ? "To ask about open issues, add a Jira board and approve its read."
+            : s.provider === "atlassian" && !spaceReady
+              ? "Add a Confluence space to browse its published pages."
+              : ""
           return (
-            <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3 text-sm">
-              <div className="grid gap-1">
+            <section key={s.id} className="grid min-w-0 gap-4 rounded-xl border p-4 text-sm sm:p-5">
+              <div className="grid min-w-0 gap-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{s.label}</span>
+                  <span className="text-base font-semibold break-all">{s.label}</span>
                   {s.label !== providerOf(s).name && <Badge variant="outline">{providerOf(s).name}</Badge>}
-                  <Badge variant={s.enabled ? "default" : "secondary"}>{unfinished ? "not finished" : s.enabled ? "on" : "off"}</Badge>
+                  <Badge variant="secondary" className="gap-1.5"><span className={s.enabled && on ? "size-2 rounded-full bg-emerald-500" : "bg-muted-foreground size-2 rounded-full"} />{unfinished ? "Setup incomplete" : s.enabled && on ? "Enabled" : "Off"}</Badge>
                 </div>
-                <div className="text-muted-foreground text-xs">
-                  {s.provider === CUSTOM.id ? `${s.endpoint} · ` : ""}
-                  {items.length ? `Reads ${items.map(itemName).join(", ")} · ` : ""}
-                  {s.roles.length ? `Administrators and ${s.roles.join(", ")}` : "Only administrators"}
+                <div className="flex flex-wrap gap-1.5">
+                  {items.map((r) => <Badge key={r} variant="outline" className="max-w-full px-2.5 py-1 font-normal break-all whitespace-normal">{itemName(r)}</Badge>)}
                 </div>
+                <div className="text-muted-foreground flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
+                  <span className="inline-flex items-center gap-1.5"><IconShieldCheck className="size-4" />{s.roles.length ? `Administrators and ${s.roles.join(", ")}` : "Administrators only"}</span>
+                  <span>{approved.size} approved {approved.size === 1 ? "read" : "reads"}</span>
+                  {s.last_test?.ok && <span>Test passed · {when(s.last_test.at)}</span>}
+                </div>
+                {advice && isAdmin && <p className="bg-muted/50 rounded-lg px-3 py-2.5 text-sm">{advice}</p>}
                 {s.last_test && !s.last_test.ok && (
                   <div className="text-destructive text-xs">
                     Didn't work when tested {when(s.last_test.at)} ({s.last_test.code})
                   </div>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-1">
+              <div className="flex flex-wrap items-center gap-2 border-t pt-4">
+                {isAdmin && <Button size="sm" variant={unfinished ? "outline" : "default"} disabled={!providers.data} onClick={() => setEditing(s)}>Manage access</Button>}
+                {!unfinished && isAdmin && <Button size="sm" variant="outline" onClick={() => setReviewing(s)}>Review reads</Button>}
+                {canAct && <Button size="sm" variant="outline" disabled={testing === s.id} onClick={() => void test(s)}>{testing === s.id ? "Testing…" : "Test connection"}</Button>}
                 {canAct && s.auth === "oauth" && <McpSignIn id={s.id} label={s.label} onDone={() => servers.refresh()} />}
                 {isAdmin && unfinished && (
                   <Button size="sm" onClick={() => setReviewing(s)}>
@@ -859,11 +940,11 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
                   </Button>
                 )}
                 {!unfinished && (s.enabled ? canAct : isAdmin) && (
-                  <Button size="sm" variant="outline" aria-label={`Turn ${s.enabled ? "off" : "on"} ${s.label}`} onClick={() => void turn(s, !s.enabled)}>
+                  <Button size="sm" variant="ghost" className="sm:ml-auto" aria-label={`Turn ${s.enabled ? "off" : "on"} ${s.label}`} onClick={() => void turn(s, !s.enabled)}>
                     Turn {s.enabled ? "off" : "on"}
                   </Button>
                 )}
-                {canAct && (
+                {isAdmin && (
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button size="icon" variant="ghost" aria-label={`More for ${s.label}`}>
@@ -871,13 +952,8 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
-                      <DropdownMenuItem disabled={testing === s.id} onSelect={() => void test(s)}>
-                        Test
-                      </DropdownMenuItem>
                       {isAdmin && (
                         <>
-                          <DropdownMenuItem onSelect={() => setEditing(s)}>Edit</DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => setReviewing(s)}>What Tess may read</DropdownMenuItem>
                           {s.auth !== "none" && <DropdownMenuItem onSelect={() => setCredential(s)}>Replace the {secretName(s.provider, s.auth)}</DropdownMenuItem>}
                           <DropdownMenuSeparator />
                           <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(s)}>
@@ -889,7 +965,7 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
                   </DropdownMenu>
                 )}
               </div>
-            </div>
+            </section>
           )
         })}
       </CardContent>
@@ -910,7 +986,7 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
           }}
         />
       )}
-      {editing && <EditDialog server={editing} provider={providerOf(editing)} onClose={() => setEditing(null)} onSaved={() => servers.refresh()} />}
+      {editing && <EditDialog server={editing} provider={providerOf(editing)} onReview={setReviewing} onClose={() => setEditing(null)} onSaved={() => servers.refresh()} />}
       {reviewing && <OperationsDialog server={reviewing} onClose={() => setReviewing(null)} onSaved={() => servers.refresh()} />}
       {credential && <CredentialDialog server={credential} onClose={() => setCredential(null)} />}
       <ConfirmDialog

@@ -25,6 +25,133 @@ fn seed(server: &TestServer) -> Result<String> {
     server.user_with_roles("emma", json!([{ "name": "eu_reader", "tessellations": ["orders"] }]))
 }
 
+#[test]
+fn tess_lists_approved_work_without_guessing_and_preserves_public_reads() -> Result<()> {
+    use hexdb_tests::mcp_mock::{text_result, tool, McpReply, SimulatedMcp, CURRENT};
+    use hexdb_tests::TestOptions;
+
+    let mut dispatch = tool("executeRead");
+    dispatch["inputSchema"] =
+        json!({"type":"object","properties":{"cloudId":{"type":"string"},"name":{"type":"string"},"inputs":{"type":"object"}},"required":["name"]});
+    let mut page = tool("getConfluenceContent");
+    page["inputSchema"] = json!({"type":"object","properties":{"cloudId":{"type":"string"},"contentId":{"type":"string"}},"required":["cloudId","contentId"]});
+    let mut issue = tool("getJiraIssue");
+    issue["inputSchema"] =
+        json!({"type":"object","properties":{"cloudId":{"type":"string"},"issueIdOrKey":{"type":"string"}},"required":["cloudId","issueIdOrKey"]});
+    let mock = SimulatedMcp::start(CURRENT, vec![dispatch, issue, page], 10)?;
+    mock.require_account("service", "test-secret", 3600);
+    let server = TestServer::start_with(TestOptions {
+        security_toml: "demo_mode=true\n".into(),
+        extra_toml: format!("\n[integrations]\nprivate_networks=true\nmcp_relay=\"{}\"\n", mock.url.trim_end_matches("/mcp")),
+        ..Default::default()
+    })?;
+    let visitor = seed(&server)?;
+    let (port, seen) = mock_claude()?;
+    configure(
+        &server,
+        json!({"integrations.mcp.enabled":true, "ai.chat.enabled":true,"ai.provider":"anthropic",
+        "ai.base_url":format!("http://127.0.0.1:{port}"),"ai.api_key":"sk-test-chat-0001","ai.model":"claude-test"}),
+    )?;
+    let req = |method, path: &str, body: Value| -> Result<Value> {
+        let response = server.request(method, path, Some(&body), &[])?;
+        assert!(response.status.is_success(), "{path} {}", response.body);
+        Ok(response.body)
+    };
+    let cloud = "f4e70953-9c71-44c4-a22f-44596c690863";
+    let root = "/integrations/mcp/connections";
+    let path = format!("{root}/team");
+    let mut access = vec![
+        format!("cloud:{cloud}"),
+        "site:hexdb.atlassian.net".into(),
+        "jira:KAN-7".into(),
+        "confluence:294916/425985".into(),
+    ];
+    req(
+        Method::POST,
+        root,
+        json!({"id":"team","label":"Team","provider":"atlassian","roles":["eu_reader"],"resources":access,"auth":"client_credentials"}),
+    )?;
+    req(
+        Method::PUT,
+        &format!("{path}/credential"),
+        json!({"kind":"client_credentials","shared":true,"client_id":"service","client_secret":"test-secret"}),
+    )?;
+    let found = req(Method::POST, &format!("{path}/discover"), json!({}))?;
+    let approvals: Vec<_> = found["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            assert_eq!(o["state"], "new", "{found}");
+            json!({"id":o["id"],"fingerprint":o["fingerprint"]})
+        })
+        .collect();
+    req(Method::PATCH, &path, json!({"revision":1,"enabled":true,"operations":approvals}))?;
+    let question = |text: &str| json!({"question":text,"mcp_connection_id":"team"});
+    let ask = |text: &str| req(Method::POST, "/ai/chat", question(text));
+    let open = "What are my open Jira issues?";
+    let missing = ask(open)?;
+    assert!(missing["answer"].as_str().unwrap().contains("add the board"), "{missing}");
+    assert!(seen.lock().unwrap().is_empty());
+    access.extend(["board:2".into(), "space:HexDB".into()]);
+    req(Method::PATCH, &path, json!({"revision":2,"resources":access}))?;
+    let status = server.request(Method::GET, "/ai/chat", None, &[])?.body;
+    let scope = status["mcp_connections"][0]["resources"].to_string();
+    assert!(scope.contains("board:2") && scope.contains("space:HexDB") && !scope.contains(cloud), "{scope}");
+    assert!(server
+        .request_as(Some(&visitor), Method::GET, "/ai/chat", None, &[])?
+        .body
+        .get("mcp_connections")
+        .is_none());
+    assert_eq!(
+        server.request_as(Some(&visitor), Method::POST, "/ai/chat", Some(&question(open)), &[])?.status,
+        403
+    );
+    let direct = |operation: &str, input: Value| req(Method::POST, &format!("{path}/read"), json!({"operation":operation,"input":input}));
+    for (op, arg) in [
+        ("jira.board", json!({"board":"2"})),
+        ("confluence.space", json!({"space":"HexDB"})),
+        ("jira.issue", json!({"issue":"KAN-12"})),
+    ] {
+        assert_eq!(direct(op, arg)?["code"], "mcp_argument_refused");
+    }
+    assert_eq!(mock.count("tools/call"), 0);
+    let queue = |v: Value| mock.queue(McpReply::Json(text_result(&v.to_string())));
+    queue(json!({"boardId":2,"issues":[{"key":"KAN-31","fields":{"status":{"name":"In Progress"},"summary":"Ship the fix","comment":"PRIVATE"}}]}));
+    let access = ask("What can you see in Jira?")?;
+    assert!(access["answer"].as_str().unwrap().contains("Jira board 2"), "{access}");
+    assert!(seen.lock().unwrap().is_empty());
+    let reply = ask(open)?;
+    assert_eq!(reply["complete"], true, "{reply}");
+    assert!(reply["answer"].as_str().unwrap().contains("Ship the fix"), "{reply}");
+    assert_eq!(reply["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["sources"][0]["operation"], "jira.board");
+    let calls: Vec<_> = mock.received().into_iter().filter(|r| r.method() == "tools/call").collect();
+    assert_eq!(calls.len(), 1);
+    let args = &calls[0].body["params"]["arguments"];
+    assert_eq!(args["name"], "getJiraBoardIssueData");
+    assert_eq!(args["inputs"]["boardId"], 2);
+    assert_eq!(args["inputs"]["jql"], "statusCategory != Done");
+    assert_eq!(args["inputs"]["dataset"], "all");
+    queue(json!({"id":"294916","key":"HexDB"}));
+    queue(json!({"results":[{"id":"65958","spaceId":"294916","title":"Walkthrough"}]}));
+    queue(json!({"id":"65958","spaceId":"294916","status":"current","title":"Walkthrough","body":"Start here","author":"PRIVATE"}));
+    let pages = ask("Read Confluence page 65958")?;
+    assert!(pages["answer"].as_str().unwrap().contains("Start here"), "{pages}");
+    assert_eq!(mock.count("tools/call"), 4);
+    queue(json!({"id":"294916","key":"HexDB"}));
+    queue(json!({"results":[{"id":"65958","spaceId":"999","title":"PRIVATE"}]}));
+    assert_eq!(ask("List Confluence pages")?["complete"], false);
+    assert_eq!(mock.count("tools/call"), 6);
+    queue(json!({"key":"KAN-7","id":"10016","fields":{"summary":"Delayed payment confirmation","status":{"name":"To Do"}}}));
+    assert_eq!(direct("jira.issue", json!({"issue":"KAN-7"}))?["content"], json!({"status":"To Do"}));
+    let recorded = serde_json::to_string(&*seen.lock().unwrap())?;
+    for private in ["PRIVATE", "test-secret", "KAN-12", "KAN-19"] {
+        assert!(!recorded.contains(private));
+    }
+    Ok(())
+}
+
 fn mcp(server: &TestServer, key: &str, id: u64, method: &str, params: Value) -> Result<Value> {
     let res = server.request_as(Some(key), Method::POST, "/mcp", Some(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })), &[])?;
     assert_eq!(res.status, StatusCode::OK, "{}", res.body);

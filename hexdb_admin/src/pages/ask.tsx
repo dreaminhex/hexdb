@@ -6,8 +6,7 @@ import { TessIcon } from "@/components/tess-icon"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
-import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { candidates, scopeSummary } from "@/lib/tess-sources"
 import { api, errorMessage, type AnswerSource, type ChatAnswer, type ChatStatus, type McpChoice } from "@/lib/api"
 import { formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -96,7 +95,7 @@ function Answer({ text }: { text: string }) {
 }
 
 /** No connection chosen: a question then reads this lattice only. */
-const LOCAL = "local"
+const LOCAL = ""
 
 const NOT_READY: Record<Exclude<McpChoice["state"], "ready">, string> = {
   credential_needed: "not signed in",
@@ -115,7 +114,7 @@ const FAILURES: Record<string, string> = {
   mcp_limit_reached: "its limit for now is used up",
   mcp_tool_changed: "the provider changed this tool, and an administrator has to review it",
   mcp_operation_not_approved: "an administrator hasn't approved this read",
-  mcp_argument_refused: "the request had words that aren't in your question",
+  mcp_argument_refused: "this read is outside the approved scope",
   mcp_not_allowed: "you can't use this connection",
 }
 
@@ -124,12 +123,12 @@ const isWebLink = (url: string) => /^https:\/\//i.test(url)
 /** Where an answer's facts came from: this lattice and the other service, kept apart. */
 function Sources({ sources, complete, names }: { sources: AnswerSource[]; complete: boolean; names: Map<string, string> }) {
   const local = [...new Set(sources.flatMap((s) => (s.kind === "local" && s.ok ? [s.tessellation ?? "this lattice"] : [])))]
-  const external = sources.filter((s) => s.kind === "external")
+  const external = [...new Map(sources.filter((s) => s.kind === "external").map((s) => [[s.connection, s.operation, s.resource, s.code].join("/"), s])).values()]
   return (
     <div className="mt-2 grid gap-1.5 border-t pt-2 text-xs">
-      {!complete && (
+      {!complete && sources.length > 0 && (
         <p className="text-destructive flex items-start gap-1.5" role="status">
-          <IconAlertTriangle className="mt-px size-3.5 shrink-0" /> This answer is incomplete: something it needed couldn't be read.
+          <IconAlertTriangle aria-hidden="true" className="mt-px size-3.5 shrink-0" /> Some results are missing.
         </p>
       )}
       {local.length > 0 && (
@@ -141,8 +140,8 @@ function Sources({ sources, complete, names }: { sources: AnswerSource[]; comple
         <div key={i} className="text-muted-foreground grid gap-0.5">
           <p>
             <span className="text-foreground font-medium">{names.get(s.connection) ?? s.provider}</span>
-            {s.resource ? ` (${s.resource})` : ""}
-            {s.ok ? (s.retrieved_at ? `, read ${new Date(s.retrieved_at).toLocaleString()}` : "") : `: not read, ${FAILURES[s.code ?? ""] ?? "its answer couldn't be used"}`}
+            {s.resource ? ` · ${s.operation === "jira.board" ? "Jira board " : s.operation === "confluence.space" ? "Confluence space " : ""}${s.resource}` : ""}
+            {s.ok ? (s.retrieved_at ? `, read ${new Date(s.retrieved_at).toLocaleString()}` : "") : ` · ${s.operation === "learn.search" && s.code === "mcp_argument_refused" ? "use search words from your question" : FAILURES[s.code ?? ""] ?? "its answer couldn't be used"}`}
           </p>
           {s.links.filter((l) => isWebLink(l.url)).map((l) => (
             <a key={l.url} href={l.url} target="_blank" rel="noopener noreferrer" className="hover:text-foreground inline-flex items-center gap-1 underline underline-offset-2">
@@ -162,8 +161,8 @@ export function AskPage() {
   const [messages, setMessages] = useState<Message[]>([])
   const [question, setQuestion] = useState("")
   const [busy, setBusy] = useState(false)
-  // Which external connection the next question may read through: none until someone picks one.
-  const [connection, setConnection] = useState(LOCAL)
+  // null matches automatically, the empty string explicitly opts out.
+  const [connection, setConnection] = useState<string | null>(null)
   // The lookup the AI is making now, while it streams.
   const [lookup, setLookup] = useState<string | null>(null)
   const end = useRef<HTMLDivElement>(null)
@@ -177,15 +176,25 @@ export function AskPage() {
   }, [messages, busy])
 
   const connections = status?.mcp_connections ?? []
-  const chosen = connections.find((c) => c.id === connection)
+  const matches = connection === null ? candidates(question, connections) : connections.filter((c) => c.id === connection)
+  const blocked = matches.length > 1 || matches.some((c) => c.state !== "ready")
+  const chosen = !blocked ? matches[0] : undefined
+  const ready = connections.filter((c) => c.state === "ready")
+  const examples = [
+    EXAMPLES[0],
+    ...(ready.some((c) => c.operations?.includes("jira.board")) ? ["What are our open Jira issues?"] : []),
+    ...(ready.some((c) => c.operations?.includes("confluence.space")) ? ["List our Confluence pages"] : []),
+    ...(ready.some((c) => c.provider === "github") ? ["What’s the latest GitHub release?"] : []),
+  ]
   const names = new Map(connections.map((c) => [c.id, c.label]))
 
   const send = async (text: string) => {
     const q = text.trim()
-    if (!q || busy) return
+    if (!q || busy || blocked) return
     const history = messages.filter((m) => !m.failed).map((m) => ({ role: m.role, content: m.content }))
     setMessages((m) => [...m, { role: "user", content: q }, { role: "assistant", content: "", streaming: true }])
     setQuestion("")
+    if (connection !== LOCAL) setConnection(null)
     setBusy(true)
     setLookup(null)
     // The answer in progress is always the last message.
@@ -215,10 +224,6 @@ export function AskPage() {
   const remaining = [left?.user_today, left?.client_today].filter((n): n is number => typeof n === "number")
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 p-4 lg:p-6">
-      <p className="text-muted-foreground text-sm">
-        Tess is this lattice's AI agent. It looks things up with your permissions, so it sees only what you can, and it answers only
-        questions about this data{connections.length > 0 ? ", or about an external service you choose below" : ""}.
-      </p>
       {statusError && <p className="text-destructive text-sm">{statusError}</p>}
       {status && !status.enabled && (
         <Card>
@@ -231,19 +236,25 @@ export function AskPage() {
 
       <div className="flex flex-1 flex-col gap-3">
         {messages.length === 0 && status?.enabled && (
-          <div className="text-muted-foreground flex flex-col items-center gap-3 py-10 text-sm">
+          <div className="text-muted-foreground flex flex-col items-center gap-3 py-4 text-sm">
             <TessIcon full className="size-20" />
             <div className="text-center">
               <p className="text-foreground text-lg font-medium">Hi, I'm Tess.</p>
-              <p>Short for tessellation. What would you like to know about your data?</p>
+              <p>Ask about this lattice{connections.length ? " or your connected sources" : ""}.</p>
             </div>
             <div className="flex flex-wrap justify-center gap-2">
-              {EXAMPLES.map((e) => (
-                <Button key={e} variant="outline" size="sm" onClick={() => void send(e)}>
+              {(examples.length > 1 && connection !== LOCAL ? examples : EXAMPLES).map((e) => (
+                <Button key={e} variant="outline" size="sm" onClick={() => { setQuestion(e); if (connection !== LOCAL) setConnection(null) }}>
                   {e}
                 </Button>
               ))}
             </div>
+            {ready.length > 0 && connection !== LOCAL && !chosen && (
+              <div className="mt-3 grid w-full max-w-md gap-2 rounded-xl border p-4 text-xs">
+                <h3 className="text-foreground text-sm font-medium">What I can read</h3>
+                {ready.map((c) => <div key={c.id} className="leading-relaxed break-words"><span className="text-foreground font-medium">{c.label}</span> · {scopeSummary(c)}</div>)}
+              </div>
+            )}
           </div>
         )}
         {messages
@@ -294,7 +305,7 @@ export function AskPage() {
       </div>
 
       <form
-        className="bg-background sticky bottom-0 flex flex-col gap-2 pb-2"
+        className="bg-card sticky bottom-2 flex min-w-0 flex-col gap-3 rounded-xl border p-3 shadow-sm sm:p-4"
         onSubmit={(e) => {
           e.preventDefault()
           void send(question)
@@ -302,7 +313,7 @@ export function AskPage() {
       >
         <div className="flex gap-2">
           <textarea
-            className="border-input bg-background focus-visible:ring-ring min-h-10 flex-1 resize-none rounded-md border px-3 py-2 text-sm focus-visible:ring-2 focus-visible:outline-none"
+            className="border-input bg-background focus-visible:ring-ring min-h-10 min-w-0 flex-1 resize-none rounded-md border px-3 py-2 text-sm focus-visible:ring-2 focus-visible:outline-none"
             rows={2}
             maxLength={status?.max_question_chars ?? 2000}
             placeholder={status?.enabled ? "Ask Tess about your data…" : "Tess is off"}
@@ -318,7 +329,7 @@ export function AskPage() {
             aria-label="Question for Tess"
           />
           <div className="flex flex-col gap-2">
-            <Button type="submit" disabled={!status?.enabled || busy || !question.trim()} aria-label="Ask Tess">
+            <Button type="submit" disabled={!status?.enabled || busy || blocked || !question.trim()} aria-label="Ask Tess">
               <IconSend />
             </Button>
             <Button type="button" variant="ghost" disabled={messages.length === 0 || busy} onClick={() => setMessages([])} aria-label="Clear the conversation" title="Clear the conversation">
@@ -327,39 +338,28 @@ export function AskPage() {
           </div>
         </div>
         {connections.length > 0 && (
-          <div className="grid gap-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <Label htmlFor="ask-connection" className="text-xs">
-                Also read from
-              </Label>
-              <Select value={chosen ? connection : LOCAL} disabled={busy} onValueChange={setConnection}>
-                <SelectTrigger id="ask-connection" size="sm" className="w-64" aria-describedby="ask-connection-note">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={LOCAL}>Nothing else (this lattice only)</SelectItem>
-                  {connections.map((c) => (
-                    <SelectItem key={c.id} value={c.id} disabled={c.state !== "ready"}>
-                      {c.label}
-                      {c.state !== "ready" ? ` (${NOT_READY[c.state]})` : ""}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            {connections
-              .filter((c) => c.state !== "ready" && c.auth === "oauth")
-              .map((c) => (
-                <p key={c.id} className="text-muted-foreground flex flex-wrap items-center gap-1 text-xs">
-                  {c.label} needs you to sign in with your own account.
-                  <McpSignIn id={c.id} label={c.label} onDone={() => void api.chatStatus().then(setStatus, () => undefined)} />
-                </p>
+          <div className="grid min-w-0 gap-2 border-t pt-3">
+            <div className="flex flex-wrap items-center gap-2 [&_button]:px-2 sm:[&_button]:px-3" role="group" aria-label="Source for this question">
+              <span className="text-muted-foreground mr-1 hidden text-xs font-medium sm:inline">Sources</span>
+              <Button type="button" size="sm" variant={connection === null ? "secondary" : "ghost"} aria-pressed={connection === null} disabled={busy} onClick={() => setConnection(null)}>Auto</Button>
+              <Button type="button" size="sm" variant={connection === LOCAL ? "secondary" : "ghost"} aria-pressed={connection === LOCAL} disabled={busy} onClick={() => setConnection(LOCAL)}>Lattice only</Button>
+              {connections.map((c) => (
+                <Button key={c.id} type="button" size="sm" className="max-w-full" variant={chosen?.id === c.id ? "default" : "outline"} aria-pressed={chosen?.id === c.id}
+                  title={scopeSummary(c)} disabled={busy || c.state !== "ready"} onClick={() => setConnection(connection === c.id ? null : c.id)}>
+                  <span className="truncate">{c.label}{c.state !== "ready" ? ` · ${NOT_READY[c.state]}` : ""}</span>
+                </Button>
               ))}
-            <p id="ask-connection-note" className="text-muted-foreground text-xs">
-              {chosen
-                ? `Search words from your question may go to ${chosen.provider_name}. What it returns goes to the lattice's AI provider${status?.ai_provider ? ` (${AI_NAMES[status.ai_provider] ?? status.ai_provider})` : ""}, like the data it looks up here.`
-                : "Questions read this lattice only."}
-            </p>
+            </div>
+            <div role="status" className="text-muted-foreground text-xs leading-relaxed">
+              {blocked ? (matches.length > 1 ? "More than one source matches. Choose one above for this question." : "This source needs a connection. Sign in or choose another source.") :
+              chosen ? <>
+                <p className="text-foreground font-medium">{chosen.label} · {scopeSummary(chosen)}</p>
+                <p>{chosen.provider === "atlassian" || chosen.provider === "github" ? "Only approved identifiers go to the source." : "Search terms may go to this source."} Results go to {status?.ai_provider ? AI_NAMES[status.ai_provider] ?? status.ai_provider : "the lattice’s AI provider"}.</p>
+              </> : connection === LOCAL ? "External reads are off." : "Tess matches Jira, Confluence and GitHub questions automatically. Other questions stay on this lattice unless you select a source."}
+            </div>
+            {connections.filter((c) => c.state !== "ready" && c.auth === "oauth").map((c) => (
+              <McpSignIn key={c.id} id={c.id} label={c.label} onDone={() => void api.chatStatus().then(setStatus, () => undefined)} />
+            ))}
           </div>
         )}
         {remaining.length > 0 && (

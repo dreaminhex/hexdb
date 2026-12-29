@@ -1,12 +1,15 @@
-//! Direct product reads. A connection binds one site and cloud, and lists each
-//! permitted issue and page (alone, or pinned to its space). The provider grant alone
-//! never sets scope.
+//! One approved site and cloud. Individual grants are independent of board and
+//! space grants. A credential never sets scope.
 use super::transport::{check_destination, Failure, Limits};
 use super::Tool;
 use crate::egress;
 use reqwest::Url;
 use serde_json::{json, Map, Value};
 
+pub(super) const BOARD: &str = "getJiraBoardIssueData";
+pub(super) const SPACE: &str = "listConfluenceContent";
+pub(super) const RESOLVE: &str = "getConfluenceSpace";
+pub(super) const DISPATCH: &str = "executeRead";
 pub(super) const ISSUE: &str = "getJiraIssue";
 pub(super) const PAGE: &str = "getConfluenceContent";
 
@@ -54,6 +57,13 @@ pub(super) fn valid_resource(s: &str) -> bool {
     match s.split_once(':') {
         Some(("site", site)) => site_name(site),
         Some(("cloud", cloud)) => cloud_id(cloud),
+        Some(("board", id)) => number(id) && id.parse::<u32>().is_ok(),
+        Some(("space", id)) => {
+            number(id)
+                || ((1..=64).contains(&id.len())
+                    && id.as_bytes()[0].is_ascii_alphabetic()
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        }
         Some(("jira", key)) => issue_key(key),
         Some(("confluence", page)) => number(page) || page.split_once('/').is_some_and(|(space, page)| number(space) && number(page)),
         _ => false,
@@ -133,6 +143,8 @@ pub(super) fn ids<'a>(tool: &str, resources: &'a [String]) -> Vec<&'a str> {
         return vec![];
     }
     match tool {
+        BOARD => values(resources, "board:").collect(),
+        SPACE => values(resources, "space:").collect(),
         ISSUE => values(resources, "jira:").collect(),
         PAGE => values(resources, "confluence:").map(|s| s.split_once('/').map_or(s, |(_, id)| id)).collect(),
         _ => vec![],
@@ -141,9 +153,8 @@ pub(super) fn ids<'a>(tool: &str, resources: &'a [String]) -> Vec<&'a str> {
 
 pub(super) fn demo_scope(resources: &[String]) -> bool {
     scope(resources) == Some((DEMO_SITE, DEMO_CLOUD))
-        && resources.len() == 4
-        && one(resources, "jira:") == Some(DEMO_ISSUE)
-        && matches!(one(resources, "confluence:"), Some("294916/425985" | DEMO_PAGE))
+        && values(resources, "jira:").any(|key| key == DEMO_ISSUE)
+        && values(resources, "confluence:").any(|id| matches!(id, "294916/425985" | DEMO_PAGE))
 }
 
 /// Allow only reviewed parameter names. The negotiated schema chooses the
@@ -155,14 +166,72 @@ fn key<'a>(tool: &Tool, aliases: &'a [&'a str]) -> Option<&'a str> {
     (names.next().is_none() && properties[name]["type"] == "string").then_some(name)
 }
 
-pub(super) fn wire_arguments(tool: &Tool, cloud: &str, resource: &str) -> Option<Map<String, Value>> {
+pub(super) fn parameter(tool: &str) -> &'static str {
+    match tool {
+        ISSUE => "issue",
+        PAGE => "page",
+        BOARD => "board",
+        SPACE => "space",
+        _ => unreachable!("known Atlassian operation"),
+    }
+}
+
+/// Some Rovo servers offer these reads behind executeRead. Neither the dispatch
+/// name nor the nested inputs are accepted from the model or the HTTP client.
+pub(super) fn select<'a>(name: &str, tools: &'a [Tool]) -> Option<&'a Tool> {
+    tools
+        .iter()
+        .find(|t| t.name == name)
+        .or_else(|| tools.iter().find(|t| matches!(name, BOARD | SPACE | RESOLVE) && t.name == DISPATCH))
+}
+
+pub(super) fn wire_arguments(name: &str, tool: &Tool, cloud: &str, resource: &str) -> Option<Map<String, Value>> {
+    let props = &tool.input_schema["properties"];
+    let mut args = Map::new();
+    args.insert(key(tool, &["cloudId"])?.to_string(), json!(cloud));
+    if matches!(name, BOARD | SPACE | RESOLVE) {
+        let inputs = match name {
+            BOARD => {
+                json!({"boardId":resource.parse::<u32>().ok()?, "dataset":"all", "jql":"statusCategory != Done", "fields":["summary","status"], "maxResults":50})
+            }
+            RESOLVE => json!({"spaceIdOrKey":resource}),
+            _ => json!({"spaceId":resource, "type":"page", "status":"current", "limit":50}),
+        };
+        if tool.name == DISPATCH {
+            if props["inputs"]["type"] != "object" || props["name"]["type"] != "string" {
+                return None;
+            }
+            args.insert("name".into(), json!(name));
+            args.insert("inputs".into(), inputs);
+        } else {
+            for (k, v) in inputs.as_object()? {
+                let ty = props[k]["type"].as_str()?;
+                if !matches!(
+                    (ty, v),
+                    ("string", Value::String(_)) | ("number" | "integer", Value::Number(_)) | ("array", Value::Array(_))
+                ) {
+                    return None;
+                }
+                args.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        single_arguments(tool, resource, &mut args)?;
+    }
+    if let Some(required) = tool.input_schema.get("required") {
+        for k in required.as_array()? {
+            args.get(k.as_str()?)?;
+        }
+    }
+    Some(args)
+}
+
+fn single_arguments(tool: &Tool, resource: &str, args: &mut Map<String, Value>) -> Option<()> {
     let name = match tool.name.as_str() {
         ISSUE => key(tool, &["issueIdOrKey", "issueKey"])?,
         PAGE => key(tool, &["contentId", "pageId", "id"])?,
         _ => return None,
     };
-    let mut args = Map::new();
-    args.insert(key(tool, &["cloudId"])?.to_string(), json!(cloud));
     args.insert(name.to_string(), json!(resource));
     let props = &tool.input_schema["properties"];
     if tool.name == ISSUE && props["fields"]["type"] == "array" {
@@ -174,12 +243,10 @@ pub(super) fn wire_arguments(tool: &Tool, cloud: &str, resource: &str) -> Option
     if tool.name == PAGE && props["contentFormat"]["type"] == "string" {
         args.insert("contentFormat".into(), json!("markdown"));
     }
-    if let Some(required) = tool.input_schema.get("required") {
-        for k in required.as_array()? {
-            args.get(k.as_str()?)?;
-        }
+    if tool.name == PAGE && props["detail"]["type"] == "string" {
+        args.insert("detail".into(), json!("full"));
     }
-    Some(args)
+    Some(())
 }
 
 fn approved_steps(body: &str) -> bool {
@@ -220,12 +287,92 @@ fn short_text(value: &Value, max: usize) -> Option<&str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control))
 }
 
+fn identifier(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|s| number(s))
+        .map(str::to_owned)
+        .or_else(|| value.as_u64().filter(|n| *n > 0).map(|n| n.to_string()))
+}
+
+pub(super) fn resolve_key(key: &str, resources: &[String], value: &Value) -> Option<String> {
+    let (site, cloud) = scope(resources)?;
+    let space = value.get("space").unwrap_or(value);
+    if !tenant_matches(value, site, cloud) || !tenant_matches(space, site, cloud) || !space["key"].as_str()?.eq_ignore_ascii_case(key) {
+        return None;
+    }
+    identifier(&space["id"])
+}
+
+fn collection(tool: &str, resource: &str, value: &Value, site: &str, cloud: &str) -> Option<Value> {
+    let board = tool == BOARD;
+    let scope_key = if board { "boardId" } else { "spaceId" };
+    let matches_scope = |v: &Value| {
+        let nested = if board { "/board/id" } else { "/space/id" };
+        v.get(scope_key)
+            .into_iter()
+            .chain(v.pointer(nested))
+            .all(|id| identifier(id).as_deref() == Some(resource))
+            && tenant_matches(v, site, cloud)
+    };
+    if !matches_scope(value) {
+        return None;
+    }
+    let rows = value
+        .get(if board { "issues" } else { "pages" })
+        .or_else(|| value.get("results"))
+        .or_else(|| value.get("items"))
+        .unwrap_or(value)
+        .as_array()?;
+    let mut kept = Vec::new();
+    for row in rows.iter().take(50) {
+        if !matches_scope(row) {
+            return None;
+        }
+        if board {
+            let key = row["key"].as_str().filter(|s| issue_key(s))?;
+            let fields = row.get("fields").unwrap_or(row);
+            let summary = short_text(&fields["summary"], 256)?;
+            let status = &fields["status"];
+            if status.pointer("/statusCategory/key").and_then(Value::as_str) == Some("done") {
+                continue;
+            }
+            let name = short_text(status.get("name").unwrap_or(status), 80)?;
+            kept.push(json!({"key":key,"summary":summary,"status":name}));
+        } else {
+            if row.get("type").is_some_and(|v| v != "page") || row.get("status").is_some_and(|v| v != "current") {
+                return None;
+            }
+            kept.push(json!({"id":identifier(&row["id"])?, "title":short_text(&row["title"],256)?}));
+        }
+    }
+    let more = rows.len() >= 50
+        || value["isLast"] == false
+        || value["hasMore"] == true
+        || value["total"].as_u64().is_some_and(|n| n > rows.len() as u64)
+        || ["nextPageToken", "nextCursor", "next"].iter().any(|k| !value[k].is_null())
+        || value.pointer("/_links/next").is_some_and(|v| !v.is_null());
+    Some(json!({(scope_key):resource, (if board {"open_issues"} else {"pages"}):kept, "may_have_more":more}))
+}
+
+pub(super) fn named_page(content: &Value, question: &str) -> Option<String> {
+    let question = question.to_lowercase();
+    let mut ids = content["pages"].as_array()?.iter().filter_map(|p| {
+        let id = p["id"].as_str()?;
+        let title = p["title"].as_str()?.to_lowercase();
+        (question.split(|c: char| !c.is_ascii_digit()).any(|token| token == id) || (title.len() >= 4 && question.contains(&title))).then(|| id.to_owned())
+    });
+    let first = ids.next()?;
+    ids.next().is_none().then_some(first)
+}
+
 pub(super) fn project(tool: &str, resource: &str, resources: &[String], value: &Value) -> Option<Value> {
     let (site, cloud) = scope(resources)?;
     if !ids(tool, resources).contains(&resource) || !tenant_matches(value, site, cloud) {
         return None;
     }
     match tool {
+        BOARD | SPACE => collection(tool, resource, value, site, cloud),
         ISSUE => {
             if value["key"] != resource {
                 return None;
@@ -274,6 +421,46 @@ mod tests {
             "jira:KAN-7".into(),
             "confluence:294916/425985".into(),
         ]
+    }
+
+    #[test]
+    fn collections_require_explicit_grants_and_validate_tenant_and_membership() {
+        let mut r = resources();
+        assert!(ids(BOARD, &r).is_empty() && ids(SPACE, &r).is_empty());
+        r.extend(["board:2".into(), "space:HexDB".into(), "space:294916".into()]);
+        assert!(demo_scope(&r));
+        for invalid in [
+            "board:0",
+            "board:02",
+            "board:-1",
+            "board:12345678901234",
+            "space:",
+            "space:../ALL",
+            "space:01",
+            "board:1 OR 1",
+        ] {
+            assert!(!valid_resource(invalid), "{invalid}");
+        }
+        let rows = json!({"boardId":2,"issues":[{"key":"OPS-11","summary":"Fix","status":"In progress","assignee":"PRIVATE"}],"nextPageToken":"PRIVATE"});
+        let kept = project(BOARD, "2", &r, &rows).unwrap();
+        assert_eq!(kept["may_have_more"], true);
+        assert!(!kept.to_string().contains("PRIVATE"));
+        assert!(project(BOARD, "1", &r, &rows).is_none());
+        for bad in [
+            json!({"boardId":9,"issues":[]}),
+            json!({"cloudId":"evil","issues":[]}),
+            json!({"issues":[{"key":"OPS-11","summary":"Fix","status":"Open","boardId":3}]}),
+        ] {
+            assert!(project(BOARD, "2", &r, &bad).is_none());
+        }
+        assert_eq!(resolve_key("HexDB", &r, &json!({"id":"294916","key":"HexDB"})).as_deref(), Some("294916"));
+        assert!(resolve_key("Other", &r, &json!({"id":"294916","key":"HexDB"})).is_none());
+        let pages = json!({"results":[{"spaceId":"294916","id":"65958","title":"Walkthrough","body":"PRIVATE"}]});
+        let kept = project(SPACE, "294916", &r, &pages).unwrap();
+        assert!(!kept.to_string().contains("PRIVATE"));
+        assert_eq!(named_page(&kept, "Read the Walkthrough").as_deref(), Some("65958"));
+        assert!(named_page(&kept, "Read 165958").is_none());
+        assert!(project(SPACE, "294916", &r, &json!({"results":[{"id":"1","title":"Hidden","status":"draft"}]})).is_none());
     }
 
     #[test]
