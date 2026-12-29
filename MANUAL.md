@@ -2520,10 +2520,18 @@ to connect and 10 in all, at most 1 MiB per answer. For servers on your own
 network, set `private_networks` under `[integrations]`; it also allows `http`,
 which sends the credential unencrypted.
 
-A failed test says why (`code`): `mcp_reauthorization_required` (enter the
+*How often.* A connection makes at most 30 calls a minute, and `calls_per_day` in
+all (500 unless you change it; the count starts again at midnight UTC). When a
+provider limits requests, HexDB sends it nothing for as long as it asks, up to an
+hour; reads meanwhile fail with `mcp_throttled`.
+
+A failed test or read says why (`code`): `mcp_reauthorization_required` (enter the
 credential again), `mcp_denied` (its scopes or access), `mcp_throttled`,
 `mcp_timeout`, `mcp_unavailable`, `mcp_destination_blocked`,
-`mcp_unsupported_version` or `mcp_invalid_response`.
+`mcp_unsupported_version` or `mcp_invalid_response`. A read can also give
+`mcp_operation_not_approved`, `mcp_tool_changed` (approve it again),
+`mcp_argument_refused` (it asked for something outside the connection's limits,
+or used search words that aren't in the question) or `mcp_limit_reached`.
 
 ## 19. Security
 
@@ -3552,6 +3560,8 @@ Limits, so a public deployment's users can't spend its owner's tokens:
 | `ai.chat.user_daily_tokens` | 100,000 | Per user per day (UTC); 0: no limit |
 | `ai.chat.client_daily_tokens` | 50,000 | Per client address per day; separates visitors who share a login |
 | `ai.chat.client_questions_per_minute` | 6 | Per client address; 429 with `Retry-After` |
+
+**With an external MCP server.** A question can also read through one [external MCP connection](#external-mcp-servers). `GET /ai/chat` lists the ones the caller may choose as `mcp_connections`, each with its `state` (`ready`, `credential_needed` or `reconnect_needed`); `POST /ai/chat` takes one as `mcp_connection_id`. The answer then also has `sources`, each lookup in the lattice or at the provider, with a provider's links and the time it was read, and `complete`, which is false when a lookup failed or there was no room for it. One question makes at most three external reads, within 10 seconds and 32 KB in all. Once it has made any, it can't look anything else up, so text that came back can't start another read.
 
 All of it is also bounded by `ai.monthly_token_budget`. Chat requests sent to a replica run on the Overseer (on the [Oracle](#the-oracle), when the lattice has one), which keeps the counters in memory (they restart with it; the monthly budget doesn't). When a limit is reached, the 429 says when it resets: the daily allowances at midnight UTC (with `Retry-After`), the monthly budget on the first of next month. A question stops offering lookups once half its allowance is spent, so the model always has room to answer with what it found.
 
