@@ -38,7 +38,11 @@ fn delivery(server: &TestServer) -> Result<Value> {
 }
 
 fn unfinished(server: &TestServer) -> Result<Value> {
-    Ok(server.request(Method::GET, "/integrations/delivery/0", None, &[])?.body)
+    let res = server.request(Method::GET, "/integrations/delivery/0", None, &[])?;
+    if !res.status.is_success() {
+        bail!("unfinished deliveries returned {}: {}", res.status, res.body);
+    }
+    Ok(res.body)
 }
 
 /// A Slack connection run as a reader of `tessellation`, and a rule posting each new
@@ -163,9 +167,25 @@ fn a_throttled_backlog_survives_overseer_failover_and_posts_once() -> Result<()>
         let s = unfinished(&overseer)?["status"].clone();
         Ok(s["by_state"]["retry"] == 1 && s["by_state"]["pending"] == 2 && s["outbox"] == 0)
     })?;
+    let throttled = Instant::now();
+    // The 429 is committed after the in-flight marker. A replica that only saw
+    // the marker must treat the outcome as unknown and cannot safely retry.
+    // Exercise failover of a *replicated* retry, including its exact deadline.
+    let backlog = unfinished(&overseer)?["deliveries"].clone();
+    let rows = backlog.as_array().expect("active delivery list");
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().any(|d| d["state"] == "retry" && d["last_error_code"] == "429"));
+    wait_until(Duration::from_secs(15), "both replicas to apply the throttled deliveries", || {
+        for replica in &replicas {
+            if unfinished(replica)?["deliveries"] != backlog {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })?;
     assert_eq!(slack.posted(), 0);
-    let thrown = Instant::now();
 
+    let thrown = Instant::now();
     overseer.kill();
     let next = loop {
         if let Some(r) = replicas.iter().find(|r| role(r).is_ok_and(|role| role == "Overseer")) {
@@ -176,9 +196,10 @@ fn a_throttled_backlog_survives_overseer_failover_and_posts_once() -> Result<()>
     };
     wait_until(Duration::from_secs(90), "the backlog to drain on the new Overseer", || {
         let s = unfinished(next)?["status"].clone();
-        Ok(s["outbox"] == 0 && s["active"] == 0 && slack.posted() == 3)
+        let posted = slack.posted();
+        assert!(posted == 0 || throttled.elapsed() >= Duration::from_secs(25), "posted before Retry-After elapsed");
+        Ok(s["outbox"] == 0 && s["active"] == 0 && posted == 3)
     })?;
-    assert!(thrown.elapsed() >= Duration::from_secs(25), "Slack's Retry-After held after failover ({:?})", thrown.elapsed());
     std::thread::sleep(Duration::from_secs(2));
     let mut posted: Vec<String> = slack.messages().into_iter().filter(|m| !m.is_empty()).collect();
     posted.sort();
