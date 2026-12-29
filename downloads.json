@@ -20,5 +20,16 @@
   "docker_hub": 12455,
   "open_vsx": 961,
   "vscode": 161
+ },
+ "2026-12-29": {
+  "github_windows": 1303,
+  "github_macos": 218,
+  "github_linux": 382,
+  "npm": 13362,
+  "nuget_client": 7054,
+  "nuget_ef": 6139,
+  "docker_hub": 13053,
+  "open_vsx": 964,
+  "vscode": 162
  }
 }
