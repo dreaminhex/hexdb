@@ -1890,6 +1890,10 @@
                     "type": "string",
                     "description": "One of the caller's connections from GET /ai/chat"
                   },
+                  "preview_operation": {
+                    "type": "string",
+                    "description": "Preview one authorized preset read without a model call. Supply the approved resource identifier or Learn search terms as question. Omit history and stream."
+                  },
                   "history": {
                     "type": "array",
                     "items": {
@@ -1936,6 +1940,14 @@
                         "type": "object",
                         "additionalProperties": true
                       }
+                    },
+                    "limits": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "preview": {
+                      "type": "object",
+                      "additionalProperties": true
                     }
                   }
                 }

@@ -153,6 +153,10 @@ body {
   padding: 0.3rem;
 }
 @layer base {
+  /* Leave inline checkbox, radio and switch labels on the control baseline. */
+  label:has(+ :is(input:not([type="checkbox"], [type="radio"]), textarea, select, [role="combobox"], [data-slot="input-group"])) {
+    padding-bottom: 3px;
+  }
   * {
     @apply border-border outline-ring/50;
   }

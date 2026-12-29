@@ -117,12 +117,19 @@ fn tess_lists_approved_work_without_guessing_and_preserves_public_reads() -> Res
         assert_eq!(direct(op, arg)?["code"], "mcp_argument_refused");
     }
     assert_eq!(mock.count("tools/call"), 0);
-    let queue = |v: Value| mock.queue(McpReply::Json(text_result(&v.to_string())));
-    queue(json!({"boardId":2,"issues":[{"key":"KAN-31","fields":{"status":{"name":"In Progress"},"summary":"Ship the fix","comment":"PRIVATE"}}]}));
+    let queue = |v: Value| mock.queue(McpReply::Json(text_result(&json!({"data":v}).to_string())));
+    queue(
+        json!({"isLast":true,"appliedContentFormat":"markdown","issues":[{"id":"12345","key":"KAN-31","fields":{"status":{"name":"In Progress"},"summary":"Ship the fix","comment":"PRIVATE"}}]}),
+    );
     let access = ask("What can you see in Jira?")?;
     assert!(access["answer"].as_str().unwrap().contains("Jira board 2"), "{access}");
     assert!(seen.lock().unwrap().is_empty());
-    let reply = ask(open)?;
+    let reply = ask("What are our open Jira issues")?;
+    assert_eq!(reply["tokens"], json!({"input":0,"output":0}));
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(reply["answer"].as_str().unwrap().contains("1 open issue"), "{reply}");
+    assert!(reply["answer"].as_str().unwrap().contains("https://hexdb.atlassian.net/browse/KAN-31"));
+    assert!(!reply.to_string().contains("PRIVATE"));
     assert_eq!(reply["complete"], true, "{reply}");
     assert!(reply["answer"].as_str().unwrap().contains("Ship the fix"), "{reply}");
     assert_eq!(reply["sources"].as_array().unwrap().len(), 1);
@@ -136,7 +143,9 @@ fn tess_lists_approved_work_without_guessing_and_preserves_public_reads() -> Res
     assert_eq!(args["inputs"]["dataset"], "all");
     queue(json!({"id":"294916","key":"HexDB"}));
     queue(json!({"results":[{"id":"65958","spaceId":"294916","title":"Walkthrough"}]}));
-    queue(json!({"id":"65958","spaceId":"294916","status":"current","title":"Walkthrough","body":"Start here","author":"PRIVATE"}));
+    queue(
+        json!({"id":"65958","spaceId":"294916","status":"current","title":"Walkthrough","body":{"format":"markdown","value":"Start here"},"metadata":{"author":"PRIVATE"}}),
+    );
     let pages = ask("Read Confluence page 65958")?;
     assert!(pages["answer"].as_str().unwrap().contains("Start here"), "{pages}");
     assert_eq!(mock.count("tools/call"), 4);
@@ -146,6 +155,29 @@ fn tess_lists_approved_work_without_guessing_and_preserves_public_reads() -> Res
     assert_eq!(mock.count("tools/call"), 6);
     queue(json!({"key":"KAN-7","id":"10016","fields":{"summary":"Delayed payment confirmation","status":{"name":"To Do"}}}));
     assert_eq!(direct("jira.issue", json!({"issue":"KAN-7"}))?["content"], json!({"status":"To Do"}));
+    let preview = |resource: &str| json!({"mcp_connection_id":"team","preview_operation":"jira.board","question":resource});
+    let before_preview = mock.count("tools/call");
+    for (key, value, status) in [(Some(visitor.as_str()), "2", 403), (None, "3", 400)] {
+        let result = match key {
+            Some(key) => server.request_as(Some(key), Method::POST, "/ai/chat", Some(&preview(value)), &[])?,
+            None => server.request(Method::POST, "/ai/chat", Some(&preview(value)), &[])?,
+        };
+        assert_eq!(result.status.as_u16(), status);
+    }
+    assert_eq!(mock.count("tools/call"), before_preview);
+    let model_calls = seen.lock().unwrap().len();
+    queue(json!({"id":"294916","key":"HexDB"}));
+    queue(json!({"results":[{"id":"65958","spaceId":"294916","title":"Walkthrough"}]}));
+    let pages = ask("List Confluence pages in space HexDB")?;
+    assert_eq!(pages["tokens"], json!({"input":0,"output":0}));
+    assert!(pages["answer"].as_str().unwrap().contains("Walkthrough"), "{pages}");
+    assert!(pages["answer"].as_str().unwrap().contains("pageId=65958"), "{pages}");
+    queue(json!({"issues":[{"key":"KAN-31","fields":{"summary":"Ready","status":{"name":"To Do"},"private":"PRIVATE"}}]}));
+    let view = req(Method::POST, "/ai/chat", preview("2"))?;
+    assert_eq!(view["preview"]["content"]["open_issues"][0]["summary"], "Ready");
+    assert_eq!(view["preview"]["links"][0]["url"], "https://hexdb.atlassian.net/browse/KAN-31");
+    assert!(!view.to_string().contains("PRIVATE"));
+    assert_eq!(seen.lock().unwrap().len(), model_calls);
     // The exact sequence from a signed-in Playground session with individual grants.
     req(
         Method::PATCH,
@@ -166,7 +198,9 @@ fn tess_lists_approved_work_without_guessing_and_preserves_public_reads() -> Res
             Value::Null,
         ),
     ] {
-        queue(json!({"id":"65958","spaceId":"294916","status":"current","title":title,"body":body,"_links":{"webui":"https://wrong.invalid/"}}));
+        queue(
+            json!({"id":"65958","spaceId":"294916","status":"current","title":title,"body":{"format":"markdown","value":body},"_links":{"webui":"https://wrong.invalid/"}}),
+        );
         let result = ask(q)?;
         assert_eq!(result["complete"], true, "{result}");
         assert!(result["answer"].as_str().unwrap().contains(title), "{result}");
@@ -208,6 +242,8 @@ fn tess_lists_approved_work_without_guessing_and_preserves_public_reads() -> Res
     assert_eq!(capped["tokens"]["output"], 1200);
     assert_eq!(capped["steps"], json!([]));
     assert!(capped["left"]["client_today"].as_u64().unwrap() > 80_000);
+    assert_eq!(capped["limits"], json!({"per_reply":1200,"client_daily":120000,"user_daily":100000}));
+    assert_eq!(server.request(Method::GET, "/ai/chat", None, &[])?.body["limits"], capped["limits"]);
     let recorded = serde_json::to_string(&*seen.lock().unwrap())?;
     for private in ["PRIVATE", "test-secret", "KAN-12", "KAN-19"] {
         assert!(!recorded.contains(private));

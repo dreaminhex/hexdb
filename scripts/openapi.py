@@ -91,10 +91,11 @@ ROUTES = [
         "requestBody": body({"type": "object", "additionalProperties": False, "properties": {
             "question": {"type": "string"}, "stream": {"type": "boolean", "default": False},
             "mcp_connection_id": {"type": "string", "description": "One of the caller's connections from GET /ai/chat"},
+            "preview_operation": {"type": "string", "description": "Preview one authorized preset read without a model call. Supply the approved resource identifier or Learn search terms as question. Omit history and stream."},
             "history": {"type": "array", "items": {"type": "object", "properties": {"role": {"type": "string", "enum": ["user", "assistant"]}, "content": {"type": "string"}}}},
         }, "required": ["question"]}),
         "responses": {"200": {"description": "Answer with optional sources and completeness when a connection was selected", "content": {
-            "application/json": {"schema": {"type": "object", "properties": {"answer": {"type": "string"}, "complete": {"type": "boolean"}, "sources": {"type": "array", "items": OBJ}}}},
+            "application/json": {"schema": {"type": "object", "properties": {"answer": {"type": "string"}, "complete": {"type": "boolean"}, "sources": {"type": "array", "items": OBJ}, "limits": OBJ, "preview": OBJ}}},
             "text/event-stream": {"schema": {"type": "string"}}
         }}, "429": {"description": "Chat limit reached"}, "502": {"description": "AI provider error"}},
     }),

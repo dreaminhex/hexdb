@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { candidates, pageContext, scopeSummary } from "../src/lib/tess-sources.ts"
+import { candidates, pageContext, scopeSummary, readChoices } from "../src/lib/tess-sources.ts"
 
 const team = { id: "a", provider: "atlassian", operations: ["jira.board","confluence.space"], resources: ["board:2","space:HexDB"] }
 const single = { id: "b", provider: "atlassian", operations: ["jira.issue"], resources: ["issue:OPS-13"] }
@@ -45,4 +45,35 @@ test("a short page follow-up uses one approved source or the previous verified p
   assert.equal(pageContext("Show me the database",wiki,previous),undefined)
   assert.equal(pageContext("What's its title?",wiki,[{...previous[0],ok:false}]),undefined)
   assert.equal(pageContext("What's on that page?",[...wiki,{...page,id:"other"}]),undefined)
+})
+
+test("Explore offers only usable reads for the selected source", () => {
+  assert.deepEqual(readChoices({...team,resources:[...team.resources,"issue:KAN-7","page:65958","cloud:private"]}).map(c=>[c.operation,c.resource]),[["jira.board","2"],["confluence.space","HexDB"]])
+  const repo = {...github,resources:["example/customer"],operations:["github.latest_release"]}
+  assert.equal(readChoices(repo)[0].resource, "example/customer")
+  assert.equal(scopeSummary(repo),"Latest release · example/customer")
+  assert.deepEqual(readChoices({provider:"custom",operations:["custom.get_thing"]}),[])
+})
+
+test("a list of page links never selects the first result as a follow-up", () => {
+  const links=["12","13"].map(id=>({url:"https://example.atlassian.net/wiki/pages/viewpage.action?pageId="+id}))
+  assert.equal(pageContext("What is its title?",[team],[{kind:"external",ok:true,connection:"a",operation:"confluence.space",links}]),undefined)
+})
+
+test("Explore preserves the full approved ID for each scoped preset", () => {
+  for (const [operation, resource] of [
+    ["stripe.invoice", "sandbox:in_demo"],
+    ["notion.page", "0123456789abcdef0123456789abcdef"],
+    ["sentry.issue", "org/demo/BUG-27"],
+    ["supabase.tables", "development:abcdefghijklmnopqrst"],
+    ["linear.issue", "BUG-27"],
+  ]) {
+    const options = readChoices({ provider: operation.split(".")[0], operations: [operation], resources: [resource] })
+    assert.equal(options.length, 1)
+    assert.equal(options[0].operation, operation)
+    assert.equal(options[0].resource, resource)
+  }
+  const docs = readChoices({ provider: "microsoft-learn", operations: ["learn.search"] })
+  assert.equal(docs[0].operation, "learn.search")
+  assert.equal(docs[0].resource, "")
 })
