@@ -49,7 +49,8 @@ fn tess_lists_approved_work_without_guessing_and_preserves_public_reads() -> Res
     let (port, seen) = mock_claude()?;
     configure(
         &server,
-        json!({"integrations.mcp.enabled":true, "ai.chat.enabled":true,"ai.provider":"anthropic",
+        json!({"integrations.mcp.enabled":true, "ai.chat.enabled":true,"ai.chat.max_tokens_per_answer":600,
+        "ai.chat.client_questions_per_minute":20,"ai.provider":"anthropic",
         "ai.base_url":format!("http://127.0.0.1:{port}"),"ai.api_key":"sk-test-chat-0001","ai.model":"claude-test"}),
     )?;
     let req = |method, path: &str, body: Value| -> Result<Value> {
@@ -145,6 +146,68 @@ fn tess_lists_approved_work_without_guessing_and_preserves_public_reads() -> Res
     assert_eq!(mock.count("tools/call"), 6);
     queue(json!({"key":"KAN-7","id":"10016","fields":{"summary":"Delayed payment confirmation","status":{"name":"To Do"}}}));
     assert_eq!(direct("jira.issue", json!({"issue":"KAN-7"}))?["content"], json!({"status":"To Do"}));
+    // The exact sequence from a signed-in Playground session with individual grants.
+    req(
+        Method::PATCH,
+        &path,
+        json!({"revision":3,"resources":[format!("cloud:{cloud}"),"site:hexdb.atlassian.net","confluence:65958","jira:KAN-12","jira:KAN-19"]}),
+    )?;
+    let before = seen.lock().unwrap().len();
+    let url = "https://hexdb.atlassian.net/wiki/pages/viewpage.action?pageId=65958";
+    let listed = ask("what can you see")?;
+    assert!(listed["answer"].as_str().unwrap().contains(url), "{listed}");
+    assert!(listed["answer"].as_str().unwrap().contains("https://hexdb.atlassian.net/browse/KAN-12"));
+    assert!(!listed["answer"].as_str().unwrap().contains("425985"));
+    let title = "Setting up your first project";
+    for (q, body) in [
+        ("Can you provide a link to page 65958? Or tell me what's on it?", json!("Start a new project")),
+        (
+            "You listed page 65958 from Atlassian. It's a Confluence page. What is the name of the page?",
+            Value::Null,
+        ),
+    ] {
+        queue(json!({"id":"65958","spaceId":"294916","status":"current","title":title,"body":body,"_links":{"webui":"https://wrong.invalid/"}}));
+        let result = ask(q)?;
+        assert_eq!(result["complete"], true, "{result}");
+        assert!(result["answer"].as_str().unwrap().contains(title), "{result}");
+        assert_eq!(result["answer"].as_str().unwrap().contains("Start a new project"), !body.is_null());
+        assert_eq!(result["sources"][0]["links"][0]["url"], url);
+        assert_eq!(result["tokens"], json!({"input":0,"output":0}));
+        assert_eq!(result["steps"].as_array().unwrap().len(), 1);
+        assert!(!result.to_string().contains("wrong.invalid"));
+    }
+    assert_eq!(seen.lock().unwrap().len(), before);
+    queue(json!({"id":"999","spaceId":"294916","status":"current","title":"PRIVATE","body":"PRIVATE"}));
+    let wrong = ask("What is the title of Confluence page 65958?")?;
+    assert_eq!(wrong["complete"], false);
+    assert!(!wrong.to_string().contains("PRIVATE"));
+    assert_eq!(wrong["sources"][0]["links"][0]["url"], url);
+    let count = mock.count("tools/call");
+    let forbidden = ask("What is the name of page 659580?")?;
+    assert_eq!(forbidden["complete"], false);
+    assert_eq!(mock.count("tools/call"), count);
+    let partial = req(Method::POST, "/ai/chat", json!({"question":"Simulate a capped answer"}))?;
+    assert_eq!(partial["complete"], false, "{partial}");
+    assert!(partial["answer"].as_str().unwrap().contains("Useful partial text"));
+    assert!(partial["answer"]
+        .as_str()
+        .unwrap()
+        .contains("The Playground caps each AI reply at **600 tokens**"));
+    assert_eq!(partial["tokens"]["output"], 600);
+    assert_eq!(partial["steps"], json!([]));
+    configure(&server, json!({"ai.chat.max_tokens_per_answer":1200,"ai.chat.client_daily_tokens":120000}))?;
+    let events = streamed(&server, &visitor, "Simulate a capped answer")?;
+    let (kind, capped) = events.last().unwrap();
+    assert_eq!(kind, "answer", "{events:?}");
+    assert_eq!(capped["complete"], false);
+    let text = capped["answer"].as_str().unwrap();
+    assert!(
+        text.contains("Useful partial text") && text.contains("1200 tokens") && text.contains("share the AI budget"),
+        "{text}"
+    );
+    assert_eq!(capped["tokens"]["output"], 1200);
+    assert_eq!(capped["steps"], json!([]));
+    assert!(capped["left"]["client_today"].as_u64().unwrap() > 80_000);
     let recorded = serde_json::to_string(&*seen.lock().unwrap())?;
     for private in ["PRIVATE", "test-secret", "KAN-12", "KAN-19"] {
         assert!(!recorded.contains(private));
@@ -254,7 +317,9 @@ fn mock_claude() -> Result<(u16, Seen)> {
             let last = body["messages"].as_array().and_then(|m| m.last()).cloned().unwrap_or(Value::Null);
             let results: Vec<String> = last["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result").filter_map(|c| c["content"].as_str().map(String::from)).collect();
             let reviewing = body["system"].as_str().is_some_and(|s| s.contains("security reviewer"));
-            let reply = if reviewing {
+            let reply = if last.to_string().contains("Simulate a capped answer") {
+                json!({"content":[{"type":"text","text":"Useful partial text"},{"type":"tool_use","id":"unfinished","name":"count","input":{}}],"stop_reason":"max_tokens","usage":{"input_tokens":9,"output_tokens":body["max_tokens"]}})
+            } else if reviewing {
                 let verdict = json!({ "severity": "medium", "summary": "Repeated failed sign-ins from one address.", "findings": [{ "title": "Password guessing", "severity": "medium", "evidence": "failed sign-ins from 127.0.0.1", "recommendation": "Block the address." }] });
                 json!({ "content": [{ "type": "text", "text": verdict.to_string() }], "stop_reason": "end_turn", "usage": { "input_tokens": 300, "output_tokens": 60 } })
             } else if results.len() > 1 {

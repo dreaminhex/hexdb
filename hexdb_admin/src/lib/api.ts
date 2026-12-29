@@ -184,6 +184,7 @@ export interface ChatStatus {
 export interface McpChoice {
   operations?: string[]
   resources?: string[]
+  links?: Record<string, string>
   auth: McpAuth
   id: string
   label: string

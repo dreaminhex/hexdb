@@ -31,7 +31,7 @@ import {
   type Icon,
 } from "@tabler/icons-react"
 
-import { TessIcon } from "@/components/tess-icon"
+import TessMenuSvg from "@/components/tess-menu.svg?react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -63,13 +63,17 @@ interface NavItem {
   requires?: Requirement
 }
 
+function TessMenuIcon() {
+  return <TessMenuSvg aria-hidden="true" focusable="false" />
+}
+
 const SECTIONS: { label?: string; items: NavItem[] }[] = [
   {
     items: [
       { title: "Dashboard", route: "/", icon: IconDashboard, requires: "status" },
       { title: "Queries", route: "/queries", icon: IconBrandGoogleBigQuery },
       { title: "Query Performance", route: "/queries/performance", icon: IconGauge },
-      { title: "Ask Tess", route: "/ask", icon: TessIcon, requires: "chat" },
+      { title: "Ask Tess", route: "/ask", icon: TessMenuIcon, requires: "chat" },
     ],
   },
   {

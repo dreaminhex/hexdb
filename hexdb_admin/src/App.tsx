@@ -107,9 +107,9 @@ function Shell() {
 
   return (
     <ReviewQueueProvider key={me.login}>
-      <SidebarProvider>
+      <SidebarProvider className={active === "/ask" ? "h-dvh min-h-0 overflow-hidden" : undefined}>
         <AppSidebar variant="inset" activeRoute={active} />
-        <SidebarInset>
+        <SidebarInset className={active === "/ask" ? "min-h-0 min-w-0 overflow-hidden" : undefined}>
           <NoticeBar />
           <SiteHeader title={page.title} />
           <div className="flex min-h-0 flex-1 flex-col">

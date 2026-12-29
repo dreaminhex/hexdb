@@ -1,22 +1,46 @@
-import type { McpChoice } from "./api"
+import type { AnswerSource, McpChoice } from "./api"
+
+// A page reference is explicit. A number in an order, metric or date alone
+// must never be enough to send a question to an external provider.
+function pageIds(q: string) {
+  return [...q.matchAll(/\b(?:pages?(?:\s*id)?|pageid)\s*(?:[:=#/]\s*)?([1-9]\d{0,19})\b/gi)].map((m) => m[1])
+}
+
+/** Bind short follow-ups to a verified result, never to the model's prose.
+ * Every read still goes through the server's current access checks. */
+export function pageContext(q: string, sources: McpChoice[], previous?: AnswerSource[]) {
+  if (pageIds(q).length || /\b\d+\b|\b(?:github|jira|lattice|database|collection|table|local)\b/i.test(q)) return
+  const refersToPage = /\b(this|the|that) (?:confluence )?page\b/i.test(q)
+  if (!refersToPage && !/\b(its (?:title|name|link|url)|(?:on|in|to|read|summarize|open) it|it called)\b/i.test(q)) return
+  const last = previous?.filter((s) => s.kind === "external")
+  if (last?.length === 1 && last[0].ok) {
+    const item = last[0]
+    const id = item.operation === "confluence.page" ? item.resource : item.operation === "confluence.space" ? pageIds(item.links[0]?.url ?? "")[0] : null
+    const source = sources.find((s) => s.id === item.connection && s.provider === "atlassian")
+    if (source && id && (source.resources?.includes("page:" + id) || source.operations?.includes("confluence.space"))) return { source, id }
+  }
+  if (!refersToPage || previous?.length) return
+  const pages = sources.filter((s) => s.provider === "atlassian").flatMap((source) => (source.resources ?? []).filter((r) => r.startsWith("page:")).map((r) => ({ source, id: r.slice(5) })))
+  return pages.length === 1 ? pages[0] : undefined
+}
 
 /** Pick at most one source. No free-text search, custom tool, or implicit
  * cross-provider read is enabled by a phrase in the question. */
 export function candidates(question: string, sources: McpChoice[]): McpChoice[] {
   const q = question.toLowerCase()
+  const pages = pageIds(q)
   const jira = /\b(jira|backlog|(?:open|outstanding|unresolved|active) (?:issues|tickets)|board \d+)\b/.test(q)
-  const wiki = /\bconfluence\b/.test(q)
+  const wiki = /\bconfluence\b/.test(q) || pages.length > 0
   const github = /\bgithub\b|\b(?:latest|newest|last) (?:hexdb )?release\b/.test(q)
   const atlassian = jira || wiki || /\batlassian\b/.test(q)
   const tokens = q.split(/[^a-z0-9_-]+/)
-  const matches = sources.filter((s) => {
-    if (s.provider === "github") return github
-    if (s.provider !== "atlassian") return false
-    return atlassian || s.resources?.some((r) => r.startsWith("issue:") && tokens.includes(r.slice(6).toLowerCase()))
-  })
-  if (github && atlassian || matches.length <= 1) return matches
-  const exact = matches.filter((s) => s.resources?.some((r) => r.startsWith("issue:") && tokens.includes(r.slice(6).toLowerCase())))
-  if (exact.length) return exact
+  const exact = (s: McpChoice) => s.provider === "atlassian" && s.resources?.some((r) =>
+    (r.startsWith("issue:") && tokens.includes(r.slice(6).toLowerCase())) ||
+    (r.startsWith("page:") && (pages.includes(r.slice(5)) || (wiki && tokens.includes(r.slice(5))))))
+  const matches = sources.filter((s) => s.provider === "github" ? github : s.provider === "atlassian" && (atlassian || exact(s)))
+  if (github || matches.length <= 1) return matches
+  const granted = matches.filter(exact)
+  if (granted.length) return granted
   const capable = matches.filter((s) => (!jira || s.operations?.includes("jira.board")) && (!wiki || s.operations?.includes("confluence.space")))
   return capable.length ? capable : matches
 }

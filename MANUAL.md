@@ -2503,11 +2503,15 @@ approves it again. *Not offered* means this credential doesn't get the tool, and
 *With Tess.* The Ask Tess page previews the source for the next question.
 *Auto* matches Jira, Confluence and GitHub questions to a single authorized
 source. When several match, choose one. *Lattice only* disables external
-lookups. Ask “What can you see?” for an access summary. A question can use
-one connection. What the provider returns goes to the lattice's AI provider, like
-the data Tess looks up here. The answer lists its sources, this lattice's and the
-provider's apart, with links and the time each was read. If something it needed
-couldn't be read, it says that it's incomplete and why.
+lookups. Ask “What can you see?” for an access summary with links to approved
+issues and pages. Ask for a page by number, such as “What's on page 65958?”
+Tess can also use a reference like “What's its title?” after a single verified
+page. **Auto** previews the source before you send. One question can use one
+connection. Simple title and preview requests can use the approved result
+directly. For other questions, Tess sends the results to the lattice's AI
+provider, like the data it looks up here. The answer lists its sources with
+links and the time of each read. If you scroll up while Tess is writing, choose
+**Latest message** to follow the reply again.
 
 *What protects a credential.* It's encrypted with the lattice key and bound to
 its connection, user and address. No API returns it, and it isn't in errors,
@@ -3571,6 +3575,8 @@ Limits, so a public deployment's users can't spend its owner's tokens:
 | `ai.chat.user_daily_tokens` | 100,000 | Per user per day (UTC); 0: no limit |
 | `ai.chat.client_daily_tokens` | 50,000 | Per client address per day; separates visitors who share a login |
 | `ai.chat.client_questions_per_minute` | 6 | Per client address; 429 with `Retry-After` |
+
+If a model reaches `ai.chat.max_tokens_per_answer`, Tess keeps the partial reply, shows the configured limit and suggests asking for one section at a time. HexDB sets this limit on the AI request. Jira, Confluence and other connected services have separate request limits. Incomplete tool calls are discarded.
 
 **With an external MCP server.** A question can also read through one [external MCP connection](#external-mcp-servers). `GET /ai/chat` lists the ones the caller may choose as `mcp_connections`, each with its `state` (`ready`, `credential_needed` or `reconnect_needed`); `POST /ai/chat` takes one as `mcp_connection_id`. The answer then also has `sources`, each lookup in the lattice or at the provider, with a provider's links and the time it was read, and `complete`, which is false when a lookup failed or there was no room for it. One question makes at most three external reads, within 10 seconds and 32 KB in all. Once it has made any, it can't look anything else up, so text that came back can't start another read.
 
