@@ -1,0 +1,39 @@
+name: Performance regression
+description: Report a slowdown or increase in resource use with a repeatable workload.
+body:
+- type: markdown
+  attributes:
+    value: This report is public. Use synthetic examples and remove credentials, private URLs, and customer data.
+      For suspected vulnerabilities, follow [SECURITY.md](https://github.com/dreaminhex/hexdb/blob/main/SECURITY.md)
+      privately.
+- type: textarea
+  id: environment
+  attributes:
+    label: Version and environment
+    description: Include HexDB version or commit, OS, architecture, and install method. Add the driver, browser,
+      or provider version if relevant.
+  validations:
+    required: true
+- type: textarea
+  id: workload
+  attributes:
+    label: Workload and hardware
+    description: Include dataset size, concurrency, hardware, storage, and replication settings. Mention any indexes
+      or warm-up runs.
+  validations:
+    required: true
+- type: textarea
+  id: results
+  attributes:
+    label: What changed?
+    description: Compare baseline and current results with units and versions. Include request failures. If no baseline
+      exists, describe your expectation.
+  validations:
+    required: true
+- type: textarea
+  id: repeat
+  attributes:
+    label: How can we repeat the measurement?
+    description: Share commands or a minimal script using generated data. Include the number of runs.
+  validations:
+    required: true

@@ -1,0 +1,45 @@
+name: Bug report
+description: Report incorrect behavior, crashes, or unexpected results.
+body:
+- type: markdown
+  attributes:
+    value: This report is public. Use synthetic examples and remove credentials, private URLs, and customer data.
+      For suspected vulnerabilities, follow [SECURITY.md](https://github.com/dreaminhex/hexdb/blob/main/SECURITY.md)
+      privately.
+- type: textarea
+  id: environment
+  attributes:
+    label: Version and environment
+    description: Include HexDB version or commit, OS, architecture, and install method. Add the driver, browser,
+      or provider version if relevant.
+  validations:
+    required: true
+- type: textarea
+  id: steps
+  attributes:
+    label: How can we reproduce it?
+    description: Give the smallest set of steps, commands, or requests, starting from a known state.
+  validations:
+    required: true
+- type: textarea
+  id: expected
+  attributes:
+    label: What did you expect?
+    description: Describe the result you expected to see.
+  validations:
+    required: true
+- type: textarea
+  id: actual
+  attributes:
+    label: What happened instead?
+    description: Include any error text and how often this happens.
+  validations:
+    required: true
+- type: textarea
+  id: layout
+  attributes:
+    label: Replication or recovery details
+    description: For a distributed setup, include partitions, replicas, replication.min_acks, and the order of failures
+      and acknowledgements.
+  validations:
+    required: false

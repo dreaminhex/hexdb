@@ -1,0 +1,36 @@
+name: Feature request
+description: Suggest a new capability or an improvement to an existing workflow.
+body:
+- type: markdown
+  attributes:
+    value: This report is public. Use synthetic examples and remove credentials, private URLs, and customer data.
+      For suspected vulnerabilities, follow [SECURITY.md](https://github.com/dreaminhex/hexdb/blob/main/SECURITY.md)
+      privately.
+- type: textarea
+  id: problem
+  attributes:
+    label: What are you trying to do?
+    description: Describe the workflow, who it affects, and where you get stuck.
+  validations:
+    required: true
+- type: textarea
+  id: outcome
+  attributes:
+    label: What would success look like?
+    description: Give one concrete example, such as a query and its expected result.
+  validations:
+    required: true
+- type: textarea
+  id: alternatives
+  attributes:
+    label: What have you tried?
+    description: Describe any workarounds or alternatives.
+  validations:
+    required: false
+- type: textarea
+  id: impact
+  attributes:
+    label: Compatibility and access
+    description: Mention existing data, clients, permissions, or deployment constraints that matter.
+  validations:
+    required: false
