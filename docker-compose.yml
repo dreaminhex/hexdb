@@ -69,7 +69,10 @@ services:
   # of memory and a minute or two to load its signatures; until then uploads are
   # held (503), never stored unscanned. Signatures update themselves.
   clamav:
-    image: clamav/clamav:1.5
+    # The official image with Alpine's current packages (deploy/clamav/Dockerfile). Pick up
+    # later fixes with: docker compose build --pull --no-cache clamav
+    build: deploy/clamav
+    image: hexdb-clamav:local
     restart: unless-stopped
     volumes:
       - clamav:/var/lib/clamav

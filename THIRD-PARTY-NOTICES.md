@@ -48,3 +48,7 @@ The image (`Dockerfile`) also carries programs HexDB runs, each as a separate pr
 - **Tesseract OCR** (https://github.com/tesseract-ocr/tesseract), Apache License 2.0, with its English language data, from Debian's `tesseract-ocr` and `tesseract-ocr-eng` packages.
 
 Debian packages keep their copyright and license files under `/usr/share/doc/<package>/` in the image.
+
+## In the ClamAV image
+
+`ghcr.io/dreaminhex/hexdb-clamav` (`deploy/clamav/Dockerfile`) is the official `clamav/clamav` image with Alpine's current packages. HexDB runs it as a separate program and never links ClamAV. ClamAV is licensed under the GNU General Public License, version 2: its source is at https://github.com/Cisco-Talos/clamav (the tag is the version `clamd --version` prints) and the image's build files are at https://github.com/Cisco-Talos/clamav-docker. The Alpine packages keep their own licenses; `apk list -I` in the image names each one and its version, and their sources and build files are at https://gitlab.alpinelinux.org/alpine/aports.

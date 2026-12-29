@@ -1,4 +1,4 @@
-"""Pin and scan the default packaged Helm image set before chart publication."""
+"""Pin and scan the packaged Helm image set, the optional scanner included, before chart publication."""
 import json
 from pathlib import Path
 import re
@@ -72,20 +72,15 @@ def main(version):
     values = yaml.safe_load(text)
     app = values["image"]["repository"] + ":" + version
     scanner = values["clamav"]["image"]
-    # The scanner is pinned and scanned only when the chart turns it on by default.
-    # Off, its image stays the upstream tag, which an operator who enables it pulls.
-    enabled = values["clamav"]["enabled"] is True
-    pins = {"hexdb": app + "@" + digest(app)}
-    if enabled:
-        pins["clamav"] = scanner + "@" + digest(scanner)
+    # The scanner too, though it's off by default: whoever turns it on gets the image
+    # scanned here.
+    pins = {"hexdb": app + "@" + digest(app), "clamav": scanner + "@" + digest(scanner)}
     (OUT / "indexes.json").write_text(json.dumps(pins, indent=2))
     # Keep original tags for readability. Kubernetes pulls by digest.
-    if enabled:
-        text = text.replace("  image: " + scanner, "  image: " + pins["clamav"])
+    text = text.replace("  image: " + scanner, "  image: " + pins["clamav"])
     text = text.replace('  tag: ""', '  tag: "' + pins["hexdb"].split(":", 1)[1] + '"', 1)
     path.write_text(text)
-    with_scanner = sorted([pins["hexdb"], pins.get("clamav", scanner)])
-    if render(True) != with_scanner or render(False) != [pins["hexdb"]]:
+    if render(True) != sorted(pins.values()) or render(False) != [pins["hexdb"]]:
         raise ValueError("Unaccounted image or scanner profile drift")
     # HexDB runs on both architectures; the scanner only where the chart schedules it.
     archs = {"hexdb": ("amd64", "arm64"), "clamav": scanner_archs(values)}

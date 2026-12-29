@@ -1,2 +1,4 @@
 # Shell scripts run in Linux containers and need LF line endings, whatever the checkout.
 *.sh text eol=lf
+# Mounted into the ClamAV container: clamd refuses CRLF.
+deploy/clamav/clamd.conf text eol=lf

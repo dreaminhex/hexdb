@@ -1,0 +1,104 @@
+name: ClamAV image
+
+# Builds deploy/clamav/Dockerfile (the official ClamAV image with Alpine's current
+# packages), scans it, checks that it catches a test virus, and publishes it as
+# ghcr.io/<owner>/hexdb-clamav:<1.5 and 1.5.x>, signed. A High or Critical flaw that has
+# a fix stops it from being published. A pull request only builds and checks it.
+#
+# Weekly, so fixes arrive between HexDB releases; run it by hand (Actions > ClamAV
+# image > Run workflow) when one can't wait.
+
+on:
+  pull_request:
+    paths: ['deploy/clamav/**', '.github/workflows/clamav-image.yml']
+  push:
+    branches: [main]
+    paths: ['deploy/clamav/**', '.github/workflows/clamav-image.yml']
+  schedule:
+    - cron: '23 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clamav-image-${{ github.ref }}
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: python3 deploy/clamav/test_check.py
+      - run: docker build --pull -t hexdb-clamav:check deploy/clamav
+      - run: python3 deploy/clamav/check.py hexdb-clamav:check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && hashFiles('clamav-scan.json') != '' }}
+        with:
+          name: clamav-scan
+          path: clamav-scan.json
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      # Keyless signing (cosign) with this workflow's identity.
+      id-token: write
+    env:
+      REPO: ghcr.io/${{ github.repository_owner }}/hexdb-clamav
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: python3 deploy/clamav/test_check.py
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Pushed by digest only (no tag yet): that exact image is scanned and tested, then
+      # signed and tagged.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        id: push
+        with:
+          context: deploy/clamav
+          platforms: linux/amd64
+          pull: true
+          outputs: type=image,name=${{ env.REPO }},push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=The official ClamAV image with Alpine's current packages, for scanning HexDB uploads
+            org.opencontainers.image.licenses=GPL-2.0-only
+      - name: Scan and test it
+        id: check
+        env:
+          IMAGE: ${{ env.REPO }}@${{ steps.push.outputs.digest }}
+        run: |
+          docker pull --quiet "$IMAGE"
+          python3 deploy/clamav/check.py "$IMAGE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && hashFiles('clamav-scan.json') != '' }}
+        with:
+          name: clamav-scan
+          path: clamav-scan.json
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign, verify and tag it
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ $DIGEST =~ ^sha256:[a-f0-9]{64}$ && $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cosign sign --yes "$REPO@$DIGEST"
+          cosign verify --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$REPO@$DIGEST" >/dev/null
+          docker buildx imagetools create -t "$REPO:${VERSION%.*}" -t "$REPO:$VERSION" "$REPO@$DIGEST"
+          for tag in "${VERSION%.*}" "$VERSION"; do
+            [[ $(docker buildx imagetools inspect "$REPO:$tag" | awk '$1=="Digest:" {print $2}') == "$DIGEST" ]]
+          done
