@@ -59,14 +59,15 @@ resources:
 # upload is scanned before it's stored, and an infected one is quarantined.
 # Disabled, the hexes scan with HexDB's built-in YARA rules only (and say so).
 clamav:
-  # Off by default since 3.2.1: the release gate found a High busybox CVE
-  # (CVE-2026-124747) in clamav/clamav:1.5, so the chart doesn't pin or vouch
-  # for it. Set true to run it anyway; the image then follows the upstream tag.
+  # Off by default: it needs 3-4 GB of memory.
   enabled: false
   # Two scanners on distinct nodes with a disruption budget (6 GiB requested).
   highAvailability: false
-  image: clamav/clamav:1.5
-  # clamav/clamav publishes linux/amd64 only, so the scanner runs on amd64 nodes
+  # The official ClamAV image with Alpine's current packages (deploy/clamav). A
+  # release pins it by digest, and isn't published while a scan finds a High or
+  # Critical flaw in it.
+  image: ghcr.io/dreaminhex/hexdb-clamav:1.5
+  # It's published for linux/amd64 only, so the scanner runs on amd64 nodes
   # (the release scans it there). On an arm64-only cluster, set image to a
   # scanner built for arm64 and change or clear this.
   nodeSelector:
