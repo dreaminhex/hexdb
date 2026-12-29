@@ -295,6 +295,10 @@ pub struct IntegrationsConfig {
     /// HubSpot's API, for imports. Change it only for a relay or a test.
     #[serde(default = "default_hubspot_api")]
     pub hubspot_api: String,
+    /// Debug-only loopback mock for offline MCP tests. Requires private_networks.
+    /// Leave empty for normal use. Release builds refuse this override.
+    #[serde(default)]
+    pub mcp_relay: String,
 }
 
 impl Default for IntegrationsConfig {
@@ -306,6 +310,7 @@ impl Default for IntegrationsConfig {
             slack_hosts: default_slack_hosts(),
             private_networks: false,
             hubspot_api: default_hubspot_api(),
+            mcp_relay: String::new(),
         }
     }
 }

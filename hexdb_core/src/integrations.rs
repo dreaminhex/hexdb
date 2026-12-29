@@ -1365,6 +1365,9 @@ impl HexDBEngine {
         if !self.is_outbound_dispatch_held() {
             return Ok(());
         }
+        let put = |doc: Document| BatchItem { key: DocKey::new(&doc.tessellation, doc.id), op: WalOp::Put(doc), expected_seq: None };
+        // A copy taken during a hold brings the hold along; its MCP connections still go off.
+        let mut items: Vec<BatchItem> = self.mcp_records_after_restore().await?.into_iter().map(put).collect();
         let mut control = self.integration_delivery_control().await?;
         if control.hold.is_none() {
             let now = now_ms();
@@ -1374,11 +1377,13 @@ impl HexDBEngine {
             });
             control.updated = now;
             self.ensure_system_tessellation(DELIVERY_CONTROL_TESSELLATION)?;
-            let doc = stored_document(DELIVERY_CONTROL_TESSELLATION, control_id(), &control)?;
+            items.push(put(stored_document(DELIVERY_CONTROL_TESSELLATION, control_id(), &control)?));
+            tracing::warn!("⏸️ This data was restored or cloned: integration deliveries wait until an administrator releases the hold.");
+        }
+        if !items.is_empty() {
             // Not a client write: this hex may not lead yet, and the hold must be in its
             // history before it does.
-            self.commit_replicated(vec![BatchItem { key: DocKey::new(DELIVERY_CONTROL_TESSELLATION, control_id()), op: WalOp::Put(doc), expected_seq: None }]).await?;
-            tracing::warn!("⏸️ This data was restored or cloned: integration deliveries wait until an administrator releases the hold.");
+            self.commit_replicated(items).await?;
         }
         self.clear_outbound_dispatch_hold()
     }

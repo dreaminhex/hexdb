@@ -152,6 +152,7 @@ pub const CONFIG: &[ConfigDef] = &[
     def("oauth.resource", ConfigKind::Url, "\"\"", "This lattice's public URL (e.g. https://hexdb.example.com). Tokens issued for it or its /mcp endpoint are accepted too (MCP clients ask the provider for such tokens), and the protected resource metadata names it. Empty: the URL each request came in on, and only oauth.audience is accepted."),
     def("oauth.user_claim", ConfigKind::Text, "\"email\"", "Token claim naming the HexDB user a request runs as: its value must equal an existing user's login or email address (ignoring case). Unknown identities are refused. For machine clients, use sub (or azp) and create a user with that login."),
     def("a2a.enabled", ConfigKind::Boolean, "false", "Let other AI agents ask this lattice questions over A2A (Agent2Agent): an agent card at /.well-known/agent-card.json and JSON-RPC at /a2a. Answers come from the AI chat, as the calling user, within the chat's limits; ai.chat.enabled must be on too."),
+    def("integrations.mcp.enabled", ConfigKind::Boolean, "false", "Let this lattice read from other companies' MCP servers (Jira, GitHub, Microsoft Learn) through the connections an administrator sets up. Off: nothing is sent to any of them, whatever the connections say."),
     def("ai.embeddings.provider", ConfigKind::Choice { choices: EMBEDDING_PROVIDERS }, "\"same\"", "Embeddings for vector indexes with source fields and for similarity searches by text: same (ai.provider, with its key; Anthropic has no embeddings API), none, OpenAI, Voyage AI (Anthropic's recommended embeddings), Azure OpenAI, GitHub Models, or an OpenAI-compatible server (e.g. Ollama)."),
     text("ai.embeddings.model", "Embedding model (empty: text-embedding-3-small for OpenAI and GitHub Models, voyage-3.5 for Voyage). Changing it re-embeds every document of an auto-embedding vector index."),
     def("ai.embeddings.base_url", ConfigKind::Url, "\"\"", "Embeddings API base URL (empty: the provider's public API, or ai.base_url with the same provider). Required for Azure OpenAI and OpenAI-compatible servers."),
@@ -185,7 +186,7 @@ pub const CONFIG: &[ConfigDef] = &[
     secret("alerts.chat.webhook_urls", "Incoming webhook URLs flagged security reviews are posted to, separated by spaces or lines: Slack, Microsoft Teams (Workflows), Discord, or anything that accepts Slack's format (Mattermost, Rocket.Chat). Empty: no chat."),
     def("alerts.webhook.url", ConfigKind::Url, "\"\"", "URL flagged security reviews are POSTed to as JSON (the review, its severity and a summary). Empty: no webhook."),
     secret("alerts.webhook.signing_secret", "Secret the webhook's body is signed with: X-HexDB-Signature is sha256= and the hex HMAC-SHA256 of the X-HexDB-Timestamp header, a dot, and the body. Empty: unsigned."),
-    def("ai.chat.enabled", ConfigKind::Boolean, "false", "Let users with the chat permission ask the AI about the data they can read (the admin UI's Ask page and POST /ai/chat)."),
+    def("ai.chat.enabled", ConfigKind::Boolean, "false", "Let users with the chat permission ask Tess about the data they can read in the admin UI or through POST /ai/chat."),
     text("ai.chat.model", "Model for the chat (empty: ai.model). A smaller, cheaper model is usually enough, e.g. claude-haiku-5-5."),
     def("ai.chat.max_tokens_per_answer", ConfigKind::Integer { min: 64, max: 16_000 }, "1024", "Most tokens one chat answer may use."),
     def("ai.chat.max_tokens_per_question", ConfigKind::Integer { min: 1000, max: 1_000_000 }, "20000", "Most tokens one question may use in all, input and output across every lookup (a question resends the conversation and the lookups' results each step)."),
@@ -427,7 +428,7 @@ impl Secret {
     }
 
     /// A secret read from the environment (the pre-1.6 advisor key).
-    pub(crate) fn from_env(value: &str) -> Self {
+    pub fn from_env(value: &str) -> Self {
         Secret(value.to_string())
     }
 }

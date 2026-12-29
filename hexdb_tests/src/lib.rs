@@ -8,6 +8,8 @@
 //! Set `HEXDB_SERVER_BIN` to use a prebuilt binary instead, and
 //! `HEXDB_TEST_KEEP=1` to keep test directories for inspection.
 
+pub mod mcp_mock;
+
 use anyhow::{anyhow, bail, Context, Result};
 use hexdb_core::{RuntimeInfo, SHUTDOWN_TOKEN_HEADER};
 use reqwest::blocking::{Client, Response};
@@ -644,6 +646,13 @@ admin_email = "admin@example.com"
     /// Graceful stop followed by a new launch on the same data.
     pub fn restart(&mut self) -> Result<()> {
         self.stop()?;
+        self.launch()
+    }
+
+    /// Gracefully upgrade this isolated test server in place, preserving its data.
+    pub fn upgrade_to(&mut self, binary: PathBuf) -> Result<()> {
+        self.stop()?;
+        self.options.server_bin = Some(binary);
         self.launch()
     }
 

@@ -8,12 +8,56 @@ use axum::{
 use hexdb_core::integrations::{
     DeliveryIntent, ImportJob, IntegrationConnection, NotificationRule, RestoredWork,
 };
+use hexdb_core::mcp_client::read::McpRead;
+use hexdb_core::mcp_client::store::{McpConnectionChange, NewMcpConnection, NewMcpCredential, PROVIDERS};
 use serde_json::json;
 use serde::Deserialize;
 use ulid::Ulid;
 
 fn require_manage(principal: &hexdb_core::Principal) -> Result<(), ApiError> {
     principal.require_action(hexdb_core::Action::Integrations).map_err(Into::into)
+}
+
+pub async fn mcp_start(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    let mut response = Json(engine.start_mcp_sign_in(&id, &principal).await?).into_response();
+    response.headers_mut().insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+pub async fn mcp_finish(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth, body: Result<Json<hexdb_core::mcp_client::oauth::Finish>, JsonRejection>) -> ApiResult {
+    Ok(Json(engine.finish_mcp_sign_in(&id, &principal, input(body)?).await?).into_response())
+}
+
+/// Pass a short-lived code back to the initiating Admin tab. The exchange
+/// requires an authenticated POST from that same principal.
+pub async fn mcp_callback() -> impl IntoResponse {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let nonce = STANDARD.encode(hexdb_core::random_bytes(24));
+    let policy = format!("default-src 'none'; script-src 'nonce-{nonce}'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    let page = r#"<!doctype html><meta charset="utf-8"><title>HexDB sign-in</title>
+<p>Return to the HexDB tab to finish signing in.</p>
+<script nonce="NONCE">
+const params = new URLSearchParams(location.search);
+history.replaceState(null, "", location.pathname);
+const one = key => params.getAll(key).length === 1 ? params.get(key) : null;
+const state = one("state");
+if (state) {
+  const result = {type:"hexdb-mcp-oauth", state};
+  const code = one("code"), iss = one("iss");
+  if (code && iss && !params.has("error")) Object.assign(result, {code, iss});
+  // Cross-origin navigation can sever the reference to the initiating tab.
+  if (window.opener) {
+    window.opener.postMessage(result, location.origin);
+  } else if (typeof BroadcastChannel !== "undefined") {
+    const channel = new BroadcastChannel(result.type);
+    channel.postMessage(result);
+    channel.close();
+  }
+  window.close();
+}
+</script>"#.replace("NONCE", &nonce);
+    ([("content-security-policy", policy)], axum::response::Html(page))
 }
 
 fn input<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
@@ -294,4 +338,82 @@ pub async fn reconcile_delivery(Path(partition): Path<u32>, State(engine): Engin
         _ => return Err(ApiError::invalid("action must be release_hold (with restored) or resume_capture.")),
     };
     Ok(Json(control).into_response())
+}
+
+// --- external MCP servers (see `hexdb_core::mcp_client`) ----------------------------
+
+/// The servers HexDB knows, and how each signs in.
+pub async fn mcp_providers(State(_): Engine, Auth(principal): Auth) -> ApiResult {
+    require_manage(&principal)?;
+    let providers: Vec<_> = PROVIDERS.iter().map(|preset| {
+        let mut manifest = json!(preset);
+        manifest["version"] = json!(1);
+        manifest["allowed_hosts"] = json!([reqwest::Url::parse(preset.endpoint).ok().and_then(|u| u.host_str().map(str::to_owned))]);
+        manifest["operations"] = json!(hexdb_core::mcp_client::operations::for_provider(preset.id)
+            .map(|op| json!({"id":op.id, "title":op.title, "tool":op.tool})).collect::<Vec<_>>());
+        manifest
+    }).collect();
+    Ok(Json(json!({"providers":providers})).into_response())
+}
+
+pub async fn mcp_connections(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    Ok(Json(json!({"connections": engine.list_mcp_connections(&principal).await?})).into_response())
+}
+
+pub async fn create_mcp_connection(State(engine): Engine, Auth(principal): Auth, body: Result<Json<NewMcpConnection>, JsonRejection>) -> ApiResult {
+    Ok(Json(engine.create_mcp_connection(input(body)?, &principal).await?).into_response())
+}
+
+pub async fn mcp_connection(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    Ok(Json(engine.get_mcp_connection(&id, &principal).await?).into_response())
+}
+
+pub async fn update_mcp_connection(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth, body: Result<Json<McpConnectionChange>, JsonRejection>) -> ApiResult {
+    Ok(Json(engine.update_mcp_connection(&id, input(body)?, &principal).await?).into_response())
+}
+
+pub async fn delete_mcp_connection(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    engine.delete_mcp_connection(&id, &principal).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+}
+
+/// Which credentials are stored (never what's in them): the caller's own, or every one
+/// for an administrator.
+pub async fn mcp_credentials(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    Ok(Json(json!({"credentials": engine.list_mcp_grants(&id, &principal).await?})).into_response())
+}
+
+pub async fn put_mcp_credential(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth, body: Result<Json<NewMcpCredential>, JsonRejection>) -> ApiResult {
+    Ok(Json(engine.put_mcp_credential(&id, input(body)?, &principal).await?).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct WhichCredential {
+    #[serde(default)]
+    shared: bool,
+}
+
+pub async fn delete_mcp_credential(Path(id): Path<String>, Query(which): Query<WhichCredential>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    engine.delete_mcp_credential(&id, which.shared, &principal).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+}
+
+/// The provider's operations HexDB has, and whether the server's tools match (administrators).
+pub async fn discover_mcp(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    Ok(Json(engine.discover_mcp(&id, &principal).await?).into_response())
+}
+
+/// Run one approved operation, without a model. The caller's own words are the question.
+pub async fn read_mcp(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth, body: Result<Json<McpRead>, JsonRejection>) -> ApiResult {
+    require_manage(&principal)?;
+    let mut read = input(body)?;
+    if read.question.is_empty() {
+        read.question = read.input["query"].as_str().unwrap_or_default().to_string();
+    }
+    Ok(Json(engine.read_mcp(&id, &read, &principal, "integration.mcp.read").await?).into_response())
+}
+
+/// Reach the server with the stored credential and count its tools; calls none of them.
+pub async fn test_mcp_connection(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
+    Ok(Json(engine.test_mcp_connection(&id, &principal).await?).into_response())
 }

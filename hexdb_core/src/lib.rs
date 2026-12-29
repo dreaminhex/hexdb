@@ -62,6 +62,7 @@ pub mod egress;
 pub mod functions;
 pub mod triggers;
 pub mod integrations;
+pub mod mcp_client;
 pub mod sql;
 pub mod slicing;
 pub mod partitioning;

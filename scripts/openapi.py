@@ -28,6 +28,13 @@ def param(name, where="path", description="", schema=None, required=None):
     return {"name": name, "in": where, "required": where == "path" if required is None else required, "description": description, "schema": schema or {"type": "string"}}
 
 
+STRING = {"type": "string"}
+STRINGS = {"type": "array", "items": STRING}
+MCP_ROOT = "/integrations/mcp/connections"
+MCP_ONE = MCP_ROOT + "/{id}"
+MCP_ID = param("id", description="External MCP connection ID")
+MCP_FIELDS = {"label": STRING, "endpoint": {"type": "string", "description": "HTTPS address for Custom only"}, "roles": STRINGS, "resources": STRINGS}
+
 TESS = param("tessellation", description="Tessellation name")
 NAME = param("name", description="Name")
 ID = param("id", description="Document ID (ULID)")
@@ -79,8 +86,56 @@ ROUTES = [
     ("get", "/ai", "Configuration", "The AI provider in use and this month's token usage and budget (admins)", {"responses": ok()}),
     ("post", "/ai/test", "Configuration", "A tiny call to the AI provider: ok, model, tokens, or the provider's error (admins)", {"responses": ok()}),
     ("post", "/ai/complete", "Configuration", "Run a prompt through the lattice's AI provider (ai permission); 429 over budget, 502 provider error", {"requestBody": body({"type": "object", "properties": {"prompt": {"type": "string"}, "system": {"type": "string"}, "max_tokens": {"type": "integer"}}, "required": ["prompt"]}), "responses": ok()}),
-    ("get", "/ai/chat", "Configuration", "Whether the AI chat is on for the caller, and today's remaining allowance", {"responses": ok()}),
-    ("post", "/ai/chat", "Configuration", "Ask the AI about the data you can read (chat permission); 429 over a chat limit, 502 provider error", {"requestBody": body({"type": "object", "properties": {"question": {"type": "string"}, "history": {"type": "array", "items": {"type": "object", "properties": {"role": {"type": "string", "enum": ["user", "assistant"]}, "content": {"type": "string"}}}}}, "required": ["question"]}), "responses": ok()}),
+    ("get", "/ai/chat", "Configuration", "Tess availability, today's allowance and permitted MCP connections", {"responses": ok()}),
+    ("post", "/ai/chat", "Configuration", "Question for Tess with an optional external connection", {
+        "requestBody": body({"type": "object", "additionalProperties": False, "properties": {
+            "question": {"type": "string"}, "stream": {"type": "boolean", "default": False},
+            "mcp_connection_id": {"type": "string", "description": "One of the caller's connections from GET /ai/chat"},
+            "history": {"type": "array", "items": {"type": "object", "properties": {"role": {"type": "string", "enum": ["user", "assistant"]}, "content": {"type": "string"}}}},
+        }, "required": ["question"]}),
+        "responses": {"200": {"description": "Answer with optional sources and completeness when a connection was selected", "content": {
+            "application/json": {"schema": {"type": "object", "properties": {"answer": {"type": "string"}, "complete": {"type": "boolean"}, "sources": {"type": "array", "items": OBJ}}}},
+            "text/event-stream": {"schema": {"type": "string"}}
+        }}, "429": {"description": "Chat limit reached"}, "502": {"description": "AI provider error"}},
+    }),
+    ("get", "/integrations/mcp/providers", "External MCP", "Preset catalog and available read operations", {"responses": ok()}),
+    ("get", MCP_ROOT, "External MCP", "List configured connections", {"responses": ok()}),
+    ("post", MCP_ROOT, "External MCP", "Create a disabled connection", {"requestBody": body({
+        "type": "object", "additionalProperties": False, "required": ["id", "provider", "label", "auth"],
+        "properties": {**MCP_FIELDS, "id": STRING, "provider": STRING, "auth": {"enum": ["none", "bearer", "client_credentials", "oauth"]}},
+    })}),
+    ("get", MCP_ONE, "External MCP", "Inspect one connection", {"parameters": [MCP_ID]}),
+    ("patch", MCP_ONE, "External MCP", "Review, enable or disable a connection at its current revision", {"parameters": [MCP_ID], "requestBody": body({
+        "type": "object", "additionalProperties": False, "required": ["revision"], "properties": {**MCP_FIELDS,
+            "revision": {"type": "integer"}, "enabled": {"type": "boolean"}, "calls_per_day": {"type": "integer", "minimum": 1, "maximum": 100000},
+            "operations": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False, "required": ["id", "fingerprint"],
+                "properties": {"id": STRING, "fingerprint": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"},
+                    "policy": {"type": "object", "description": "Required for Custom", "required": ["argument", "values", "fields"],
+                        "properties": {"argument": STRING, "values": STRINGS, "fields": STRINGS}}}}},
+        },
+    })}),
+    ("delete", MCP_ONE, "External MCP", "Delete connection and local grants", {"parameters": [MCP_ID], "responses": no_content()}),
+    ("get", MCP_ONE + "/credential", "External MCP", "Credential metadata visible to this caller", {"parameters": [MCP_ID]}),
+    ("put", MCP_ONE + "/credential", "External MCP", "Store or rotate a credential", {"parameters": [MCP_ID], "requestBody": body({
+        "type": "object", "additionalProperties": False, "required": ["kind"], "properties": {
+            "kind": {"enum": ["bearer", "client_credentials", "oauth"]}, "shared": {"type": "boolean", "default": False},
+            **{key: {"type": "string", "writeOnly": True} for key in ("token", "client_id", "client_secret")},
+        },
+    })}),
+    ("delete", MCP_ONE + "/credential", "External MCP", "Remove a personal or shared grant", {"parameters": [MCP_ID, param("shared", "query", schema={"type": "boolean"})], "responses": no_content()}),
+    ("post", MCP_ONE + "/test", "External MCP", "Test sign-in and discovery without running a tool", {"parameters": [MCP_ID]}),
+    ("post", MCP_ONE + "/discover", "External MCP", "Inspect available operations and fingerprints", {"parameters": [MCP_ID]}),
+    ("post", MCP_ONE + "/read", "External MCP", "Run one approved read", {"parameters": [MCP_ID], "requestBody": body({
+        "type": "object", "additionalProperties": False, "required": ["operation", "input"], "properties": {"operation": STRING, "input": OBJ, "question": STRING},
+    }), "responses": ok("Projected evidence with a retrieval time or a sanitized failure code")}),
+    ("post", MCP_ONE + "/oauth/start", "External MCP", "Start delegated sign-in", {"parameters": [MCP_ID], "responses": ok("Authorization URL")}),
+    ("post", MCP_ONE + "/oauth/finish", "External MCP", "Complete sign-in from the initiating session", {"parameters": [MCP_ID], "requestBody": body({
+        "type": "object", "additionalProperties": False, "required": ["code", "state", "iss"],
+        "properties": {key: {"type": "string", "writeOnly": True} for key in ("code", "state", "iss")},
+    })}),
+    ("get", "/integrations/mcp/oauth/callback", "External MCP", "Return the sign-in response to the initiating same-origin tab", {
+        "security": [], "responses": {"200": {"description": "Static callback page", "content": {"text/html": {"schema": STRING}}}},
+    }),
     ("get", "/auth/quota", "Authentication", "Your upload quota and what you use of it", {"responses": ok()}),
     ("get", "/queues", "Streams", "Queues you can read", {"responses": ok()}),
     ("post", "/queues", "Streams", "Create a queue (manage on queue:<name>)", {"requestBody": body({"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "visibility_seconds": {"type": "integer"}, "max_receives": {"type": "integer"}, "dead_letter": {"type": "string"}, "retention_hours": {"type": "integer"}}, "required": ["name"]}), "responses": ok()}),
@@ -246,7 +301,7 @@ ROUTES = [
     ("delete", "/roles/{name}", "Users and roles", "Delete an unused custom role", {"parameters": [NAME], "responses": no_content()}),
 ]
 
-TAGS = ["Authentication", "Documents", "Tessellations", "Indexes", "Schemas", "Changes", "Streams", "Functions", "GraphQL", "SQL", "Users and roles", "Configuration", "Server"]
+TAGS = ["Authentication", "Documents", "Tessellations", "Indexes", "Schemas", "Changes", "Streams", "Functions", "GraphQL", "SQL", "Users and roles", "Configuration", "External MCP", "Server"]
 
 
 def build():
@@ -262,7 +317,7 @@ def build():
         "openapi": "3.1.0",
         "info": {
             "title": "HexDB REST API",
-            "version": "3.2.6",
+            "version": "3.3.0",
             "description": "HexDB's REST API. Authenticate with `Authorization: Bearer <API key or session token>` or the `hexdb_session` cookie (admin UI). Errors are `{\"error\": {\"code\", \"message\"}}`. See MANUAL.md for filters, aggregations, permissions and everything else.",
         },
         "servers": [{"url": "http://127.0.0.1:7700"}],

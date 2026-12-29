@@ -865,6 +865,8 @@ pub async fn delete_user(engine: &HexDBEngine, id_or_login: &str, idem: Option<I
     if user.is_active_admin() {
         ensure_another_admin(engine, id).await?;
     }
+    // First, so a failure in between leaves no credential of a user who's gone.
+    engine.forget_mcp_grants_of(&id.to_string()).await?;
     let outcome = engine.delete_document(USERS_TESSELLATION, &id.to_string(), idem).await?;
     if outcome.value {
         info!("👤 Deleted user '{}'.", user.login);

@@ -90,11 +90,16 @@ pub async fn check(url: &Url, private_networks: bool, setting: &str) -> Result<(
 /// An HTTP client that connects `host` to the address just checked, whatever
 /// DNS says next, and doesn't follow redirects.
 pub fn pinned_client(host: &str, addr: SocketAddr, timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    let mut builder = crate::crypt::http_client().timeout(timeout).redirect(reqwest::redirect::Policy::none());
-    if host.parse::<IpAddr>().is_err() {
-        builder = builder.resolve(host, addr);
+    pinned_builder(host, &[addr], timeout).build()
+}
+
+/// [`pinned_client`], for a caller with more to set, and any of the checked addresses.
+pub(crate) fn pinned_builder(host: &str, addrs: &[SocketAddr], timeout: Duration) -> reqwest::ClientBuilder {
+    let builder = crate::crypt::http_client().timeout(timeout).redirect(reqwest::redirect::Policy::none());
+    if host.parse::<IpAddr>().is_ok() {
+        return builder;
     }
-    builder.build()
+    builder.resolve_to_addrs(host, addrs)
 }
 
 /// A URL as it may be shown or logged: the password and query values replaced.

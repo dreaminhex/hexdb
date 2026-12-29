@@ -53,13 +53,13 @@ export type ChatEvent = { kind: "text"; text: string } | { kind: "lookup"; tool:
  * `POST /ai/chat` as server-sent events: `onEvent` hears the model's text as it's written and each
  * lookup (the text before a lookup wasn't the answer); resolves with the whole answer.
  */
-async function streamChat(question: string, history: { role: "user" | "assistant"; content: string }[], onEvent: (event: ChatEvent) => void): Promise<ChatAnswer> {
+async function streamChat(question: string, history: { role: "user" | "assistant"; content: string }[], connection: string | null, onEvent: (event: ChatEvent) => void): Promise<ChatAnswer> {
   let response: Response
   try {
     response = await fetch("/ai/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify({ question, history, stream: true }),
+      body: JSON.stringify({ question, history, stream: true, ...(connection ? { mcp_connection_id: connection } : {}) }),
     })
   } catch (e) {
     throw new ApiError(0, "unreachable", `Could not reach HexDB: ${e instanceof Error ? e.message : String(e)}`)
@@ -175,12 +175,44 @@ export interface ChatStatus {
   enabled: boolean
   max_question_chars: number
   left: { user_today: number | null; client_today: number | null }
+  /** External MCP connections this user may choose for a question; absent when there are none. */
+  mcp_connections?: McpChoice[]
+  /** Who the lookups' results go to, given with `mcp_connections`. */
+  ai_provider?: string
 }
+
+export interface McpChoice {
+  auth: McpAuth
+  id: string
+  label: string
+  provider: string
+  provider_name: string
+  state: "ready" | "credential_needed" | "reconnect_needed"
+}
+
+/** One lookup behind an answer that had an external connection to use. */
+export type AnswerSource =
+  | { kind: "local"; tool: string; tessellation: string | null; ok: boolean }
+  | {
+      kind: "external"
+      connection: string
+      provider: string
+      operation: string
+      resource: string | null
+      links: { title: string; url: string }[]
+      retrieved_at: number | null
+      ok: boolean
+      code: string | null
+    }
 
 /** `POST /ai/chat`. */
 export interface ChatAnswer {
   answer: string
-  steps: { tool: string; input: unknown; ok: boolean }[]
+  /** An external lookup names its operation and resource instead of its input. */
+  steps: { tool: string; input?: unknown; operation?: string; resource?: string | null; ok: boolean }[]
+  /** With an external connection: false when something the answer needed couldn't be read. */
+  complete?: boolean
+  sources?: AnswerSource[]
   model: string
   tokens: { input: number; output: number }
   left: ChatStatus["left"]
@@ -1611,6 +1643,112 @@ export interface ConnectionTest {
   recovery: string | null
 }
 
+export type McpAuth = "none" | "bearer" | "client_credentials" | "oauth"
+
+/** An external MCP server HexDB knows. */
+export interface McpProvider {
+  id: string
+  name: string
+  endpoint: string
+  auth: McpAuth[]
+  docs: string
+}
+
+/** A connection to an external MCP server. Its credentials are separate and never shown. */
+export interface McpConnection {
+  id: string
+  provider: string
+  label: string
+  endpoint: string
+  auth: McpAuth
+  roles: string[]
+  /** What it may read, for providers whose operations name something (GitHub: owner/name). */
+  resources?: string[]
+  /** The operations an administrator approved, as they were then. */
+  operations?: McpApproval[]
+  calls_per_day?: number
+  enabled: boolean
+  revision: number
+  created: number
+  updated: number
+  last_test: { at: number; ok: boolean; code: string | null } | null
+}
+
+export interface McpApproval {
+  id: string
+  fingerprint: string
+  /** For a custom server's tool: what may go out, and what may come back. */
+  policy?: McpPolicy
+}
+
+export interface McpPolicy {
+  argument: string
+  values: string[]
+  fields: string[]
+}
+
+/** What HexDB can read through a provider, next to what its server offers now. */
+export interface McpDiscovery extends ConnectionTest {
+  operations: {
+    id: string
+    title: string
+    tool: string
+    state: "new" | "approved" | "changed" | "missing" | "incompatible"
+    fingerprint: string | null
+    says_read_only: boolean | null
+    /** A custom server's tool: its one text argument, or null when it takes something else. */
+    argument?: string | null
+  }[]
+  other_tools?: number
+  complete?: boolean
+}
+
+export interface McpConnectionChange {
+  revision: number
+  label?: string
+  endpoint?: string
+  roles?: string[]
+  resources?: string[]
+  operations?: McpApproval[]
+  calls_per_day?: number
+  enabled?: boolean
+}
+
+export interface NewMcpConnection {
+  id: string
+  provider: string
+  label: string
+  endpoint?: string
+  auth: McpAuth
+  roles: string[]
+  resources?: string[]
+}
+
+/** A stored credential, as far as anyone may see it. */
+export interface McpCredential {
+  shared: boolean
+  user_id: string | null
+  kind: McpAuth
+  version: number
+  state: "connected" | "reconnect_needed"
+  updated: number
+}
+
+/** A credential to store: sent once, never returned. */
+export interface NewMcpCredential {
+  kind: McpAuth
+  shared: boolean
+  token?: string
+  client_id?: string
+  client_secret?: string
+}
+
+export interface McpTest extends ConnectionTest {
+  protocol_version?: string
+  tools?: number
+  elapsed_ms: number
+}
+
 export interface ConnectionGrants {
   principal: { id: string; login: string } | null
   available: boolean
@@ -1637,6 +1775,20 @@ export const api = {
   deleteIntegrationConnection: (id: string) => request<void>("DELETE", `/integrations/connections/${enc(id)}`),
   testIntegrationConnection: (id: string) => request<ConnectionTest>("POST", `/integrations/connections/${enc(id)}/test`),
   integrationConnectionGrants: (id: string) => request<ConnectionGrants>("GET", `/integrations/connections/${enc(id)}/grants`),
+  mcpProviders: () => request<{ providers: McpProvider[] }>("GET", "/integrations/mcp/providers").then((r) => r.providers),
+  mcpConnections: () => request<{ connections: McpConnection[] }>("GET", "/integrations/mcp/connections").then((r) => r.connections),
+  createMcpConnection: (c: NewMcpConnection) => request<McpConnection>("POST", "/integrations/mcp/connections", c),
+  updateMcpConnection: (id: string, change: McpConnectionChange) => request<McpConnection>("PATCH", `/integrations/mcp/connections/${enc(id)}`, change),
+  /** Sign in at a provider as yourself: where to go, then the code it came back with. */
+  startMcpSignIn: (id: string) => request<{ authorization_url: string }>("POST", `/integrations/mcp/connections/${enc(id)}/oauth/start`),
+  finishMcpSignIn: (id: string, returned: { code: string; state: string; iss?: string }) =>
+    request<McpCredential>("POST", `/integrations/mcp/connections/${enc(id)}/oauth/finish`, returned),
+  discoverMcp: (id: string) => request<McpDiscovery>("POST", `/integrations/mcp/connections/${enc(id)}/discover`),
+  deleteMcpConnection: (id: string) => request<void>("DELETE", `/integrations/mcp/connections/${enc(id)}`),
+  testMcpConnection: (id: string) => request<McpTest>("POST", `/integrations/mcp/connections/${enc(id)}/test`),
+  mcpCredentials: (id: string) => request<{ credentials: McpCredential[] }>("GET", `/integrations/mcp/connections/${enc(id)}/credential`).then((r) => r.credentials),
+  putMcpCredential: (id: string, credential: NewMcpCredential) => request<McpCredential>("PUT", `/integrations/mcp/connections/${enc(id)}/credential`, credential),
+  deleteMcpCredential: (id: string, shared: boolean) => request<void>("DELETE", `/integrations/mcp/connections/${enc(id)}/credential?shared=${shared}`),
   notificationRules: () => request<{ rules: NotificationRule[] }>("GET", "/integrations/rules").then((r) => r.rules),
   createNotificationRule: (r: NotificationRule) => request<NotificationRule>("POST", "/integrations/rules", r),
   updateNotificationRule: (r: NotificationRule) => request<NotificationRule>("PUT", `/integrations/rules/${enc(r.id)}`, r),

@@ -1,6 +1,6 @@
 [package]
 name = "hexdb_core"
-version = "3.2.6"
+version = "3.3.0"
 license = "Apache-2.0"
 edition = "2021"
 
@@ -41,6 +41,10 @@ ring = "0.17"
 # Outbound email (the security reviewer), over SMTP with TLS.
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder", "hostname"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+# The MCP protocol for the outbound client (crate::mcp_client), pinned exactly: that module
+# relies on how this version reports errors and when it tries again. Not `chrono`, which HexDB
+# keeps out (see vendor/VENDORED.md).
+rmcp = { version = "=3.17.1", default-features = false, features = ["transport-streamable-http-client-reqwest"] }
 sqlparser = "0.64.0"
 fastcdc = "5.0.0"
 infer = "0.22.0"

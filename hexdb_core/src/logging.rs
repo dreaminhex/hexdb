@@ -201,6 +201,12 @@ impl<S: Subscriber> Layer<S> for BufferLayer {
     }
 }
 
+/// Drops the MCP library's own log lines, whatever RUST_LOG asks for: they quote what
+/// external servers send, and people who may read the log may not read that.
+fn without_mcp_library<S: Subscriber>() -> impl Layer<S> {
+    tracing_subscriber::filter::filter_fn(|meta| meta.target() != "rmcp" && !meta.target().starts_with("rmcp::"))
+}
+
 pub fn init_logging(service_name: &str) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
@@ -218,6 +224,7 @@ pub fn init_logging(service_name: &str) {
     // The filter applies to both outputs, so RUST_LOG controls what the UI sees too.
     let _ = tracing_subscriber::registry()
         .with(filter)
+        .with(without_mcp_library())
         .with(stdout)
         .with(BufferLayer)
         .try_init();
@@ -243,6 +250,18 @@ mod tests {
         assert_eq!(all.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(), ["m2", "m3", "m4"]);
         assert_eq!(all.iter().map(|r| r.seq).collect::<Vec<_>>(), [3, 4, 5]);
         assert_eq!(buffer.last_seq(), 5);
+    }
+
+    #[test]
+    fn the_mcp_librarys_lines_are_never_kept() {
+        let subscriber = tracing_subscriber::registry().with(EnvFilter::new("trace,rmcp::service=trace")).with(without_mcp_library()).with(BufferLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(target: "rmcp::service", "mcp-log-marker from the library");
+            tracing::error!(target: "rmcp", "mcp-log-marker from its root");
+            tracing::info!(target: "hexdb_core::mcp_client", "mcp-log-marker of ours");
+        });
+        let kept = log_buffer().query(&LogQuery { limit: 10, search: Some("mcp-log-marker".into()), ..Default::default() });
+        assert_eq!(kept.iter().map(|r| r.target.as_str()).collect::<Vec<_>>(), ["hexdb_core::mcp_client"]);
     }
 
     #[test]

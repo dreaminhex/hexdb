@@ -74,6 +74,7 @@ fn is_public(method: &Method, path: &str) -> bool {
         || ((path == "/.well-known/agent-card.json" || path == crate::a2a::JWKS_PATH) && method == Method::GET)
         // OAuth discovery (RFC 9728); 404 unless oauth.issuer is set.
         || ((path == PROTECTED_RESOURCE_PATH || path == MCP_RESOURCE_PATH) && method == Method::GET)
+        || (path == hexdb_core::mcp_client::oauth::CALLBACK && method == Method::GET)
         || (path == "/auth/login" && method == Method::POST)
         || (path == "/shutdown" && method == Method::POST)
         || is_lattice_route(method, path)
@@ -104,7 +105,7 @@ fn is_lattice_route(method: &Method, path: &str) -> bool {
         Method::GET => {
             matches!(rest, "snapshot" | "catalog" | "changes" | "control/hexes") || one_segment("snapshot/") || one_segment("slice-snapshot/") || one_segment("chunks/")
         }
-        Method::POST => matches!(rest, "revoke" | "audit" | "ai-usage" | "content" | "ai-tool" | "security-review" | "throttle" | "share-download" | "elect" | "vote" | "rehash-key" | "mfa-step" | "first-password" | "retire" | "control/retire" | "access" | "update-self" | "audit-archive" | "control/audit-archive" | "tx/prepare" | "tx/finish" | "tx/decision" | "tx/read" | "tx/match" | "tx/history" | "tx/index" | "tx/cut" | "tx/move"),
+        Method::POST => matches!(rest, "revoke" | "audit" | "ai-usage" | "content" | "ai-tool" | "mcp-read" | "security-review" | "throttle" | "share-download" | "elect" | "vote" | "rehash-key" | "mfa-step" | "first-password" | "retire" | "control/retire" | "access" | "update-self" | "audit-archive" | "control/audit-archive" | "tx/prepare" | "tx/finish" | "tx/decision" | "tx/read" | "tx/match" | "tx/history" | "tx/index" | "tx/cut" | "tx/move"),
         _ => false,
     }
 }
@@ -333,8 +334,10 @@ pub(crate) fn access_entry(headers: &HeaderMap, login: &str, auth: &str, outcome
 
 /// Security headers on every response.
 pub async fn security_headers(State(engine): State<Arc<HexDBEngine>>, request: Request, next: Next) -> Response {
+    let callback = request.method() == Method::GET && request.uri().path() == hexdb_core::mcp_client::oauth::CALLBACK;
     let ui = crate::routes::is_ui_path(request.uri().path()) || request.uri().path() == "/";
     let mut response = next.run(request).await;
+    let callback_page = callback && response.status() == StatusCode::OK;
     let headers = response.headers_mut();
     let set = |headers: &mut HeaderMap, name: &'static str, value: &'static str| {
         headers.insert(name, HeaderValue::from_static(value));
@@ -355,7 +358,10 @@ pub async fn security_headers(State(engine): State<Arc<HexDBEngine>>, request: R
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         );
     } else {
-        set(headers, "content-security-policy", "default-src 'none'; frame-ancestors 'none'");
+        // Only the OAuth callback supplies its own per-response script nonce.
+        if !callback_page || !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+            set(headers, "content-security-policy", "default-src 'none'; frame-ancestors 'none'");
+        }
         if !headers.contains_key(header::CACHE_CONTROL) {
             set(headers, "cache-control", "no-store");
         }
@@ -733,6 +739,7 @@ mod tests {
             (Method::POST, "/lattice/ai-usage"),
             (Method::POST, "/lattice/content"),
             (Method::POST, "/lattice/ai-tool"),
+            (Method::POST, "/lattice/mcp-read"),
             (Method::POST, "/lattice/retire"),
             (Method::POST, "/lattice/tx/prepare"),
             (Method::POST, "/lattice/tx/decision"),
