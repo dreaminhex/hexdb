@@ -1,0 +1,29 @@
+name: Documentation correction
+description: Flag an unclear instruction, broken link, or missing example.
+body:
+- type: markdown
+  attributes:
+    value: This report is public. Use synthetic examples and remove credentials, private URLs, and customer data.
+      For suspected vulnerabilities, follow [SECURITY.md](https://github.com/dreaminhex/hexdb/blob/main/SECURITY.md)
+      privately.
+- type: textarea
+  id: location
+  attributes:
+    label: Where did you find the problem?
+    description: Link the page or name the file and heading. Include the version if relevant.
+  validations:
+    required: true
+- type: textarea
+  id: problem
+  attributes:
+    label: What was confusing or incorrect?
+    description: Describe where you got stuck or how the example behaved.
+  validations:
+    required: true
+- type: textarea
+  id: suggestion
+  attributes:
+    label: Suggested change
+    description: Share corrected wording or a small working example if you have one.
+  validations:
+    required: false
