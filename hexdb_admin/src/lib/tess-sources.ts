@@ -15,7 +15,7 @@ export function pageContext(q: string, sources: McpChoice[], previous?: AnswerSo
   const last = previous?.filter((s) => s.kind === "external")
   if (last?.length === 1 && last[0].ok) {
     const item = last[0]
-    const id = item.operation === "confluence.page" ? item.resource : item.operation === "confluence.space" ? pageIds(item.links[0]?.url ?? "")[0] : null
+    const id = item.operation === "confluence.page" ? item.resource : item.operation === "confluence.space" && item.links.length === 1 ? pageIds(item.links[0]?.url ?? "")[0] : null
     const source = sources.find((s) => s.id === item.connection && s.provider === "atlassian")
     if (source && id && (source.resources?.includes("page:" + id) || source.operations?.includes("confluence.space"))) return { source, id }
   }
@@ -46,10 +46,50 @@ export function candidates(question: string, sources: McpChoice[]): McpChoice[] 
 }
 
 export function scopeSummary(source: McpChoice): string {
-  if (source.provider === "github") return "Latest release · dreaminhex/hexdb"
+  if (source.provider === "github") return source.resources?.length ? "Latest release · " + source.resources.join(", ") : "Latest GitHub release"
   if (source.provider !== "atlassian") return source.provider_name
   const list = source.resources ?? []
   const parts = list.slice(0, 6).map((r) => r.replace("board:", "Jira board ").replace("space:", "Confluence space ").replace("issue:", "").replace("page:", "page "))
   if (list.length > parts.length) parts.push(`+${list.length - parts.length} more`)
   return parts.join(" · ") || "Jira and Confluence"
+}
+
+export interface ReadChoice {
+  operation: string
+  resource: string
+  label: string
+  detail: string
+}
+
+const presets: Record<string, [string, string]> = {
+  "github.latest_release": ["Latest release", "GitHub"],
+  "stripe.invoice": ["Invoice status", "Stripe sandbox"],
+  "notion.page": ["Page", "Notion"],
+  "sentry.issue": ["Issue summary", "Sentry"],
+  "supabase.tables": ["Table names", "Supabase"],
+  "linear.issue": ["Issue status", "Linear"],
+}
+
+export function readChoices(c: McpChoice): ReadChoice[] {
+  const choices: ReadChoice[] = []
+  const allowed = new Set(c.operations)
+  if (allowed.has("learn.search")) {
+    choices.push({ operation: "learn.search", resource: "", label: "Search documentation", detail: "Microsoft Learn" })
+  }
+  for (const resource of c.resources ?? []) {
+    if (c.provider === "atlassian") {
+      const [kind, id] = resource.split(":")
+      const op = ({ board: "jira.board", issue: "jira.issue", space: "confluence.space", page: "confluence.page" } as Record<string, string>)[kind]
+      if (!op || !id || !allowed.has(op)) continue
+      const [label, detail] = kind === "board" ? ["Open issues", "Jira board " + id] : kind === "space" ? ["Published pages", "Confluence space " + id] : kind === "issue" ? [id, "Jira issue"] : ["Page " + id, "Confluence"]
+      choices.push({ operation: op, resource: id, label, detail })
+    } else {
+      for (const operation of allowed) {
+        if (!presets[operation]) continue
+        const [label, detail] = presets[operation]
+        choices.push({ operation, label, detail: detail + " · " + resource, resource })
+      }
+    }
+  }
+  return choices
 }

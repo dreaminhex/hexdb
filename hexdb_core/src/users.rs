@@ -914,7 +914,15 @@ pub async fn list_roles(engine: &HexDBEngine) -> Result<Vec<RoleView>> {
         return Ok(Vec::new());
     }
     let page = engine.list_documents(ROLES_TESSELLATION, None, usize::MAX).await?;
-    Ok(page.documents.iter().filter_map(parse_role).collect())
+    // Older lattices can have more than one seed document for a built-in.
+    // Grants and built-in permissions are keyed by role name, not document ID.
+    let mut builtins = std::collections::HashSet::new();
+    Ok(page
+        .documents
+        .iter()
+        .filter_map(parse_role)
+        .filter(|role| !role.builtin || builtins.insert(role.name.clone()))
+        .collect())
 }
 
 /// One role by name.
@@ -1263,6 +1271,20 @@ async fn migrate_legacy(engine: &HexDBEngine) -> Result<()> {
 #[cfg(test)]
 mod migration_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn duplicate_seed_documents_show_one_ai_role_with_builtin_permissions() {
+        let (engine, dir) = crate::engine::test_engine().await;
+        engine.create_tessellation(ROLES_TESSELLATION, "system").unwrap();
+        let ai = role_json("ai", "Old seed", &[Action::Write], &BTreeMap::new());
+        engine.insert_documents(ROLES_TESSELLATION, vec![ai.clone(), ai], None, None).await.unwrap();
+        let roles = list_roles(&engine).await.unwrap();
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].name, "ai");
+        assert_eq!(roles[0].permissions, vec![Action::Ai, Action::Chat]);
+        engine.shutdown().await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[tokio::test]
     async fn custom_roles_with_write_get_the_file_permissions_once() {

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react"
 import { IconArrowLeft, IconBooks, IconLayoutKanban, IconPlugConnected, IconShieldCheck, IconDotsVertical, IconPlus, IconTrash } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
+import { useAuth } from "@/lib/auth"
+import { SourceExplorer } from "@/components/source-explorer"
 import { McpSignIn } from "@/components/mcp-sign-in"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Badge } from "@/components/ui/badge"
@@ -71,14 +73,17 @@ function RolePicker({ value, onChange }: { value: string[]; onChange: (roles: st
         .map((r) => (
           <div key={r.name} className="flex items-start gap-3 text-sm">
             <label className="flex items-center gap-2 font-medium">
-            <Checkbox checked={value.includes(r.name)} onCheckedChange={(on) => onChange(on === true ? [...value, r.name] : value.filter((v) => v !== r.name))} />
-            {r.name}
+              <Checkbox checked={value.includes(r.name)} onCheckedChange={(on) => onChange(on === true ? [...value, r.name] : value.filter((v) => v !== r.name))} />
+              {r.name}
             </label>
-            <details className="text-muted-foreground text-xs leading-relaxed">
-              <summary className="cursor-pointer underline underline-offset-2">What does {r.name} allow?</summary>
-              <p className="mt-1">{r.description || "Custom role"}</p>
-              <p>Permissions · {r.permissions.join(", ") || "None"}</p>
-            </details>
+            <div className="text-muted-foreground text-xs leading-relaxed">
+              <p className="text-foreground">{r.permissions.includes("chat") ? (r.permissions.includes("ai") ? "Ask Tess and send direct AI prompts" : "Ask Tess") : "Needs a separate role with chat permission"}</p>
+              <details>
+                <summary className="cursor-pointer underline underline-offset-2">What does {r.name} allow?</summary>
+                <p className="mt-1">{r.description || "Custom role"}</p>
+                <p>Permissions · {r.permissions.join(", ") || "None"}</p>
+              </details>
+            </div>
           </div>
         ))}
     </div>
@@ -88,10 +93,12 @@ function RolePicker({ value, onChange }: { value: string[]; onChange: (roles: st
 /** Who may use a server: administrators, and the roles chosen here. */
 function WhoMayUse({ roles, onChange }: { roles: string[]; onChange: (roles: string[]) => void }) {
   const [some, setSome] = useState(roles.length > 0)
+  const { me } = useAuth()
   return (
     <div className="grid gap-1.5">
       <Label htmlFor="m-who"><IconShieldCheck className="size-4" /> Who can use this source?</Label>
-      <p className="text-muted-foreground text-xs leading-relaxed">Administrators manage access. People with any selected role can use these reads if they also have chat permission. Shared credentials apply to everyone you allow.</p>
+      <p className="text-muted-foreground text-xs leading-relaxed">Administrators always have access. Each selected role grants access to this source. A user also needs chat permission for Ask Tess. Shared credentials apply to everyone you allow.</p>
+      {me?.demo_mode && <p className="bg-muted rounded-md p-3 text-sm leading-relaxed">Demo mode restricts external reads in Ask Tess to administrators. Selecting roles here won’t give shared Playground accounts access to these reads.</p>}
       <Select
         value={some ? "some" : "admins"}
         onValueChange={(v) => {
@@ -829,6 +836,7 @@ function OperationsDialog({ server, onClose, onSaved }: { server: McpConnection;
 
 /** The Integrations page's MCP servers: what Tess is connected to, and setting one up. */
 export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: boolean }) {
+  const { me } = useAuth()
   const servers = usePoll(() => api.mcpConnections(), 0)
   const providers = usePoll(() => api.mcpProviders(), 0)
   const config = usePoll(async () => (isAdmin ? await api.config() : null), 0)
@@ -846,7 +854,7 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
     setTesting(s.id)
     try {
       const result = await api.testMcpConnection(s.id)
-      if (result.ok) toast.success(`${s.label} is working. It answered in ${result.elapsed_ms} ms.`)
+      if (result.ok) toast.success(`${s.label} connected in ${result.elapsed_ms} ms. Use Explore to check a live read.`)
       else toast.error(`${s.label} didn't work. ${result.recovery ?? ""} (${result.code})`)
       servers.refresh()
     } catch (e) {
@@ -918,9 +926,9 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
                   {items.map((r) => <Badge key={r} variant="outline" className="max-w-full px-2.5 py-1 font-normal break-all whitespace-normal">{itemName(r)}</Badge>)}
                 </div>
                 <div className="text-muted-foreground flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
-                  <span className="inline-flex items-center gap-1.5"><IconShieldCheck className="size-4" />{s.roles.length ? `Administrators and ${s.roles.join(", ")}` : "Administrators only"}</span>
+                  <span className="inline-flex items-center gap-1.5"><IconShieldCheck className="size-4" />{me?.demo_mode ? "Administrators only in demo mode" : s.roles.length ? `Administrators and ${s.roles.join(", ")}` : "Administrators only"}</span>
                   <span>{approved.size} approved {approved.size === 1 ? "read" : "reads"}</span>
-                  {s.last_test?.ok && <span>Test passed · {when(s.last_test.at)}</span>}
+                  {s.last_test?.ok && <span>Connected · {when(s.last_test.at)}</span>}
                 </div>
                 {advice && isAdmin && <p className="bg-muted/50 rounded-lg px-3 py-2.5 text-sm">{advice}</p>}
                 {s.last_test && !s.last_test.ok && (
@@ -930,6 +938,7 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2 border-t pt-4">
+                {canAct && on && s.enabled && approved.size > 0 && s.provider !== "custom" && <SourceExplorer only={s.id} />}
                 {isAdmin && <Button size="sm" variant={unfinished ? "outline" : "default"} disabled={!providers.data} onClick={() => setEditing(s)}>Manage access</Button>}
                 {!unfinished && isAdmin && <Button size="sm" variant="outline" onClick={() => setReviewing(s)}>Review reads</Button>}
                 {canAct && <Button size="sm" variant="outline" disabled={testing === s.id} onClick={() => void test(s)}>{testing === s.id ? "Testing…" : "Test connection"}</Button>}

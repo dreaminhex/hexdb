@@ -145,7 +145,7 @@ impl HexDBEngine {
             }
         };
         let provider_name = super::store::provider_name(&connection.provider).to_string();
-        let resources: Vec<String> = self
+        let mut resources: Vec<String> = self
             .mcp_operations_of(stored)
             .filter(|op| op.provider == "atlassian")
             .flat_map(|op| {
@@ -153,6 +153,9 @@ impl HexDBEngine {
                 atlassian::ids(op.tool, &connection.resources).into_iter().map(move |id| format!("{key}:{id}"))
             })
             .collect();
+        if !matches!(connection.provider.as_str(), "atlassian" | "custom" | "microsoft-learn") && self.mcp_operations_of(stored).next().is_some() {
+            resources.clone_from(&connection.resources);
+        }
         let links = resources
             .iter()
             .filter_map(|item| {
@@ -396,6 +399,19 @@ impl HexDBEngine {
                             } else {
                                 &projected.content
                             };
+                            if operation.id == "jira.board" || (operation.id == "confluence.space" && page.is_null()) {
+                                let (field, id, kind) = if operation.id == "jira.board" {
+                                    ("open_issues", "key", "issue")
+                                } else {
+                                    ("pages", "id", "page")
+                                };
+                                for row in projected.content[field].as_array().into_iter().flatten() {
+                                    let Some(title) = row[id].as_str() else { continue };
+                                    if let Some(url) = atlassian::item_url(site, &format!("{kind}:{title}")) {
+                                        projected.links.push(Link { title: title.into(), url });
+                                    }
+                                }
+                            }
                             let item = match operation.id {
                                 "confluence.page" | "confluence.space" => page["id"].as_str().map(|id| format!("page:{id}")),
                                 "jira.issue" => resource.as_ref().map(|id| format!("issue:{id}")),

@@ -411,6 +411,12 @@ struct ChatLimits {
     model: Option<String>,
 }
 
+impl ChatLimits {
+    fn public_limits(&self) -> Value {
+        json!({"per_reply":self.max_tokens, "user_daily":self.user_daily, "client_daily":self.client_daily})
+    }
+}
+
 fn limits(engine: &HexDBEngine) -> ChatLimits {
     let n = |key: &str, default: u64| engine.config_value(key).as_u64().unwrap_or(default);
     ChatLimits {
@@ -512,6 +518,9 @@ pub struct ChatInput {
     /// An external MCP connection this question may read through (see `GET /ai/chat`).
     #[serde(default)]
     pub mcp_connection_id: Option<String>,
+    /// Preview one approved operation without an AI completion.
+    #[serde(default)]
+    pub preview_operation: Option<String>,
 }
 
 /// `POST /ai/chat`: `{"question", "history"?: [{"role": "user"|"assistant", "content"}], "stream"?}`.
@@ -533,11 +542,52 @@ pub async fn chat(
         return Err(ApiError::forbidden("The AI chat is off. An administrator can turn it on (ai.chat.enabled)."));
     }
     let Json(input) = body?;
+    if let Some(operation) = &input.preview_operation {
+        return preview(&engine, &principal, &client, &input, operation).await;
+    }
     if input.stream {
         return Ok(stream_chat(engine, principal, client, input));
     }
     let reply = answer(&engine, &principal, &client, Question::from(&input), "ai.chat", Listeners::default()).await?;
     Ok(Json(answer_json(&reply)).into_response())
+}
+
+/// Preview one operation from the caller's current toolset. The client supplies
+/// a resource ID, never a provider tool name, endpoint or arbitrary arguments.
+async fn preview(engine: &HexDBEngine, principal: &Principal, client: &str, input: &ChatInput, operation: &str) -> ApiResult {
+    let invalid = || ApiError::invalid("Choose one approved read and resource.");
+    let connection = input.mcp_connection_id.as_deref().ok_or_else(invalid)?;
+    if input.stream || !input.history.is_empty() || input.question.trim().is_empty() || input.question.len() > 4096 {
+        return Err(invalid());
+    }
+    let set = engine.mcp_toolset(connection, principal).await?;
+    if set.choice.provider == "custom" {
+        return Err(invalid());
+    }
+    let (tool, _) = set.tools.iter().find(|(_, id)| id == operation).ok_or_else(invalid)?;
+    let field = tool.input_schema["required"][0].as_str().ok_or_else(invalid)?;
+    let resource = input.question.trim();
+    let search = operation == "learn.search";
+    if !search
+        && !tool.input_schema["properties"][field]["enum"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == resource))
+    {
+        return Err(invalid());
+    }
+    let limits = limits(engine);
+    if limits.max_tool_calls == 0 || (search && resource.chars().count() > limits.max_question_chars) {
+        return Err(invalid());
+    }
+    admit(&hexdb_core::auth::client_bucket(client), limits.per_minute)?;
+    // A space listing cannot trigger additional page content reads.
+    let read = McpRead {
+        operation: operation.to_owned(),
+        input: json!({(field):resource}),
+        question: if search { resource.into() } else { ".".into() },
+    };
+    let evidence = crate::oracle::external_read(engine, principal, connection, &set.choice.provider, &read).await;
+    Ok(Json(json!({"preview":evidence})).into_response())
 }
 
 fn answer_json(reply: &ChatAnswer) -> Value {
@@ -547,6 +597,7 @@ fn answer_json(reply: &ChatAnswer) -> Value {
         "model": reply.model,
         "tokens": { "input": reply.input_tokens, "output": reply.output_tokens },
         "left": { "user_today": reply.user_left, "client_today": reply.client_left },
+        "limits": reply.limits,
     });
     if let Some(sources) = &reply.sources {
         answer["complete"] = json!(sources.complete);
@@ -603,6 +654,7 @@ pub struct ChatAnswer {
     pub output_tokens: u64,
     pub user_left: Option<u64>,
     pub client_left: Option<u64>,
+    limits: Value,
     /// With an external connection: what was read.
     pub sources: Option<Sources>,
 }
@@ -671,7 +723,7 @@ fn access_answer(choices: &[McpChoice]) -> String {
     let mut lines = vec!["I can read data your roles allow on this lattice.".to_owned()];
     for source in choices {
         let mut description = match source.provider.as_str() {
-            "github" => "the latest release of dreaminhex/hexdb".to_owned(),
+            "github" => format!("the latest release of {}", source.resources.join(", ")),
             "atlassian" => source
                 .resources
                 .iter()
@@ -738,6 +790,71 @@ fn page_reply(read: &McpEvidence, question: &str) -> Option<(String, bool)> {
         answer.push_str(&format!("\n\n**Excerpt**\n\n{preview}{ellipsis}"));
     }
     Some((answer, true))
+}
+
+/// Only simple list/count requests can be answered from the board or space
+/// directly. Leave filters, comparisons and requests for analysis to the model.
+fn listing_question(question: &str, call: &ToolCall) -> bool {
+    let (kind, resource) = if let Some(id) = call.input["board"].as_str() {
+        ("board", id)
+    } else if let Some(id) = call.input["space"].as_str() {
+        ("space", id)
+    } else {
+        return false;
+    };
+    let lower = question.to_ascii_lowercase();
+    let words: Vec<_> = lower
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has = |word: &str| words.contains(&word);
+    let board = kind == "board" && (has("issues") || has("tickets") || has("backlog"));
+    let space = kind == "space" && has("pages");
+    const LIST_WORDS: &str = "what s are is on in show me us list the our all of please can you do we have how many count open current jira issues tickets board backlog confluence pages space";
+    (board || space)
+        && words.iter().enumerate().all(|(i, word)| {
+            LIST_WORDS.split_ascii_whitespace().any(|w| w == *word) || (i > 0 && words[i - 1] == kind && word.eq_ignore_ascii_case(resource))
+        })
+}
+
+fn listing_reply(read: &McpEvidence, question: &str) -> Option<(String, bool)> {
+    let (source, field, noun) = match read.operation.as_str() {
+        "jira.board" => ("Jira board", "open_issues", "open issue"),
+        "confluence.space" => ("Confluence space", "pages", "published page"),
+        _ => return None,
+    };
+    let content = read.content.as_ref()?;
+    let rows = content[field].as_array()?;
+    let more = content["may_have_more"] == true;
+    let count = rows.len();
+    let mut lines = vec![format!(
+        "**{source} {}** · {}{count} {noun}{}",
+        read.resource.as_deref()?,
+        if more { "at least " } else { "" },
+        if count == 1 { "" } else { "s" }
+    )];
+    if !question.to_ascii_lowercase().split_whitespace().any(|word| matches!(word, "many" | "count")) {
+        for row in rows {
+            let (label, id, detail) = if field == "open_issues" {
+                (
+                    "Jira issue",
+                    row["key"].as_str()?,
+                    format!("{} · {}", row["summary"].as_str()?, row["status"].as_str()?),
+                )
+            } else {
+                ("Confluence page", row["id"].as_str()?, row["title"].as_str()?.to_owned())
+            };
+            let item = match read.links.iter().find(|l| l.title == id) {
+                Some(link) => format!("[{label} {id}]({})", link.url),
+                None => format!("**{id}**"),
+            };
+            lines.push(format!("- {item} · {detail}"));
+        }
+    }
+    if more {
+        lines.push(format!("\nThis is the first page of results. {source} may contain more."));
+    }
+    Some((lines.join("\n"), !more))
 }
 
 fn direct_page_question(text: &str) -> bool {
@@ -912,7 +1029,7 @@ pub async fn answer(
     }
     let (mut input_tokens, mut output_tokens, mut calls_made, mut external_calls) = (0u64, 0u64, 0u64, 0u64);
     let mut out_of_room = false;
-    let mut page_fallback = None;
+    let mut direct_answer = None;
     let mut steps: Vec<Value> = Vec::new();
     let mut model = limits.model.clone().unwrap_or_default();
     let answer = loop {
@@ -930,6 +1047,7 @@ pub async fn answer(
             }
         };
         let planned_by_model = planned.is_empty();
+        let direct_list = planned.len() == 1 && listing_question(question, &planned[0]);
         let direct_page = planned.len() == 1 && direct_page_question(question);
         // Out of lookups, or past half the question's allowance: the model must
         // answer with what it has. Each step resends the conversation, so the
@@ -941,8 +1059,8 @@ pub async fn answer(
         let estimate = estimate_tokens(&instructions, &turns, &offered, limits.max_tokens);
         let (user_left, client_left) = tokens_left(&principal.login, &client, &limits)?;
         let room = [Some(limits.max_per_question.saturating_sub(input_tokens + output_tokens)), user_left, client_left].into_iter().flatten().min().unwrap_or(u64::MAX);
-        if estimate > room && !direct_page {
-            if let Some((answer, _)) = page_fallback {
+        if estimate > room && !direct_page && !direct_list {
+            if let Some((answer, _)) = direct_answer {
                 out_of_room = true;
                 break answer;
             }
@@ -988,7 +1106,7 @@ No more lookups are available for this question. Answer now from what the lookup
             if reply.truncated {
                 out_of_room = true;
                 let partial = if reply.text.trim().is_empty() {
-                    page_fallback.map(|(answer, _)| answer).unwrap_or_default()
+                    direct_answer.map(|(answer, _)| answer).unwrap_or_default()
                 } else {
                     reply.text
                 };
@@ -1054,7 +1172,7 @@ No more lookups are available for this question. Answer now from what the lookup
                             }
                         };
                         if calls.len() == 1 && !planned_by_model && matches!(operation, "confluence.page" | "confluence.space") {
-                            page_fallback = page_reply(&read, question);
+                            direct_answer = page_reply(&read, question);
                             if operation == "confluence.page" && read.content.is_none() {
                                 if let Some(id) = input["page"].as_str() {
                                     let item = format!("page:{id}");
@@ -1064,7 +1182,7 @@ No more lookups are available for this question. Answer now from what the lookup
                                             url: url.clone(),
                                         });
                                     }
-                                    page_fallback = Some((
+                                    direct_answer = Some((
                                         format!(
                                             "I couldn't read Confluence page {id}. {}",
                                             read.message.as_deref().unwrap_or("Check the connection in Integrations.")
@@ -1073,6 +1191,13 @@ No more lookups are available for this question. Answer now from what the lookup
                                     ));
                                 }
                             }
+                        }
+                        if direct_list && matches!(operation, "jira.board" | "confluence.space") {
+                            direct_answer = listing_reply(&read, question).or_else(|| {
+                                read.message
+                                    .as_ref()
+                                    .map(|message| (format!("I couldn’t read the approved list. {message}"), false))
+                            });
                         }
                         let result = match &read.content {
                             Some(content) => Ok(finish(json!({ "source": chosen.choice.provider_name, "results": content.get("results").unwrap_or(content) }), cap)),
@@ -1109,8 +1234,8 @@ No more lookups are available for this question. Answer now from what the lookup
             };
             results.push(ToolResult { id: id.clone(), content, is_error });
         }
-        if direct_page {
-            if let Some((answer, complete)) = page_fallback.take() {
+        if direct_page || direct_list {
+            if let Some((answer, complete)) = direct_answer.take() {
                 out_of_room = !complete;
                 break answer;
             }
@@ -1138,7 +1263,17 @@ No more lookups are available for this question. Answer now from what the lookup
                 .details(details),
         )
         .await;
-    Ok(ChatAnswer { answer, steps, model, input_tokens, output_tokens, user_left, client_left, sources })
+    Ok(ChatAnswer {
+        answer,
+        steps,
+        model,
+        input_tokens,
+        output_tokens,
+        user_left,
+        client_left,
+        limits: limits.public_limits(),
+        sources,
+    })
 }
 
 fn capped_answer(partial: &str, limit: u64, demo: bool) -> String {
@@ -1172,6 +1307,7 @@ pub async fn chat_status(axum::extract::State(engine): Engine, Auth(principal): 
     let mut map = Map::new();
     map.insert("enabled".into(), json!(enabled));
     map.insert("max_question_chars".into(), json!(limits.max_question_chars));
+    map.insert("limits".into(), limits.public_limits());
     map.insert("left".into(), json!({ "user_today": user_left, "client_today": client_left }));
     // Shown only while there's something to choose, so a lattice without connections answers as before.
     let connections = if enabled { engine.mcp_choices(&principal).await? } else { Vec::new() };

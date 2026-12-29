@@ -91,10 +91,11 @@ ROUTES = [
         "requestBody": body({"type": "object", "additionalProperties": False, "properties": {
             "question": {"type": "string"}, "stream": {"type": "boolean", "default": False},
             "mcp_connection_id": {"type": "string", "description": "One of the caller's connections from GET /ai/chat"},
+            "preview_operation": {"type": "string", "description": "Preview one authorized preset read without a model call. Supply the approved resource identifier or Learn search terms as question. Omit history and stream."},
             "history": {"type": "array", "items": {"type": "object", "properties": {"role": {"type": "string", "enum": ["user", "assistant"]}, "content": {"type": "string"}}}},
         }, "required": ["question"]}),
         "responses": {"200": {"description": "Answer with optional sources and completeness when a connection was selected", "content": {
-            "application/json": {"schema": {"type": "object", "properties": {"answer": {"type": "string"}, "complete": {"type": "boolean"}, "sources": {"type": "array", "items": OBJ}}}},
+            "application/json": {"schema": {"type": "object", "properties": {"answer": {"type": "string"}, "complete": {"type": "boolean"}, "sources": {"type": "array", "items": OBJ}, "limits": OBJ, "preview": OBJ}}},
             "text/event-stream": {"schema": {"type": "string"}}
         }}, "429": {"description": "Chat limit reached"}, "502": {"description": "AI provider error"}},
     }),
@@ -317,7 +318,7 @@ def build():
         "openapi": "3.1.0",
         "info": {
             "title": "HexDB REST API",
-            "version": "3.3.3",
+            "version": "3.3.4",
             "description": "HexDB's REST API. Authenticate with `Authorization: Bearer <API key or session token>` or the `hexdb_session` cookie (admin UI). Errors are `{\"error\": {\"code\", \"message\"}}`. See MANUAL.md for filters, aggregations, permissions and everything else.",
         },
         "servers": [{"url": "http://127.0.0.1:7700"}],
