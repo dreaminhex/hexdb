@@ -2115,7 +2115,7 @@ admin UI. It has five tabs:
   the last run, the last error with what to do, and rejected contacts. Preview
   the first contacts, run the job now, or start a reconciliation.
   Administrators create and delete jobs.
-- *MCP servers.* Test or disable a connection to an external MCP server (see
+- *Tess sources.* Test or disable a connection to an external MCP server (see
   [External MCP servers](#external-mcp-servers)). Administrators add, edit,
   enable and delete them, limit what they may read, store the shared credential
   (write-only) and approve each read.
@@ -2409,23 +2409,32 @@ connection, stores a credential for it, tests it and approves what it may read.
 Nothing is sent anywhere until `integrations.mcp.enabled` is on, and a
 connection starts disabled.
 
-To set one up in the admin UI, under Integrations, MCP servers:
+Open **Integrations → Tess sources** to set up a source.
 
-1. *Connect*, and choose the provider.
-2. Paste what it asks for. GitHub: a personal access token. Atlassian: your
-   site, a service account's client ID and secret, and links to the Jira issues
-   and Confluence pages Tess may read. Microsoft Learn: nothing. Give the
-   credential read-only access at the provider.
+1. Select *Add source* and choose a provider. HexDB supplies preset endpoints.
+2. Use a read-only personal access token for GitHub. For Atlassian, enter your
+   site and service account credentials. Paste links to boards and space homepages
+   or enter board numbers and space keys. You can also grant individual issue
+   keys and page IDs. Microsoft Learn requires no credential.
 3. *Connect* saves it, turns `integrations.mcp.enabled` on if it was off, and
    tests it, calling none of the server's tools. If that fails, correct what you
    pasted and connect again; *Cancel* removes it.
 4. *Allow and turn on* what Tess may read there. Nothing else the server offers
    is ever used.
 
-Only administrators can use it until you choose roles, under *More options* or
-later with *Edit*. The menu beside a server tests it, changes what it may read,
-replaces its credential or deletes it. With OAuth you paste a registered
-application's client ID, and then sign in (below).
+Only administrators can use it until you choose roles. Expand a role for its
+permissions. People also need chat permission to use Ask Tess. Use *Manage
+access* to change roles or resources later. *Save and review reads* saves
+Atlassian access and opens the operation review. Check the reads and select
+*Save approved reads*. The menu beside a source replaces its credential or
+deletes it. With OAuth you enter a registered application's client ID and sign in.
+
+For open work, grant a Jira board and approve its board read. Tess can list
+up to 50 open issues across the board and backlog with their keys, summaries
+and statuses. The list covers the team. For Confluence, approve the space
+listing for up to 50 current page titles and IDs. Also approve page reads to
+read a page from that list by naming it or giving its ID. The page must still
+belong to the approved space. Existing single-item grants stay in effect.
 
 | Provider | Credential |
 |---|---|
@@ -2445,7 +2454,7 @@ more doesn't widen it, and an empty list allows none of these reads.
 |---|---|---|
 | `microsoft-learn` | None | Searches Microsoft's public documentation, using only words from the question |
 | `github` | `dreaminhex/hexdb`, the only one in 3.3 | The latest release |
-| `atlassian` | `site:example.atlassian.net`, then `jira:OPS-12` or `confluence:<page ID>` for each item. HexDB asks the site for its cloud ID and adds it (`cloud:<cloud ID>`). `confluence:<space ID>/<page ID>` also requires the page to stay in that space | An issue's summary and status; a page's text |
+| `atlassian` | `site:example.atlassian.net`, then `board:2`, `space:TEAM`, `space:123`, `jira:OPS-12` or `confluence:<page ID>`. HexDB adds the cloud ID (`cloud:<cloud ID>`). `confluence:<space ID>/<page ID>` also pins a page to that space | Open board issues, published space pages, individual issues and pages |
 | `stripe` | `sandbox:<invoice ID>` | A sandbox invoice's status and amount |
 | `notion` | A page ID | The page's title and text |
 | `sentry` | `organization/project/issue`, all in one project | An issue's status, title and event count |
@@ -2474,7 +2483,7 @@ always shared.
 *OAuth.* Register an application with the provider, using the callback address
 the admin UI shows, and paste its client ID (and secret, if it has one) when you
 connect. It reads nothing itself: each user signs in with their own
-account, under *MCP servers* or on the Ask Tess page, and reads only what that
+account, under *Tess sources* or on the Ask Tess page, and reads only what that
 account may see. Set `email.link_url` to the lattice's public `https` address
 first, and open the admin UI there. A sign-in lasts ten minutes and has to be
 started again after a failover. Replacing the application signs everyone out.
@@ -2491,9 +2500,11 @@ any of these, the read shows as *changed* and stops until an administrator
 approves it again. *Not offered* means this credential doesn't get the tool, and
 *doesn't fit* that the tool now needs something HexDB doesn't send.
 
-*With Tess.* When a user has a connection to choose, the Ask Tess page shows *Also read
-from*. It's set to nothing until they pick one, and one question can use one
-connection. What the provider returns goes to the lattice's AI provider, like
+*With Tess.* The Ask Tess page previews the source for the next question.
+*Auto* matches Jira, Confluence and GitHub questions to a single authorized
+source. When several match, choose one. *Lattice only* disables external
+lookups. Ask “What can you see?” for an access summary. A question can use
+one connection. What the provider returns goes to the lattice's AI provider, like
 the data Tess looks up here. The answer lists its sources, this lattice's and the
 provider's apart, with links and the time each was read. If something it needed
 couldn't be read, it says that it's incomplete and why.

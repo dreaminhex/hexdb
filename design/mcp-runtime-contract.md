@@ -14,6 +14,28 @@ Use `resources`, an array of distinct strings. An empty list grants no resource-
 
 GitHub uses the fixed read-only repository endpoint. An Atlassian connection needs one site hostname and one cloud ID. Jira keys and Confluence space/page pairs are independent allowlists. Each public Atlassian lookup returns only `{"status":"To Do"}` or `{"steps":["Check the confirmation queue depth","Verify the payment processor status"]}` in `content`. The website must require both successful reads before displaying a combined live result.
 
+## Private Atlassian reads in 3.3.2
+
+The Admin UI matches a question to one eligible source and previews the choice.
+The API still requires `mcp_connection_id` for external reads. Chat status lists
+usable operations and granted Atlassian identifiers for that principal. Shared
+demo visitors have no such choices. Only authenticated administrators using
+Tess may use private Atlassian grants on a demo lattice. The direct demo read
+route retains its exact two-resource checks even on a connection with more grants.
+
+| Resource | Operation and input | Provider request |
+|---|---|---|
+| `board:2` | `jira.board` with `{"board":"2"}` | `getJiraBoardIssueData` with fixed open-status filter, board and backlog, summary and status |
+| `space:TEAM` or `space:123` | `confluence.space` with `{"space":"TEAM"}` or `{"space":"123"}` | Resolve a key with `getConfluenceSpace` if needed, then `listConfluenceContent` for current pages |
+
+Each operation returns up to 50 items. A space read may include a uniquely
+named or numbered page in that listing if the administrator separately approved
+`confluence.page`. Check its returned space again. Recheck authority before
+and after each provider request. A fixed read may use Atlassian's `executeRead`
+envelope. Neither callers nor the model can select nested operation names,
+send JQL, or supply arbitrary inputs. Changes to the approved tool schema
+require review. All calls in one such operation share a deadline.
+
 ## Reviewing a read
 
 1. PUT a credential at `/{id}/credential`. For a shared service account use `kind=client_credentials`, `shared=true`, `client_id` and `client_secret`. GitHub accepts `kind=bearer` and `token`. Shared credentials require an administrator. Do not persist the form or send its contents to telemetry.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { atlassianResources, atlassianSite, itemLink, itemName, readItems } from "../src/lib/mcp-links.ts"
+import { accessText, atlassianResources, atlassianSite, itemLink, itemName, readItems } from "../src/lib/mcp-links.ts"
 
 test("an Atlassian site is understood however it's written", () => {
   for (const given of ["example.atlassian.net", "example.atlassian.com", "https://Example.atlassian.net/jira/your-work", "example", " example.atlassian.net/ "]) {
@@ -51,4 +51,15 @@ test("saving again keeps the cloud ID and a pinned space, and a new site drops t
   assert.deepEqual(atlassianResources("other.atlassian.net", ["confluence:22"], before), ["site:other.atlassian.net", "confluence:22"])
   assert.equal(itemName("confluence:1/22"), "page 22")
   assert.equal(itemName("sandbox:in_a"), "in_a")
+})
+
+test("board and space links include future work without expanding individual links", () => {
+  const board = "https://hexdb.atlassian.net/jira/software/projects/KAN/boards/2"
+  const space = "https://hexdb.atlassian.net/wiki/spaces/HexDB/overview"
+  const parse = (...fields) => readItems("atlassian", accessText(...fields))
+  assert.deepEqual(parse(board,space,"KAN-7 425985"), { site: "hexdb.atlassian.net", resources: ["board:2","space:HexDB","jira:KAN-7","confluence:425985"], problems: [] })
+  assert.deepEqual(parse("2 2","HexDB 294916","").resources, ["board:2","space:HexDB","space:294916"])
+  assert.equal(parse(board, space.replace("hexdb.","other."), "").problems.length, 1)
+  assert.equal(parse(board+"?selectedIssue=KAN-13", space.replace("overview","pages/123/Guide"), board).problems.length, 3)
+  assert.equal(parse("0 4294967296", "0", "").problems.length, 3)
 })

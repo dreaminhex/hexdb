@@ -1166,15 +1166,15 @@ export function IntegrationsPage() {
   }
   const error = connections.error ?? rules.error ?? jobs.error
   return (
-    <div className="grid gap-4">
+    <div className="mx-auto grid w-full max-w-7xl min-w-0 gap-5 p-4 sm:p-6 lg:p-8">
       {error && <p className="text-destructive text-sm">{errorMessage(error)}</p>}
-      <Tabs defaultValue="deliveries" className="min-w-0">
+      <Tabs defaultValue="mcp" className="min-w-0 gap-5">
         <TabsList className="max-w-full justify-start overflow-x-auto">
+          <TabsTrigger value="mcp">Tess sources</TabsTrigger>
           <TabsTrigger value="deliveries">Deliveries</TabsTrigger>
           <TabsTrigger value="connections">Connections</TabsTrigger>
           <TabsTrigger value="rules">Slack rules</TabsTrigger>
           <TabsTrigger value="imports">HubSpot imports</TabsTrigger>
-          <TabsTrigger value="mcp">MCP servers</TabsTrigger>
         </TabsList>
         <TabsContent value="deliveries">
           <DeliveriesCard canAct={canAct} isAdmin={isAdmin} />

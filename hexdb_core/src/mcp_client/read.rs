@@ -7,7 +7,8 @@
 // while it waits on the provider. The audit trail records who read through which
 // connection and how it went, never the arguments or the answer.
 
-use super::operations::{self, fingerprint, Link, Operation, Projected};
+use super::atlassian;
+use super::operations::{self, Link, Operation, Projected};
 use super::store::{document, invalid, recovery, AuthKind, GrantState, StoredConnection, ENABLED, SHARED};
 use super::{Connection, Failure, Limits, Listing};
 use crate::ai::AiTool;
@@ -82,6 +83,9 @@ pub struct McpChoice {
     pub label: String,
     pub provider: String,
     pub provider_name: String,
+    /// Only approved, usable operations. Do not expose endpoints, credentials or custom policy values.
+    pub operations: Vec<String>,
+    pub resources: Vec<String>,
     /// Whether the user needs a delegated sign-in depends on the connection, even for one provider.
     pub auth: AuthKind,
     /// `ready`, `credential_needed` or `reconnect_needed`.
@@ -143,6 +147,15 @@ impl HexDBEngine {
             label: connection.label.clone(),
             provider: connection.provider.clone(),
             provider_name,
+            operations: self.mcp_operations_of(stored).map(|op| op.id.to_owned()).collect(),
+            resources: self
+                .mcp_operations_of(stored)
+                .filter(|op| op.provider == "atlassian")
+                .flat_map(|op| {
+                    let key = atlassian::parameter(op.tool);
+                    atlassian::ids(op.tool, &connection.resources).into_iter().map(move |id| format!("{key}:{id}"))
+                })
+                .collect(),
             auth: connection.auth,
             state,
         })
@@ -242,7 +255,10 @@ impl HexDBEngine {
         let mut credential_version = None;
         let mut stamp = None;
         let evidence = 'read: {
-            if self.config.security.demo_mode && !demo_read(&connection.provider, &connection.resources, read) {
+            // Only authenticated admin chat uses private Atlassian grants on the
+            // Playground. Direct demo reads still require the exact public tuple.
+            let admin_chat = action == "ai.chat.mcp_read" && actor.is_admin() && connection.provider == "atlassian";
+            if self.config.security.demo_mode && !admin_chat && !demo_read(&connection.provider, &connection.resources, read) {
                 break 'read failed("mcp_argument_refused", "The public demonstration allows only its predefined reads.");
             }
             let (Some(operation), Some(approval)) = (approval.and_then(|a| a.resolve(&connection.provider)), approval) else {
@@ -256,6 +272,18 @@ impl HexDBEngine {
                 Err(message) => break 'read failed("mcp_argument_refused", &message),
             };
             let resource = prepared.resource.clone();
+            if action == "ai.chat.mcp_read"
+                && matches!(operation.id, "jira.issue" | "confluence.page")
+                && !read
+                    .question
+                    .split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_'))
+                    .any(|token| resource.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(token)))
+            {
+                break 'read failed(
+                    "mcp_argument_refused",
+                    "Use the exact issue key or page ID in the question, or an approved board or space.",
+                );
+            }
             let _slot = match self.mcp_outbound.enter(&connection.provider) {
                 Ok(slot) => slot,
                 Err(failure) => break 'read failed(failure.code(), recovery(&failure)),
@@ -297,20 +325,58 @@ impl HexDBEngine {
                     let mut session = Connection::open(&target, limits).await?;
                     let outcome = async {
                         let listing = session.tools().await?;
-                        let tool = listing.tools.iter().find(|t| t.name == operation.tool).ok_or(Refusal::Changed)?;
-                        if fingerprint(tool) != approval.fingerprint || !operation.fits(tool) {
+                        let tool = operation.find(&listing.tools).ok_or(Refusal::Changed)?;
+                        if operation.print(tool, &listing.tools) != approval.fingerprint || !operation.fits(tool) {
                             return Err(Refusal::Changed);
                         }
-                        let arguments = operation.arguments(tool, &prepared, &connection.resources).ok_or(Refusal::Changed)?;
-                        // Re-check the final wire arguments after provider-specific mapping.
-                        let serialized = serde_json::to_string(&arguments).map_err(|_| Failure::Denied)?;
-                        if !operations::safe_arguments(&serialized) {
-                            return Err(Failure::Denied.into());
+                        let mut resources = connection.resources.clone();
+                        let mut request = prepared;
+                        if operation.id == "confluence.space" {
+                            let key = request.resource.as_deref().ok_or(Failure::Denied)?;
+                            if !key.bytes().all(|b| b.is_ascii_digit()) {
+                                let (_, cloud) = atlassian::scope(&resources).ok_or(Failure::Denied)?;
+                                let lookup = atlassian::select(atlassian::RESOLVE, &listing.tools).ok_or(Refusal::Changed)?;
+                                let args = atlassian::wire_arguments(atlassian::RESOLVE, lookup, cloud, key).ok_or(Refusal::Changed)?;
+                                check_wire(&args)?;
+                                authorized().await?;
+                                let reply = session.call(&lookup.name, args).await?;
+                                authorized().await?;
+                                let value = parse_reply(&reply).ok_or(Failure::InvalidResponse)?;
+                                let id = atlassian::resolve_key(key, &resources, &value).ok_or(Failure::InvalidResponse)?;
+                                resources.push(format!("space:{id}"));
+                                request.resource = Some(id);
+                            }
                         }
+                        let arguments = operation.arguments(tool, &request, &resources).ok_or(Refusal::Changed)?;
+                        // Re-check the final wire arguments after provider-specific mapping.
+                        check_wire(&arguments)?;
                         authorized().await?;
-                        let reply = session.call(operation.tool, arguments).await?;
+                        let reply = session.call(&tool.name, arguments).await?;
                         authorized().await?;
-                        let projected = operation.project(&reply, &prepared, &connection.resources).ok_or(Failure::InvalidResponse)?;
+                        let mut projected = operation.project(&reply, &request, &resources).ok_or(Failure::InvalidResponse)?;
+                        if operation.id == "confluence.space" {
+                            // Page text needs its own approval. Only a unique match in this
+                            // space can trigger a read, and its space is checked again on return.
+                            if let (Some(page), Some(id)) = (
+                                connection.operations.iter().find(|a| a.id == "confluence.page"),
+                                atlassian::named_page(&projected.content, &read.question),
+                            ) {
+                                let op = page.resolve("atlassian").ok_or(Failure::Denied)?;
+                                let reader = op.find(&listing.tools).ok_or(Refusal::Changed)?;
+                                if op.print(reader, &listing.tools) != page.fingerprint || !op.fits(reader) {
+                                    return Err(Refusal::Changed);
+                                }
+                                resources.retain(|s| !s.starts_with("confluence:"));
+                                resources.push(format!("confluence:{}/{id}", request.resource.as_deref().ok_or(Failure::Denied)?));
+                                let page = op.prepare(&json!({"page":id}), "", &resources).map_err(|_| Failure::Denied)?;
+                                let args = op.arguments(reader, &page, &resources).ok_or(Refusal::Changed)?;
+                                check_wire(&args)?;
+                                authorized().await?;
+                                let detail = session.call(&reader.name, args).await?;
+                                authorized().await?;
+                                projected.content["page"] = op.project(&detail, &page, &resources).ok_or(Failure::InvalidResponse)?.content;
+                            }
+                        }
                         if projected.content.to_string().len() > 32 * 1024 {
                             return Err(Failure::TooLarge.into());
                         }
@@ -400,8 +466,8 @@ impl HexDBEngine {
         let found: Vec<Value> = known
             .iter()
             .map(|operation| {
-                let tool = listing.tools.iter().find(|t| t.name == operation.tool);
-                let print = tool.map(fingerprint);
+                let tool = operation.find(&listing.tools);
+                let print = tool.map(|t| operation.print(t, &listing.tools));
                 let approved = connection.operations.iter().find(|a| a.id == operation.id);
                 let state = match (tool, approved) {
                     (None, _) => "missing",
@@ -416,7 +482,11 @@ impl HexDBEngine {
                 })
             })
             .collect();
-        let others = listing.tools.iter().filter(|t| !known.iter().any(|o| o.tool == t.name)).count();
+        let others = listing
+            .tools
+            .iter()
+            .filter(|t| !known.iter().any(|o| o.find(&listing.tools).is_some_and(|tool| tool.name == t.name)))
+            .count();
         self.audit(
             &actor.login,
             "integration.mcp.discover",
@@ -500,6 +570,15 @@ impl HexDBEngine {
     }
 }
 
+fn check_wire(args: &serde_json::Map<String, Value>) -> Result<(), Failure> {
+    let serialized = serde_json::to_string(args).map_err(|_| Failure::Denied)?;
+    operations::safe_arguments(&serialized).then_some(()).ok_or(Failure::Denied)
+}
+
+fn parse_reply(reply: &super::Reply) -> Option<Value> {
+    reply.structured.clone().or_else(|| serde_json::from_str(reply.text.first()?).ok())
+}
+
 /// The hosted site supplies these exact arguments server-side. Apply the same
 /// boundary on the lattice even if a caller bypasses the public handler.
 fn demo_read(provider: &str, resources: &[String], read: &McpRead) -> bool {
@@ -570,7 +649,7 @@ pub(super) fn check_resources(provider: &str, resources: &[String]) -> Result<()
         .any(|(i, r)| resources[..i].iter().any(|other| other.eq_ignore_ascii_case(r)));
     if provider == "atlassian" && !resources.is_empty() && super::atlassian::scope(resources).is_none() {
         bail!(invalid(
-            "Give one Atlassian site (site:example.atlassian.net), then each issue (jira:OPS-12) and page (confluence:<page ID>) it may read."
+            "Give one Atlassian site (site:example.atlassian.net), then a board (board:2), space (space:TEAM), issue (jira:OPS-12) or page (confluence:123)."
         ));
     }
     if !resources.is_empty() && super::presets::endpoint(provider, "", resources).is_none() {

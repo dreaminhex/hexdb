@@ -94,6 +94,14 @@ pub const OPERATIONS: &[Operation<'static>] = &[
         description: "Read the status of a Linear issue.", sends: &["id"], kind: Kind::Scoped,
     },
     Operation {
+        id: "jira.board", provider: "atlassian", tool: atlassian::BOARD, title: "List open issues on approved Jira boards and their backlogs",
+        description: "List up to 50 open Jira issues per approved board, including its backlog, with keys, summaries and status. Use for open work. This is the whole board, not a personal assignment filter.", sends: &[], kind: Kind::Atlassian,
+    },
+    Operation {
+        id: "confluence.space", provider: "atlassian", tool: atlassian::SPACE, title: "List published pages in approved Confluence spaces",
+        description: "List up to 50 current page titles and IDs per approved Confluence space. When page reads are also approved, a page named in the question may include its text.", sends: &[], kind: Kind::Atlassian,
+    },
+    Operation {
         id: "jira.issue", provider: "atlassian", tool: atlassian::ISSUE, title: "Read an approved Jira issue",
         description: "Read a Jira issue status by its approved key.", sends: &[], kind: Kind::Atlassian,
     },
@@ -256,7 +264,7 @@ impl<'a> Operation<'a> {
                 (json!({(key): {"type":"string","enum":resources}}), json!([key]))
             }
             Kind::Atlassian => {
-                let key = if self.tool == atlassian::ISSUE { "issue" } else { "page" };
+                let key = atlassian::parameter(self.tool);
                 (json!({(key): {"type":"string","enum":atlassian::ids(self.tool,resources)}}), json!([key]))
             }
             Kind::LearnSearch => (
@@ -274,8 +282,7 @@ impl<'a> Operation<'a> {
         let name = match self.kind {
             Kind::Custom(policy) => return policy.prepare(input),
             Kind::Scoped => presets::input_name(self.provider),
-            Kind::Atlassian if self.tool == atlassian::ISSUE => "issue",
-            Kind::Atlassian => "page",
+            Kind::Atlassian => atlassian::parameter(self.tool),
             Kind::LearnSearch => "query",
             Kind::GithubLatestRelease => "repository",
         };
@@ -312,13 +319,32 @@ impl<'a> Operation<'a> {
         Ok(Prepared { arguments, resource })
     }
 
+    pub(super) fn find<'t>(&self, tools: &'t [Tool]) -> Option<&'t Tool> {
+        if self.kind == Kind::Atlassian {
+            return atlassian::select(self.tool, tools);
+        }
+        tools.iter().find(|t| t.name == self.tool)
+    }
+
+    /// Space keys can require a second schema. Bind that schema to the approval too.
+    pub(super) fn print(&self, tool: &Tool, tools: &[Tool]) -> String {
+        let print = fingerprint(tool);
+        if self.kind == Kind::Atlassian && self.tool == atlassian::SPACE {
+            if let Some(lookup) = atlassian::select(atlassian::RESOLVE, tools) {
+                let pair = format!("{print}:{}", fingerprint(lookup));
+                return blake3::hash(pair.as_bytes()).to_hex()[..32].to_string();
+            }
+        }
+        print
+    }
+
     /// Whether the tool takes what HexDB sends, and needs nothing more.
     pub fn fits(&self, tool: &Tool) -> bool {
         if let Kind::Custom(policy) = self.kind {
             return policy.fits(tool);
         }
         if self.kind == Kind::Atlassian {
-            return atlassian::wire_arguments(tool, "", "").is_some();
+            return atlassian::wire_arguments(self.tool, tool, "", "1").is_some();
         }
         presets::fits(tool, self.sends)
     }
@@ -326,7 +352,7 @@ impl<'a> Operation<'a> {
     pub(super) fn arguments(&self, tool: &Tool, prepared: &Prepared, resources: &[String]) -> Option<Map<String, Value>> {
         if self.kind == Kind::Atlassian {
             let (_, cloud) = atlassian::scope(resources)?;
-            return atlassian::wire_arguments(tool, cloud, prepared.resource.as_deref()?);
+            return atlassian::wire_arguments(self.tool, tool, cloud, prepared.resource.as_deref()?);
         }
         Some(prepared.arguments.clone())
     }
