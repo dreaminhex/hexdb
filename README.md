@@ -43,17 +43,17 @@ The [technical manual](MANUAL.md) covers every feature in depth, including how t
 
 ### Size
 
-What version 3.2.6 downloads and installs, from its published packages. Installed is the server (storage engine, REST, GraphQL, gRPC, SQL and replication), the CLI, the ODBC driver and the admin UI. An optimized Windows build of 3.3.0 has a 117.8 MB server, about 7 MB more, and a CLI of the same size.
+What version 3.3.0 downloads and installs, from its published packages. Installed is the server (storage engine, REST, GraphQL, gRPC, SQL and replication), the CLI, the ODBC driver and the admin UI.
 
 | Platform | Download | Installed | Server | CLI | ODBC | Admin UI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Windows x64 | 42.8 MB installer (53.5 MB zip) | 158.2 MB | 110.9 MB | 41.3 MB | 3.0 MB | 3.1 MB |
-| macOS, Apple silicon | 53.8 MB | 155.6 MB | 104.4 MB | 44.9 MB | 3.2 MB | 3.1 MB |
-| macOS, Intel | 57.7 MB | 167.6 MB | 112.4 MB | 48.8 MB | 3.4 MB | 3.1 MB |
-| Linux x64 | 36.7 MB Debian package (55.1 MB archive) | 143.5 MB | 96.1 MB | 41.2 MB | 3.1 MB | 3.1 MB |
-| Linux arm64, Raspberry Pi | 31.1 MB Debian package (49.8 MB archive) | 123.2 MB | 82.2 MB | 35.2 MB | 2.7 MB | 3.1 MB |
+| Windows x64 | 44.5 MB installer (55.1 MB zip) | 163.7 MB | 116.4 MB | 41.3 MB | 3.0 MB | 3.1 MB |
+| macOS, Apple silicon | 55.5 MB | 161.1 MB | 110.0 MB | 44.8 MB | 3.2 MB | 3.1 MB |
+| macOS, Intel | 59.6 MB | 174.1 MB | 118.7 MB | 48.9 MB | 3.4 MB | 3.1 MB |
+| Linux x64 | 38.1 MB Debian package (56.8 MB archive) | 148.0 MB | 100.4 MB | 41.4 MB | 3.1 MB | 3.1 MB |
+| Linux arm64, Raspberry Pi | 32.3 MB Debian package (51.5 MB archive) | 127.7 MB | 86.5 MB | 35.4 MB | 2.7 MB | 3.1 MB |
 
-In 2.6.0 the Windows server was 95.1 MB and the CLI 20.3 MB. The YARA-X malware scanner (with the wasmtime engine it compiles rules with) and the previews for RAW photos, PDF pages and SVG are built in rather than installed separately. The macOS installer (`hexdb-macos-universal.dmg`, 111.9 MB) holds both Mac builds. The full Docker image is larger than the server alone because it also carries Python and Node.js 26 LTS for script functions and plugins, Tesseract and a small ffmpeg; the `slim` image is the server only.
+In 2.6.0 the Windows server was 95.1 MB and the CLI 20.3 MB. The YARA-X malware scanner (with the wasmtime engine it compiles rules with) and the previews for RAW photos, PDF pages and SVG are built in rather than installed separately. The macOS installer (`hexdb-macos-universal.dmg`, 114.9 MB) holds both Mac builds. The full Docker image is larger than the server alone because it also carries Python and Node.js 26 LTS for script functions and plugins, Tesseract and a small ffmpeg; the `slim` image is the server only.
 
 ### Speed
 
