@@ -43,41 +43,41 @@ The [technical manual](MANUAL.md) covers every feature in depth, including how t
 
 ### Size
 
-What version 2.6.0 downloads and installs. Installed is the server (storage engine, REST, GraphQL, gRPC, SQL and replication), the CLI, the ODBC driver and the admin UI.
+What version 3.2.6 downloads and installs, from its published packages. Installed is the server (storage engine, REST, GraphQL, gRPC, SQL and replication), the CLI, the ODBC driver and the admin UI. An optimized Windows build of 3.3.0 has a 117.8 MB server, about 7 MB more, and a CLI of the same size.
 
 | Platform | Download | Installed | Server | CLI | ODBC | Admin UI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Windows x64 | 33.0 MB installer (41.4 MB zip) | 121.2 MB | 95.1 MB | 20.3 MB | 3.0 MB | 2.8 MB |
-| macOS, Apple silicon | 41.4 MB | 120.1 MB | 90.3 MB | 23.8 MB | 3.2 MB | 2.8 MB |
-| macOS, Intel | 44.3 MB | 128.5 MB | 98.3 MB | 24.0 MB | 3.4 MB | 2.8 MB |
-| Linux x64 | 28.6 MB Debian package (43.2 MB archive) | 112.1 MB | 85.0 MB | 21.2 MB | 3.1 MB | 2.8 MB |
-| Linux arm64, Raspberry Pi | 24.3 MB Debian package (39.0 MB archive) | 97.2 MB | 72.0 MB | 19.7 MB | 2.7 MB | 2.8 MB |
+| Windows x64 | 42.8 MB installer (53.5 MB zip) | 158.2 MB | 110.9 MB | 41.3 MB | 3.0 MB | 3.1 MB |
+| macOS, Apple silicon | 53.8 MB | 155.6 MB | 104.4 MB | 44.9 MB | 3.2 MB | 3.1 MB |
+| macOS, Intel | 57.7 MB | 167.6 MB | 112.4 MB | 48.8 MB | 3.4 MB | 3.1 MB |
+| Linux x64 | 36.7 MB Debian package (55.1 MB archive) | 143.5 MB | 96.1 MB | 41.2 MB | 3.1 MB | 3.1 MB |
+| Linux arm64, Raspberry Pi | 31.1 MB Debian package (49.8 MB archive) | 123.2 MB | 82.2 MB | 35.2 MB | 2.7 MB | 3.1 MB |
 
-The server and CLI are about twice their 2.2 size: since then they carry the YARA-X malware scanner (with the wasmtime engine it compiles rules with), and previews for RAW photos, PDF pages and SVG, all built in rather than installed separately. The macOS installer (`hexdb-macos-universal.dmg`, 85.9 MB) holds both Mac builds. The full Docker image in 3.1.5 is larger than the server alone because it also carries Python and Node.js 26 LTS for script functions and plugins, Tesseract and a small ffmpeg; the `slim` image is the server only.
+In 2.6.0 the Windows server was 95.1 MB and the CLI 20.3 MB. The YARA-X malware scanner (with the wasmtime engine it compiles rules with) and the previews for RAW photos, PDF pages and SVG are built in rather than installed separately. The macOS installer (`hexdb-macos-universal.dmg`, 111.9 MB) holds both Mac builds. The full Docker image is larger than the server alone because it also carries Python and Node.js 26 LTS for script functions and plugins, Tesseract and a small ffmpeg; the `slim` image is the server only.
 
 ### Speed
 
-Measured with HexDB 2.6.0 and `cargo run --release -p hexdb_bench` on one laptop (Intel Core i9-12900H, 20 threads, 64 GB, Samsung 980 PRO NVMe SSD): natively on Windows 11, and on Debian in Docker on the same machine. Server and client run on the same machine. Every write is in the write-ahead log and fsynced before it's acknowledged.
+Measured with HexDB 3.3.0 and `cargo run --release -p hexdb_bench` on one laptop (Intel Core i9-12900H, 20 threads, 64 GB, Samsung 980 PRO NVMe SSD): natively on Windows 11, and on Debian in Docker on the same machine. Server and client run on the same machine. Every write is in the write-ahead log and fsynced before it's acknowledged.
 
 | Area | Windows 11 | Debian (Docker) |
 | --- | --- | --- |
-| **Bulk writes** (1,000 per request) | 27,600 documents/s | 23,000 documents/s |
-| **Single write**, median | 2.3 ms; 1,900/s from 8 clients | 5.4 ms; 790/s from 8 clients |
-| **Read by ID**, median | 0.13 ms; 16,000/s from 8 clients | 0.21 ms; 11,000/s from 8 clients |
-| **Indexed lookup** in 100,000 documents, median | 0.77 ms | 0.90 ms |
-| **`SELECT COUNT(*)`**, median | 0.29 ms | 0.27 ms |
-| **`GROUP BY`** with `SUM` and `AVG` over 100,000 documents | 0.57 s | 0.49 s |
-| **AES-256-GCM**, one core | 1,110 MB/s encrypting, 1,520 MB/s decrypting | 1,980 MB/s encrypting, 2,180 MB/s decrypting |
-| **10 MB document**, structured JSON | written in 600 ms, read in 174 ms | written in 875 ms, read in 159 ms |
-| **10 MB document**, incompressible | written in 84 ms, read in 24 ms | written in 87 ms, read in 13 ms |
-| **Rebuild a lost vertex** (100,000 documents) | 0.35 s | 0.32 s |
-| **Restart after a crash** | 0.5 s with data in SSTables; 2.6 s replaying 100,000 unflushed writes | 0.26 s; 2.7 s |
-| **Failover**, discovery every second | new Overseer takes writes after 10 to 14 s | 3.0 s |
+| **Bulk writes** (1,000 per request) | 23,800 documents/s | 23,400 documents/s |
+| **Single write**, median | 2.9 ms; 1,750/s from 8 clients | 5.3 ms; 830/s from 8 clients |
+| **Read by ID**, median | 0.22 ms; 10,100/s from 8 clients | 0.20 ms; 10,800/s from 8 clients |
+| **Indexed lookup** in 100,000 documents, median | 0.81 ms | 0.93 ms |
+| **`SELECT COUNT(*)`**, median | 0.36 ms | 0.39 ms |
+| **`GROUP BY`** with `SUM` and `AVG` over 100,000 documents | 0.64 s | 0.52 s |
+| **AES-256-GCM**, one core | 1,030 MB/s encrypting, 1,510 MB/s decrypting | 1,900 MB/s encrypting, 2,200 MB/s decrypting |
+| **10 MB document**, structured JSON | written in 616 ms, read in 178 ms | written in 750 ms, read in 145 ms |
+| **10 MB document**, incompressible | written in 110 ms, read in 24 ms | written in 68 ms, read in 12 ms |
+| **Rebuild a lost vertex** (100,000 documents) | 0.35 s | 0.30 s |
+| **Restart after a crash** | 0.54 s with data in SSTables; 3.0 s replaying 100,000 unflushed writes | 0.08 s; 2.5 s |
+| **Failover**, discovery every second | new Overseer takes writes after 14 s | 2.9 s |
 | **Failover**, default 5 s discovery | 22 s | 16 s |
 
 Writes are slower in the Linux column because Docker on Windows keeps its data on WSL2's virtual disk, which adds to every fsync. Failover is slower on Windows because a probe to a stopped hex's port on Windows waits seconds to be refused, where Linux refuses at once; each discovery round waits for it, and a hex is counted lost only after three missed rounds and once no other hex still sees it (so one hex cut off alone can't split the lattice). The full reports, with how each number is taken, are in [bench/results](bench/results): [Windows](bench/results/windows-full.md) and [Debian](bench/results/debian-docker-full.md) (the [Ubuntu](bench/results/ubuntu-docker-full.md) report, from 2.1.2, measured within a few percent of Debian). Run the benchmark to measure your own hardware.
 
-**2.6.0 against 2.5.9.** `cargo run --release -p hexdb_bench -- compare <old hexdb_api> <new hexdb_api> [rounds]` runs two versions on one machine, alternating which goes first, through three scenarios: one hex loading and querying; three hexes with writes acknowledged by two replicas (`replication.min_acks = 2`), alone and while files download from the Overseer and through a sliced replica; and a queue drained with and without a dashboard polling its counts. It reports p50/p95/p99 latencies, throughput with its range across rounds, memory, and any failed request (which makes the comparison invalid). On the laptop above ([report](bench/results/compare-windows-2.5.9-2.6.0.md), 4 rounds, no failed requests), 2.6.0 matched 2.5.9 within the noise everywhere, except a file download's first byte through a sliced replica: 9.5 ms instead of 17.9 ms (median), now that the replica streams it. With synchronous acknowledgements, 8 clients wrote about 700 documents/s (11 ms median), unchanged while files downloaded at over 500 MB/s; the replica relaying them peaked at 128 MB.
+**3.3.0 against earlier versions.** `cargo run --release -p hexdb_bench -- compare <old hexdb_api> <new hexdb_api> [rounds]` runs two versions on one machine, alternating which goes first, through three scenarios: one hex loading and querying; three hexes with writes acknowledged by two replicas (`replication.min_acks = 2`), alone and while files download from the Overseer and through a sliced replica; and a queue drained with and without a dashboard polling its counts. It reports p50/p95/p99 latencies, throughput with its range across rounds, memory, and any failed request (which makes the comparison invalid). On the laptop above, no request failed in either comparison. Against 3.2.6 ([report](bench/results/compare-windows-3.2.6-3.3.0.md), 4 rounds), every throughput was within 3% and memory was unchanged; the median of a sorted page with a range rose from 9.0 to 9.9 ms. Against 2.6.0 ([report](bench/results/compare-windows-2.6.0-3.3.0.md), 3 rounds), queues acknowledged more than 8 times as many messages per second (1,970 instead of 229), bulk inserts were 6% slower and 8-client inserts 14% slower at the median, with the rounds' ranges overlapping. The figures published here for 2.6.0 were higher (16,000 reads/s from 8 clients), but 2.6.0 measured again next to 3.3.0 read 11,100/s and 3.3.0 10,900/s, so that difference is the laptop's condition on the day, not the version.
 
 Some results don't depend on the machine:
 
