@@ -243,6 +243,13 @@ impl State {
                 .to_string(),
             );
         }
+        // Which cloud an Atlassian site is.
+        if request.http_method == "GET" && request.path.contains("/tenant_info?site=") {
+            if request.path.ends_with("=missing.atlassian.net") {
+                return http(&mut out, "404 Not Found", "", "SECRETMARK");
+            }
+            return json_reply(&mut out, r#"{"cloudId":"f4e70953-9c71-44c4-a22f-44596c690863"}"#);
+        }
         if request.http_method != "POST" {
             return http(&mut out, "405 Method Not Allowed", "", "");
         }

@@ -348,6 +348,7 @@ pub async fn mcp_providers(State(_): Engine, Auth(principal): Auth) -> ApiResult
     let providers: Vec<_> = PROVIDERS.iter().map(|preset| {
         let mut manifest = json!(preset);
         manifest["version"] = json!(1);
+        manifest["only_resources"] = json!(hexdb_core::mcp_client::operations::only_resources(preset.id));
         manifest["allowed_hosts"] = json!([reqwest::Url::parse(preset.endpoint).ok().and_then(|u| u.host_str().map(str::to_owned))]);
         manifest["operations"] = json!(hexdb_core::mcp_client::operations::for_provider(preset.id)
             .map(|op| json!({"id":op.id, "title":op.title, "tool":op.tool})).collect::<Vec<_>>());

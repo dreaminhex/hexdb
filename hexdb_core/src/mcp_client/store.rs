@@ -567,12 +567,39 @@ impl HexDBEngine {
         Ok(grants.iter().map(StoredGrant::view).collect())
     }
 
+    /// Atlassian's calls need the site's cloud ID, which people don't know. Given only the
+    /// site, ask it. The site's name is the only thing sent.
+    async fn complete_resources(&self, provider: &str, resources: &mut Vec<String>) -> Result<()> {
+        let Some(site) = super::atlassian::site_without_cloud(resources).filter(|_| provider == "atlassian") else {
+            return Ok(());
+        };
+        if !self.mcp_enabled() {
+            bail!(EngineError::Forbidden(format!(
+                "HexDB asks the Atlassian site for its cloud ID, and external MCP connections are off. Turn them on first ({ENABLED})."
+            )));
+        }
+        let relay = self.config.integrations.mcp_relay.trim_end_matches('/');
+        let mocked = Url::parse(&format!("{relay}/atlassian/tenant_info?site={site}")).ok().filter(|url| self.mcp_local_mock(url));
+        let url = match mocked {
+            Some(url) => url,
+            None => super::atlassian::tenant_url(site).ok_or_else(|| invalid("The Atlassian site's address is unusable."))?,
+        };
+        match super::atlassian::look_up_cloud(&url, self.mcp_local_mock(&url), &Limits::default()).await {
+            Ok(Some(cloud)) => resources.push(format!("cloud:{cloud}")),
+            Ok(None) => bail!(invalid(format!("There's no Atlassian site at {site}. Check its address."))),
+            Err(failure) => bail!(invalid(format!("HexDB couldn't look up {site} ({}). {}", failure.code(), recovery(&failure)))),
+        }
+        Ok(())
+    }
+
     pub async fn create_mcp_connection(&self, new: NewMcpConnection, actor: &Principal) -> Result<McpConnection> {
         actor.require_admin()?;
         self.ensure_writable()?;
         check_id(&new.id)?;
         check_label(&new.label)?;
         check_roles(&new.roles)?;
+        let mut new = new;
+        self.complete_resources(&new.provider, &mut new.resources).await?;
         check_resources(&new.provider, &new.resources)?;
         let (endpoint, kinds) = match (provider(&new.provider), new.endpoint) {
             (Some(provider), None) => (provider.endpoint.to_string(), provider.auth),
@@ -650,6 +677,12 @@ impl HexDBEngine {
             actor.require_admin()?;
         }
         self.ensure_writable()?;
+        let mut change = change;
+        if let Some(resources) = change.resources.as_mut() {
+            // Before the lock: this may wait for the site.
+            let provider = self.stored_mcp_connection(id).await?.ok_or_else(not_found)?.connection.provider;
+            self.complete_resources(&provider, resources).await?;
+        }
         let _lock = self.integrations_lock.lock().await;
         let mut stored = self.stored_mcp_connection(id).await?.ok_or_else(not_found)?;
         let connection = &mut stored.connection;

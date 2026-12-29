@@ -2411,14 +2411,21 @@ connection starts disabled.
 
 To set one up in the admin UI, under Integrations, MCP servers:
 
-1. *Add* it: the provider, a label, the roles whose users may use it, and what
-   it may read (below).
-2. *Credential*: store the shared one. Give it read-only access at the provider.
-   With OAuth it's *Application* instead, and then *Sign in* (below).
-3. *Test*: signs in and counts the server's tools, calling none.
-4. *Reads*: HexDB shows what it can read there. Approve what you want used.
-   Nothing else the server offers is ever used.
-5. *Enable* it.
+1. *Connect*, and choose the provider.
+2. Paste what it asks for. GitHub: a personal access token. Atlassian: your
+   site, a service account's client ID and secret, and links to the Jira issues
+   and Confluence pages Tess may read. Microsoft Learn: nothing. Give the
+   credential read-only access at the provider.
+3. *Connect* saves it, turns `integrations.mcp.enabled` on if it was off, and
+   tests it, calling none of the server's tools. If that fails, correct what you
+   pasted and connect again; *Cancel* removes it.
+4. *Allow and turn on* what Tess may read there. Nothing else the server offers
+   is ever used.
+
+Only administrators can use it until you choose roles, under *More options* or
+later with *Edit*. The menu beside a server tests it, changes what it may read,
+replaces its credential or deletes it. With OAuth you paste a registered
+application's client ID, and then sign in (below).
 
 | Provider | Credential |
 |---|---|
@@ -2438,7 +2445,7 @@ more doesn't widen it, and an empty list allows none of these reads.
 |---|---|---|
 | `microsoft-learn` | None | Searches Microsoft's public documentation, using only words from the question |
 | `github` | `dreaminhex/hexdb`, the only one in 3.3 | The latest release |
-| `atlassian` | `site:example.atlassian.net` and `cloud:<cloud ID>`, one of each, then `jira:OPS-12` or `confluence:<space ID>/<page ID>` for each item | An issue's summary and status; a page's text |
+| `atlassian` | `site:example.atlassian.net`, then `jira:OPS-12` or `confluence:<page ID>` for each item. HexDB asks the site for its cloud ID and adds it (`cloud:<cloud ID>`). `confluence:<space ID>/<page ID>` also requires the page to stay in that space | An issue's summary and status; a page's text |
 | `stripe` | `sandbox:<invoice ID>` | A sandbox invoice's status and amount |
 | `notion` | A page ID | The page's title and text |
 | `sentry` | `organization/project/issue`, all in one project | An issue's status, title and event count |
@@ -2465,8 +2472,8 @@ A user's own credential is used before the shared one. A service account is
 always shared.
 
 *OAuth.* Register an application with the provider, using the callback address
-the admin UI shows, and store its client ID (and secret, if it has one) under
-*Application*. It reads nothing itself: each user signs in with their own
+the admin UI shows, and paste its client ID (and secret, if it has one) when you
+connect. It reads nothing itself: each user signs in with their own
 account, under *MCP servers* or on the Ask Tess page, and reads only what that
 account may see. Set `email.link_url` to the lattice's public `https` address
 first, and open the admin UI there. A sign-in lasts ten minutes and has to be
@@ -2513,10 +2520,18 @@ to connect and 10 in all, at most 1 MiB per answer. For servers on your own
 network, set `private_networks` under `[integrations]`; it also allows `http`,
 which sends the credential unencrypted.
 
-A failed test says why (`code`): `mcp_reauthorization_required` (enter the
+*How often.* A connection makes at most 30 calls a minute, and `calls_per_day` in
+all (500 unless you change it; the count starts again at midnight UTC). When a
+provider limits requests, HexDB sends it nothing for as long as it asks, up to an
+hour; reads meanwhile fail with `mcp_throttled`.
+
+A failed test or read says why (`code`): `mcp_reauthorization_required` (enter the
 credential again), `mcp_denied` (its scopes or access), `mcp_throttled`,
 `mcp_timeout`, `mcp_unavailable`, `mcp_destination_blocked`,
-`mcp_unsupported_version` or `mcp_invalid_response`.
+`mcp_unsupported_version` or `mcp_invalid_response`. A read can also give
+`mcp_operation_not_approved`, `mcp_tool_changed` (approve it again),
+`mcp_argument_refused` (it asked for something outside the connection's limits,
+or used search words that aren't in the question) or `mcp_limit_reached`.
 
 ## 19. Security
 
@@ -3545,6 +3560,8 @@ Limits, so a public deployment's users can't spend its owner's tokens:
 | `ai.chat.user_daily_tokens` | 100,000 | Per user per day (UTC); 0: no limit |
 | `ai.chat.client_daily_tokens` | 50,000 | Per client address per day; separates visitors who share a login |
 | `ai.chat.client_questions_per_minute` | 6 | Per client address; 429 with `Retry-After` |
+
+**With an external MCP server.** A question can also read through one [external MCP connection](#external-mcp-servers). `GET /ai/chat` lists the ones the caller may choose as `mcp_connections`, each with its `state` (`ready`, `credential_needed` or `reconnect_needed`); `POST /ai/chat` takes one as `mcp_connection_id`. The answer then also has `sources`, each lookup in the lattice or at the provider, with a provider's links and the time it was read, and `complete`, which is false when a lookup failed or there was no room for it. One question makes at most three external reads, within 10 seconds and 32 KB in all. Once it has made any, it can't look anything else up, so text that came back can't start another read.
 
 All of it is also bounded by `ai.monthly_token_budget`. Chat requests sent to a replica run on the Overseer (on the [Oracle](#the-oracle), when the lattice has one), which keeps the counters in memory (they restart with it; the monthly budget doesn't). When a limit is reached, the 429 says when it resets: the daily allowances at midnight UTC (with `Retry-After`), the monthly budget on the first of next month. A question stops offering lookups once half its allowance is spent, so the model always has room to answer with what it found.
 

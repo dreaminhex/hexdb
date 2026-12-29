@@ -129,6 +129,15 @@ pub fn for_provider(provider: &str) -> impl Iterator<Item = &'static Operation<'
     OPERATIONS.iter().filter(move |o| o.provider == provider)
 }
 
+/// What a provider's connections are limited to when there's only one choice.
+pub fn only_resources(provider: &str) -> &'static [&'static str] {
+    if provider == "github" {
+        &[GITHUB_REPOSITORY]
+    } else {
+        &[]
+    }
+}
+
 /// Whether `resource` is one this provider's connections may be limited to.
 pub fn valid_resource(provider: &str, resource: &str) -> bool {
     match provider {

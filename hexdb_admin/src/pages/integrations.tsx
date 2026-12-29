@@ -1168,8 +1168,8 @@ export function IntegrationsPage() {
   return (
     <div className="grid gap-4">
       {error && <p className="text-destructive text-sm">{errorMessage(error)}</p>}
-      <Tabs defaultValue="deliveries">
-        <TabsList>
+      <Tabs defaultValue="deliveries" className="min-w-0">
+        <TabsList className="max-w-full justify-start overflow-x-auto">
           <TabsTrigger value="deliveries">Deliveries</TabsTrigger>
           <TabsTrigger value="connections">Connections</TabsTrigger>
           <TabsTrigger value="rules">Slack rules</TabsTrigger>

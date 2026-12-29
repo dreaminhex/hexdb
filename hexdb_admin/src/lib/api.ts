@@ -1652,6 +1652,8 @@ export interface McpProvider {
   endpoint: string
   auth: McpAuth[]
   docs: string
+  /** All its connections may read, when there is no choice (GitHub: one repository). */
+  only_resources?: string[]
 }
 
 /** A connection to an external MCP server. Its credentials are separate and never shown. */

@@ -1,6 +1,6 @@
 # HexDB benchmark results
 
-Machine: 12th Gen Intel(R) Core(TM) i9-12900H (20 threads), windows x86_64. HexDB 2.6.0, release build. Run with `cargo run --release -p hexdb_bench` (121 s).
+Machine: 12th Gen Intel(R) Core(TM) i9-12900H (20 threads), windows x86_64. HexDB 3.3.0, release build. Run with `cargo run --release -p hexdb_bench` (369 s).
 
 ## Binary sizes
 
@@ -8,11 +8,11 @@ Release builds (`cargo build --release`), not stripped further.
 
 | Measurement | Result |
 | --- | --- |
-| Server (`hexdb_api`): storage engine, REST, GraphQL, SQL, replication | 94.8 MB |
-| CLI (`hexdb`) | 20.1 MB |
+| Server (`hexdb_api`): storage engine, REST, GraphQL, SQL, replication | 117.8 MB |
+| CLI (`hexdb`) | 41.2 MB |
 | ODBC driver | 3.0 MB |
-| Admin UI (built files) | 2.8 MB |
-| Total | 120.7 MB |
+| Admin UI (built files) | 3.1 MB |
+| Total | 165.1 MB |
 
 ## Encryption and compression (one core)
 
@@ -20,13 +20,13 @@ Documents are stored on disk as AES-256-GCM(zstd(JSON)), one document at a time.
 
 | Measurement | Result |
 | --- | --- |
-| AES-256-GCM encryption (1 MB blocks) | 1114 MB/s |
-| AES-256-GCM decryption (1 MB blocks) | 1515 MB/s |
+| AES-256-GCM encryption (1 MB blocks) | 1026 MB/s |
+| AES-256-GCM decryption (1 MB blocks) | 1509 MB/s |
 | Order documents (avg 479 bytes of JSON): compressed size | 68% of the JSON (1.47x smaller) |
-| Order documents: zstd compression | 88 MB/s |
-| Order documents: zstd decompression | 280 MB/s |
-| 10 MB structured JSON document: compressed size | 17% of the JSON (5.9x smaller); compress 412 MB/s, decompress 997 MB/s |
-| 10 MB random (base64) document: compressed size | 75% of the JSON (1.3x smaller); compress 831 MB/s, decompress 713 MB/s |
+| Order documents: zstd compression | 89 MB/s |
+| Order documents: zstd decompression | 267 MB/s |
+| 10 MB structured JSON document: compressed size | 17% of the JSON (5.9x smaller); compress 395 MB/s, decompress 1018 MB/s |
+| 10 MB random (base64) document: compressed size | 75% of the JSON (1.3x smaller); compress 868 MB/s, decompress 740 MB/s |
 
 ## Vertices: Reed-Solomon fragments in memory (one core)
 
@@ -34,15 +34,15 @@ Each document in memory is split into 4 data and 2 parity fragments across six v
 
 | Measurement | Result |
 | --- | --- |
-| Encode 100000 order documents (45.7 MB) into fragments | 418 ms (109 MB/s) |
+| Encode 100000 order documents (45.7 MB) into fragments | 425 ms (108 MB/s) |
 | Memory used per byte of document (data + parity) | 1.51x |
-| Read every document back (hashes checked) | 264 MB/s |
-| Read every document with one vertex lost (rebuilt on the fly) | 105 MB/s |
+| Read every document back (hashes checked) | 255 MB/s |
+| Read every document with one vertex lost (rebuilt on the fly) | 99 MB/s |
 | Rebuild a lost vertex: repair all 100000 documents' fragments | 354 ms (100000 fragments repaired) |
-| Rebuild two lost vertices at once | 417 ms (200000 fragments repaired) |
-| Encode one 10 MB document | 16.4 ms |
-| Read one 10 MB document (intact) | 4.41 ms |
-| Read one 10 MB document with two lost vertices | 35.5 ms |
+| Rebuild two lost vertices at once | 422 ms (200000 fragments repaired) |
+| Encode one 10 MB document | 16.6 ms |
+| Read one 10 MB document (intact) | 4.27 ms |
+| Read one 10 MB document with two lost vertices | 36.9 ms |
 
 ## Writes, reads and queries (one server, localhost HTTP)
 
@@ -50,14 +50,14 @@ A release server with default settings: every write is in the write-ahead log an
 
 | Measurement | Result |
 | --- | --- |
-| Bulk insert 100000 orders (1,000 per request) | 27643 docs/s (13 MB/s, 3618 ms) |
-| Single insert, one client: median / p99 latency | 2.33 ms / 3.46 ms (417.0 writes/s) |
-| Single inserts, 8 concurrent clients (group commit) | 1903.0 writes/s |
-| Read one document by ID, one client: median / p99 | 0.13 ms / 0.27 ms (6720.8 reads/s) |
-| Reads by ID, 8 concurrent clients | 16036 reads/s |
-| Indexed query (customer = ?) over 100000 orders: median / p99 | 0.77 ms / 1.13 ms |
-| SQL `SELECT COUNT(*)`: median | 0.29 ms |
-| SQL `GROUP BY status` with SUM and AVG over 100000 orders: median | 568 ms |
+| Bulk insert 100000 orders (1,000 per request) | 23772 docs/s (11 MB/s, 4207 ms) |
+| Single insert, one client: median / p99 latency | 2.93 ms / 4.41 ms (340.1 writes/s) |
+| Single inserts, 8 concurrent clients (group commit) | 1749.1 writes/s |
+| Read one document by ID, one client: median / p99 | 0.22 ms / 0.52 ms (3624.3 reads/s) |
+| Reads by ID, 8 concurrent clients | 10112 reads/s |
+| Indexed query (customer = ?) over 100000 orders: median / p99 | 0.81 ms / 1.50 ms |
+| SQL `SELECT COUNT(*)`: median | 0.36 ms |
+| SQL `GROUP BY status` with SUM and AVG over 100000 orders: median | 637 ms |
 
 ## Storage: memory and disk
 
@@ -66,7 +66,7 @@ After writing the orders above, flushing and compacting. Disk is everything in t
 | Measurement | Result |
 | --- | --- |
 | Orders stored | 100000 documents, 53.1 MB of JSON |
-| Disk used by all data (SSTables, encrypted and compressed) | 18.2 MB for 54.7 MB of JSON (33%) |
+| Disk used by all data (SSTables, encrypted and compressed) | 18.3 MB for 54.7 MB of JSON (33%) |
 | Memory used by the in-memory fragments | 82.6 MB (1.51x the JSON) |
 
 ## 10 MB documents
@@ -75,12 +75,12 @@ Documents this large need `limits.max_document_kb` raised (the default is 1 MB).
 
 | Measurement | Result |
 | --- | --- |
-| Structured JSON (a report with ~60,000 rows): write | 600 ms (17 MB/s) |
-| Structured JSON (a report with ~60,000 rows): read | 174 ms (57 MB/s) |
+| Structured JSON (a report with ~60,000 rows): write | 616 ms (16 MB/s) |
+| Structured JSON (a report with ~60,000 rows): read | 178 ms (56 MB/s) |
 | Structured JSON (a report with ~60,000 rows): memory per document | 15.0 MB (1.50x) |
 | Structured JSON (a report with ~60,000 rows): disk per document | 1.6 MB (16%) |
-| Random data, base64-encoded (incompressible): write | 84.4 ms (119 MB/s) |
-| Random data, base64-encoded (incompressible): read | 24.1 ms (415 MB/s) |
+| Random data, base64-encoded (incompressible): write | 110 ms (91 MB/s) |
+| Random data, base64-encoded (incompressible): read | 23.5 ms (426 MB/s) |
 | Random data, base64-encoded (incompressible): memory per document | 15.0 MB (1.50x) |
 | Random data, base64-encoded (incompressible): disk per document | 7.5 MB (75%) |
 
@@ -90,9 +90,9 @@ The server process is killed (no shutdown) and started again on the same data. T
 
 | Measurement | Result |
 | --- | --- |
-| Restart after a crash, 100012 writes not yet flushed (replayed from the WAL) | 2611 ms |
-| Restart after a crash, 100000 documents flushed to SSTables | 506 ms |
-| Restart after a graceful stop | 508 ms |
+| Restart after a crash, 100015 writes not yet flushed (replayed from the WAL) | 3043 ms |
+| Restart after a crash, 100000 documents flushed to SSTables | 535 ms |
+| Restart after a graceful stop | 513 ms |
 
 ## Failover (three hexes on one machine)
 
@@ -100,7 +100,7 @@ The Overseer of a three-hex lattice is killed. A hex is marked lost after three 
 
 | Measurement | Result |
 | --- | --- |
-| Overseer killed, discovery every 1 s: new Overseer elected | 11588 ms |
-| Overseer killed, discovery every 1 s: new Overseer accepting writes | 14199 ms |
-| Overseer killed, discovery every 5 s (the default): new Overseer elected | 21137 ms |
-| Overseer killed, discovery every 5 s (the default): new Overseer accepting writes | 22267 ms |
+| Overseer killed, discovery every 1 s: new Overseer elected | 12197 ms |
+| Overseer killed, discovery every 1 s: new Overseer accepting writes | 14250 ms |
+| Overseer killed, discovery every 5 s (the default): new Overseer elected | 21135 ms |
+| Overseer killed, discovery every 5 s (the default): new Overseer accepting writes | 22276 ms |
