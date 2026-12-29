@@ -1200,9 +1200,24 @@ mod tests {
         serde_json::from_value(json!({ "revision": revision, "enabled": true })).unwrap()
     }
 
-    /// An engine with an enabled custom connection, and a credential for it.
+    async fn open_fixture(config: crate::HexConfig) -> HexDBEngine {
+        let keys = Arc::new(config.key_ring().unwrap());
+        let identity = crate::engine::HexIdentity {
+            id: Ulid::generate(),
+            name: "Test".into(),
+            hex_type: ROLE_OVERSEER.into(),
+        };
+        HexDBEngine::open(config, identity, keys).await.unwrap()
+    }
+
+    /// An isolated engine with an enabled custom connection and a credential for it.
     async fn setup(id: &str) -> (HexDBEngine, std::path::PathBuf, Principal) {
-        let (engine, dir) = crate::engine::test_engine().await;
+        let dir = std::env::temp_dir().join(format!("hexdb-mcp-test-{}", Ulid::generate()));
+        let mut config = crate::HexConfig::default();
+        config.storage.path = dir.join("data").to_string_lossy().into_owned();
+        let key = crate::crypt::random_bytes(crate::crypt::ENCRYPTION_KEY_LEN);
+        config.storage.encryption_key = format!("base64:{}", STANDARD.encode(key));
+        let engine = open_fixture(config).await;
         let admin = user("admin", "admin");
         connect(&engine, id, "https://one.example/mcp", &admin).await;
         engine.put_mcp_credential(id, bearer("the-token", true), &admin).await.unwrap();
@@ -1298,18 +1313,11 @@ mod tests {
     async fn a_restored_copy_needs_every_credential_entered_again() {
         let (engine, dir, admin) = setup("one").await;
         let backup = engine.backup(Some("mcp"), crate::engine::BackupScope::Lattice).await.unwrap();
+        let mut config = engine.config.clone();
         engine.shutdown().await.unwrap();
         drop(engine);
-        let mut config = crate::HexConfig::default();
         config.storage.path = backup.path.clone();
-        config.storage.encryption_key = "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into();
-        let keys = Arc::new(crate::crypt::KeyRing::new(&[7u8; 32], &[]));
-        let identity = crate::engine::HexIdentity {
-            id: Ulid::generate(),
-            name: "Test".into(),
-            hex_type: ROLE_OVERSEER.into(),
-        };
-        let restored = HexDBEngine::open(config, identity, keys).await.unwrap();
+        let restored = open_fixture(config).await;
 
         // Before the hold is in the data, and after: the credential isn't opened.
         let (connection, grant) = stored(&restored, "one").await;

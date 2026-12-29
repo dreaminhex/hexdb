@@ -213,7 +213,10 @@ pub fn app_router(
         .route("/lattice/ai-usage", post(crate::lattice::ai_usage))
         .route("/lattice/content", post(crate::lattice::content))
         .route(crate::oracle::TOOL_PATH, post(crate::oracle::ai_tool))
-        .route(crate::oracle::MCP_PATH, post(crate::oracle::mcp_read))
+        .route(
+            crate::oracle::MCP_PATH,
+            post(crate::oracle::mcp_read).layer(DefaultBodyLimit::max(crate::oracle::MCP_BODY_LIMIT)),
+        )
         .route(hexdb_core::review::STORE_PATH, post(crate::reviews::store))
         .route("/security/reviews", get(crate::reviews::list).post(crate::reviews::run))
         .route("/security/email-test", post(crate::reviews::email_test))
