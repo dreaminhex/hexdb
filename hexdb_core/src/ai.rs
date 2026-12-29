@@ -193,6 +193,8 @@ pub enum ChatStream {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatReply {
     pub text: String,
+    /// The provider hit its output cap. A partial tool request must never run.
+    pub truncated: bool,
     pub calls: Vec<ToolCall>,
     pub model: String,
     pub provider: String,
@@ -434,9 +436,18 @@ impl HexDBEngine {
         };
         let millis = started.elapsed().as_millis() as u64;
         match result {
-            Ok((text, calls, input_tokens, output_tokens)) => {
+            Ok((text, calls, input_tokens, output_tokens, truncated)) => {
                 self.record_ai_usage(&request.feature, input_tokens, output_tokens, true).await;
-                Ok(ChatReply { text, calls, model: provider.model, provider: provider.kind, input_tokens, output_tokens, millis })
+                Ok(ChatReply {
+                    text,
+                    truncated,
+                    calls,
+                    model: provider.model,
+                    provider: provider.kind,
+                    input_tokens,
+                    output_tokens,
+                    millis,
+                })
             }
             Err(e) => {
                 self.record_ai_usage(&request.feature, 0, 0, false).await;
@@ -715,7 +726,7 @@ async fn post_anthropic_streamed(provider: &Provider, body: Value, deltas: &toki
 }
 
 /// A conversation with tools through the Messages API.
-async fn chat_anthropic(provider: &Provider, request: &ChatRequest, max_tokens: u64) -> Result<(String, Vec<ToolCall>, u64, u64)> {
+async fn chat_anthropic(provider: &Provider, request: &ChatRequest, max_tokens: u64) -> Result<(String, Vec<ToolCall>, u64, u64, bool)> {
     let messages: Vec<Value> = request
         .turns
         .iter()
@@ -747,19 +758,28 @@ async fn chat_anthropic(provider: &Provider, request: &ChatRequest, max_tokens: 
         }
         None => post_anthropic(provider, body).await?,
     };
-    match reply["stop_reason"].as_str() {
-        Some("refusal") => bail!("The model declined the request ({}).", reply["stop_details"]["category"].as_str().unwrap_or("no category")),
-        Some("max_tokens") => bail!("The answer didn't fit in {} tokens.", max_tokens),
-        _ => {}
+    if reply["stop_reason"] == "refusal" {
+        bail!(
+            "The model declined the request ({}).",
+            reply["stop_details"]["category"].as_str().unwrap_or("no category")
+        );
     }
     let blocks = reply["content"].as_array().cloned().unwrap_or_default();
-    let text: String = blocks.iter().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("");
+    let text: String = blocks
+        .iter()
+        .filter(|c| c["type"] == "text")
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    if reply["stop_reason"] == "max_tokens" {
+        return Ok((text, Vec::new(), input, output, true));
+    }
     let calls = blocks
         .iter()
         .filter(|c| c["type"] == "tool_use")
         .map(|c| ToolCall { id: c["id"].as_str().unwrap_or_default().to_string(), name: c["name"].as_str().unwrap_or_default().to_string(), input: c["input"].clone() })
         .collect();
-    Ok((text, calls, input, output))
+    Ok((text, calls, input, output, false))
 }
 
 async fn call_anthropic(provider: &Provider, request: &AiRequest, max_tokens: u64) -> Result<(String, u64, u64)> {
@@ -981,7 +1001,7 @@ async fn post_chat_completions_streamed(provider: &Provider, mut body: Map<Strin
 }
 
 /// A conversation with tools through chat completions (function calling).
-async fn chat_completions_with_tools(provider: &Provider, request: &ChatRequest, max_tokens: u64) -> Result<(String, Vec<ToolCall>, u64, u64)> {
+async fn chat_completions_with_tools(provider: &Provider, request: &ChatRequest, max_tokens: u64) -> Result<(String, Vec<ToolCall>, u64, u64, bool)> {
     let mut messages = vec![json!({ "role": "system", "content": request.system })];
     for turn in &request.turns {
         match turn {
@@ -1016,10 +1036,8 @@ async fn chat_completions_with_tools(provider: &Provider, request: &ChatRequest,
         None => post_chat_completions(provider, body, max_tokens).await?,
     };
     let choice = &reply["choices"][0];
-    match choice["finish_reason"].as_str() {
-        Some("content_filter") => bail!("The provider's content filter declined the request."),
-        Some("length") => bail!("The answer didn't fit in {} tokens.", max_tokens),
-        _ => {}
+    if choice["finish_reason"] == "content_filter" {
+        bail!("The provider's content filter declined the request.");
     }
     let message = &choice["message"];
     let text = match &message["content"] {
@@ -1027,6 +1045,9 @@ async fn chat_completions_with_tools(provider: &Provider, request: &ChatRequest,
         Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""),
         _ => String::new(),
     };
+    if choice["finish_reason"] == "length" {
+        return Ok((text, Vec::new(), input, output, true));
+    }
     let calls = message["tool_calls"]
         .as_array()
         .into_iter()
@@ -1038,7 +1059,7 @@ async fn chat_completions_with_tools(provider: &Provider, request: &ChatRequest,
             input: c["function"]["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_else(|| json!({})),
         })
         .collect();
-    Ok((text, calls, input, output))
+    Ok((text, calls, input, output, false))
 }
 
 async fn call_chat_completions(provider: &Provider, request: &AiRequest, max_tokens: u64) -> Result<(String, u64, u64)> {
@@ -1099,7 +1120,7 @@ mod tests {
 
     /// A chat completions server that streams one reply: text in two chunks,
     /// a tool call whose arguments come in pieces, and usage at the end.
-    async fn streaming_server() -> String {
+    async fn streaming_server(finish: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1111,7 +1132,7 @@ mod tests {
                 json!({ "choices": [{ "delta": { "role": "assistant", "content": "Let me " } }] }),
                 json!({ "choices": [{ "delta": { "content": "count." } }] }),
                 json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_9", "type": "function", "function": { "name": "count", "arguments": "{\"tessel" } }] } }] }),
-                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": "lation\":\"orders\"}" } }] }, "finish_reason": "tool_calls" }] }),
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": "lation\":\"orders\"}" } }] }, "finish_reason": finish }] }),
                 json!({ "choices": [], "usage": { "prompt_tokens": 21, "completion_tokens": 9 } }),
             ];
             let mut body: String = chunks.iter().map(|c| format!("data: {}\r\n\r\n", c)).collect();
@@ -1124,11 +1145,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_length_stop_preserves_usage_and_discards_tool_requests() {
+        let provider = Provider {
+            kind: "openai_compatible".into(),
+            model: "m".into(),
+            base_url: streaming_server("length").await,
+            key: None,
+            legacy: false,
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request = ChatRequest {
+            feature: "chat".into(),
+            system: "s".into(),
+            turns: vec![Turn::User("How many?".into())],
+            tools: Vec::new(),
+            max_tokens: 100,
+            model: None,
+            deltas: Some(sender),
+        };
+        let (text, calls, input, output, truncated) = chat_completions_with_tools(&provider, &request, 100).await.unwrap();
+        assert!(truncated && calls.is_empty());
+        assert_eq!(text, "Let me count.");
+        assert_eq!((input, output), (21, 9));
+    }
+
+    #[tokio::test]
     async fn streamed_chat_completions_put_text_and_tool_calls_back_together() {
-        let provider = Provider { kind: "openai_compatible".into(), model: "m".into(), base_url: streaming_server().await, key: None, legacy: false };
+        let provider = Provider {
+            kind: "openai_compatible".into(),
+            model: "m".into(),
+            base_url: streaming_server("tool_calls").await,
+            key: None,
+            legacy: false,
+        };
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let request = ChatRequest { feature: "chat".into(), system: "s".into(), turns: vec![Turn::User("How many?".into())], tools: Vec::new(), max_tokens: 100, model: None, deltas: Some(sender) };
-        let (text, calls, input, output) = chat_completions_with_tools(&provider, &request, 100).await.unwrap();
+        let (text, calls, input, output, truncated) = chat_completions_with_tools(&provider, &request, 100).await.unwrap();
+        assert!(!truncated);
         assert_eq!(text, "Let me count.");
         assert_eq!(calls.len(), 1);
         assert_eq!((calls[0].id.as_str(), calls[0].name.as_str(), &calls[0].input), ("call_9", "count", &json!({ "tessellation": "orders" })));

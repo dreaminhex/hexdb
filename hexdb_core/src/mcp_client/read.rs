@@ -17,7 +17,7 @@ use crate::engine::{EngineError, HexDBEngine};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 pub const USAGE_TESSELLATION: &str = "_integrations_mcp_usage";
@@ -86,6 +86,9 @@ pub struct McpChoice {
     /// Only approved, usable operations. Do not expose endpoints, credentials or custom policy values.
     pub operations: Vec<String>,
     pub resources: Vec<String>,
+    /// Approved item links. Access summaries require no external lookups.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, String>,
     /// Whether the user needs a delegated sign-in depends on the connection, even for one provider.
     pub auth: AuthKind,
     /// `ready`, `credential_needed` or `reconnect_needed`.
@@ -142,20 +145,29 @@ impl HexDBEngine {
             }
         };
         let provider_name = super::store::provider_name(&connection.provider).to_string();
+        let resources: Vec<String> = self
+            .mcp_operations_of(stored)
+            .filter(|op| op.provider == "atlassian")
+            .flat_map(|op| {
+                let key = atlassian::parameter(op.tool);
+                atlassian::ids(op.tool, &connection.resources).into_iter().map(move |id| format!("{key}:{id}"))
+            })
+            .collect();
+        let links = resources
+            .iter()
+            .filter_map(|item| {
+                let (site, _) = atlassian::scope(&connection.resources)?;
+                Some((item.clone(), atlassian::item_url(site, item)?))
+            })
+            .collect();
         Ok(McpChoice {
             id: connection.id.clone(),
             label: connection.label.clone(),
             provider: connection.provider.clone(),
             provider_name,
             operations: self.mcp_operations_of(stored).map(|op| op.id.to_owned()).collect(),
-            resources: self
-                .mcp_operations_of(stored)
-                .filter(|op| op.provider == "atlassian")
-                .flat_map(|op| {
-                    let key = atlassian::parameter(op.tool);
-                    atlassian::ids(op.tool, &connection.resources).into_iter().map(move |id| format!("{key}:{id}"))
-                })
-                .collect(),
+            resources,
+            links,
             auth: connection.auth,
             state,
         })
@@ -375,6 +387,23 @@ impl HexDBEngine {
                                 let detail = session.call(&reader.name, args).await?;
                                 authorized().await?;
                                 projected.content["page"] = op.project(&detail, &page, &resources).ok_or(Failure::InvalidResponse)?.content;
+                            }
+                        }
+                        if action == "ai.chat.mcp_read" && connection.provider == "atlassian" {
+                            let (site, _) = atlassian::scope(&resources).ok_or(Failure::Denied)?;
+                            let page = if operation.id == "confluence.space" {
+                                &projected.content["page"]
+                            } else {
+                                &projected.content
+                            };
+                            let item = match operation.id {
+                                "confluence.page" | "confluence.space" => page["id"].as_str().map(|id| format!("page:{id}")),
+                                "jira.issue" => resource.as_ref().map(|id| format!("issue:{id}")),
+                                _ => None,
+                            };
+                            if let Some(url) = item.and_then(|id| atlassian::item_url(site, &id)) {
+                                let title = page["title"].as_str().or(resource.as_deref()).unwrap_or("Atlassian");
+                                projected.links.push(Link { title: title.to_string(), url });
                             }
                         }
                         if projected.content.to_string().len() > 32 * 1024 {

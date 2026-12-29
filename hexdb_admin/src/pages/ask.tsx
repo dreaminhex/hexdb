@@ -1,12 +1,12 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
-import { IconAlertTriangle, IconExternalLink, IconSend, IconTool, IconTrash } from "@tabler/icons-react"
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { IconAlertTriangle, IconArrowDown, IconExternalLink, IconSend, IconTool, IconTrash } from "@tabler/icons-react"
 
 import { McpSignIn } from "@/components/mcp-sign-in"
 import { TessIcon } from "@/components/tess-icon"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
-import { candidates, scopeSummary } from "@/lib/tess-sources"
+import { candidates, pageContext, scopeSummary } from "@/lib/tess-sources"
 import { api, errorMessage, type AnswerSource, type ChatAnswer, type ChatStatus, type McpChoice } from "@/lib/api"
 import { formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -25,8 +25,14 @@ interface Message {
 const EXAMPLES = ["What's in this database?", "Which five orders have the highest total?", "How many customers are there per country?"]
 
 /** Inline Markdown: **bold** and `code`. Built from React elements, never HTML. */
-function inline(text: string): ReactNode[] {
-  return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, i) => {
+function inline(text: string, links: ReadonlySet<string>): ReactNode[] {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[(?:Jira issue|Confluence page) [\w-]+\]\(https:\/\/[^\s)]+\))/g).map((part, i) => {
+    // Only grant links furnished by chat status are clickable here. Arbitrary
+    // URLs in user, provider or model text stay inert.
+    const link = /^\[([^\]]+)\]\((https:\/\/[^\s)]+)\)$/.exec(part)
+    if (link && links.has(link[2])) {
+      return <a key={i} href={link[2]} target="_blank" rel="noopener noreferrer" className="text-foreground underline underline-offset-2">{link[1]}<IconExternalLink aria-hidden="true" className="ml-1 inline size-3" /></a>
+    }
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) return <strong key={i}>{part.slice(2, -2)}</strong>
     if (part.startsWith("`") && part.endsWith("`") && part.length > 2) return <code key={i} className="bg-muted rounded px-1 font-mono text-[0.9em]">{part.slice(1, -1)}</code>
     return <Fragment key={i}>{part}</Fragment>
@@ -34,7 +40,7 @@ function inline(text: string): ReactNode[] {
 }
 
 /** The few Markdown blocks an answer uses: paragraphs, lists and pipe tables. */
-function Answer({ text }: { text: string }) {
+function Answer({ text, links }: { text: string; links: ReadonlySet<string> }) {
   const blocks: ReactNode[] = []
   const lines = text.replace(/\r/g, "").split("\n")
   let i = 0
@@ -56,11 +62,11 @@ function Answer({ text }: { text: string }) {
         <div key={blocks.length} className="overflow-x-auto">
           <table className="my-1 text-sm">
             <thead>
-              <tr>{head?.map((c, j) => <th key={j} className="border-b px-2 py-1 text-left font-medium">{inline(c)}</th>)}</tr>
+              <tr>{head?.map((c, j) => <th key={j} className="border-b px-2 py-1 text-left font-medium">{inline(c, links)}</th>)}</tr>
             </thead>
             <tbody>
               {body.map((r, k) => (
-                <tr key={k}>{r.map((c, j) => <td key={j} className="border-b px-2 py-1 align-top">{inline(c)}</td>)}</tr>
+                <tr key={k}>{r.map((c, j) => <td key={j} className="border-b px-2 py-1 align-top">{inline(c, links)}</td>)}</tr>
               ))}
             </tbody>
           </table>
@@ -79,7 +85,7 @@ function Answer({ text }: { text: string }) {
       const List = ordered ? "ol" : "ul"
       blocks.push(
         <List key={blocks.length} className={cn("my-1 ml-5 space-y-0.5", ordered ? "list-decimal" : "list-disc")}>
-          {items.map((t, k) => <li key={k}>{inline(t)}</li>)}
+          {items.map((t, k) => <li key={k}>{inline(t, links)}</li>)}
         </List>,
       )
       continue
@@ -89,7 +95,7 @@ function Answer({ text }: { text: string }) {
       para.push(lines[i].replace(/^#+\s+/, ""))
       i++
     }
-    blocks.push(<p key={blocks.length} className="my-1">{inline(para.join(" "))}</p>)
+    blocks.push(<p key={blocks.length} className="my-1">{inline(para.join(" "), links)}</p>)
   }
   return <div className="text-sm leading-relaxed">{blocks}</div>
 }
@@ -126,7 +132,7 @@ function Sources({ sources, complete, names }: { sources: AnswerSource[]; comple
   const external = [...new Map(sources.filter((s) => s.kind === "external").map((s) => [[s.connection, s.operation, s.resource, s.code].join("/"), s])).values()]
   return (
     <div className="mt-2 grid gap-1.5 border-t pt-2 text-xs">
-      {!complete && sources.length > 0 && (
+      {!complete && sources.some((s) => !s.ok) && (
         <p className="text-destructive flex items-start gap-1.5" role="status">
           <IconAlertTriangle aria-hidden="true" className="mt-px size-3.5 shrink-0" /> Some results are missing.
         </p>
@@ -165,18 +171,55 @@ export function AskPage() {
   const [connection, setConnection] = useState<string | null>(null)
   // The lookup the AI is making now, while it streams.
   const [lookup, setLookup] = useState<string | null>(null)
-  const end = useRef<HTMLDivElement>(null)
+  const transcript = useRef<HTMLDivElement>(null)
+  const follow = useRef(true)
+  const pinnedTop = useRef(0)
+  const [showLatest, setShowLatest] = useState(false)
+  const latest = () => {
+    follow.current = true
+    setShowLatest(false)
+    const el = transcript.current
+    if (el) {
+      el.scrollTop = el.scrollHeight
+      pinnedTop.current = el.scrollTop
+    }
+  }
 
   useEffect(() => {
     api.chatStatus().then(setStatus, (e) => setStatusError(errorMessage(e)))
   }, [])
-  useEffect(() => {
-    // Braces: newer browsers return a Promise from scrollIntoView, which React would take for a cleanup function.
-    end.current?.scrollIntoView({ behavior: "smooth", block: "end" })
-  }, [messages, busy])
+  // Keep scrolling local to the transcript. Observe the viewport too so that
+  // resizing the composer or keyboard keeps the last message above the input.
+  useLayoutEffect(() => {
+    const el = transcript.current
+    if (!el) return
+    const observer = new ResizeObserver(() => {
+      if (follow.current) {
+        el.scrollTop = el.scrollHeight
+        pinnedTop.current = el.scrollTop
+      }
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+  useLayoutEffect(() => {
+    const el = transcript.current
+    if (!el || !follow.current) return
+    // A chunk can arrive between a manual scroll and the next scroll event.
+    if (el.scrollTop < pinnedTop.current - 1 && el.scrollHeight - el.clientHeight - el.scrollTop > 24) {
+      follow.current = false
+      setShowLatest(true)
+      return
+    }
+    el.scrollTop = el.scrollHeight
+    pinnedTop.current = el.scrollTop
+  }, [messages, busy, lookup])
 
   const connections = status?.mcp_connections ?? []
-  const matches = connection === null ? candidates(question, connections) : connections.filter((c) => c.id === connection)
+  const links = new Set(connections.flatMap((c) => Object.values(c.links ?? {})))
+  const allowed = connection === null ? connections : connections.filter((c) => c.id === connection)
+  const context = pageContext(question, allowed, messages.at(-1)?.sources)
+  const matches = context ? [context.source] : connection === null ? candidates(question, connections) : allowed
   const blocked = matches.length > 1 || matches.some((c) => c.state !== "ready")
   const chosen = !blocked ? matches[0] : undefined
   const ready = connections.filter((c) => c.state === "ready")
@@ -191,6 +234,8 @@ export function AskPage() {
   const send = async (text: string) => {
     const q = text.trim()
     if (!q || busy || blocked) return
+    const submitted = context ? `${q} (Confluence page ${context.id})` : q
+    latest()
     const history = messages.filter((m) => !m.failed).map((m) => ({ role: m.role, content: m.content }))
     setMessages((m) => [...m, { role: "user", content: q }, { role: "assistant", content: "", streaming: true }])
     setQuestion("")
@@ -200,7 +245,7 @@ export function AskPage() {
     // The answer in progress is always the last message.
     const update = (change: (last: Message) => Message) => setMessages((m) => [...m.slice(0, -1), change(m[m.length - 1])])
     try {
-      const answer = await api.chatStream(q, history, chosen?.id ?? null, (event) => {
+      const answer = await api.chatStream(submitted, history, chosen?.id ?? null, (event) => {
         if (event.kind === "text") {
           setLookup(null)
           update((last) => ({ ...last, content: last.content + event.text }))
@@ -223,7 +268,7 @@ export function AskPage() {
   const left = status?.left
   const remaining = [left?.user_today, left?.client_today].filter((n): n is number => typeof n === "number")
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 p-4 lg:p-6">
+    <div className="relative mx-auto flex min-h-0 w-full max-w-3xl min-w-0 flex-1 flex-col gap-3 overflow-hidden px-3 pb-3 sm:px-5 sm:pb-5">
       {statusError && <p className="text-destructive text-sm">{statusError}</p>}
       {status && !status.enabled && (
         <Card>
@@ -234,7 +279,19 @@ export function AskPage() {
         </Card>
       )}
 
-      <div className="flex flex-1 flex-col gap-3">
+      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={transcript}
+        role="log"
+        aria-label="Conversation with Tess"
+        className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-1 py-4 [overflow-anchor:none] [scrollbar-gutter:stable]"
+        onScroll={(e) => {
+          const el = e.currentTarget
+          follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+          pinnedTop.current = el.scrollTop
+          setShowLatest(!follow.current && messages.length > 0)
+        }}
+      >
         {messages.length === 0 && status?.enabled && (
           <div className="text-muted-foreground flex flex-col items-center gap-3 py-4 text-sm">
             <TessIcon full className="size-20" />
@@ -269,12 +326,12 @@ export function AskPage() {
               )}
               <div
                 className={cn(
-                  "max-w-[85%] rounded-lg px-3 py-2",
+                  "min-w-0 max-w-[88%] rounded-lg px-3 py-2 [overflow-wrap:anywhere]",
                   m.role === "user" ? "bg-primary text-primary-foreground text-sm" : "bg-muted",
                   m.failed && "border-destructive/40 bg-destructive/10 text-destructive border text-sm",
                 )}
               >
-                {m.role === "user" || m.failed ? <span className="whitespace-pre-wrap">{m.content}</span> : <Answer text={m.content} />}
+                {m.role === "user" || m.failed ? <span className="whitespace-pre-wrap">{m.content}</span> : <Answer text={m.content} links={links} />}
                 {m.sources && <Sources sources={m.sources} complete={m.complete !== false} names={names} />}
                 {m.steps && m.steps.length > 0 && (
                   <details className="text-muted-foreground mt-2 text-xs">
@@ -295,17 +352,18 @@ export function AskPage() {
               </div>
             </div>
           ))}
-        {busy && (
-          <div className="text-muted-foreground flex items-center gap-2 text-sm" role="status">
+        {busy && !messages.at(-1)?.content && (
+          <div className="text-muted-foreground flex shrink-0 items-center gap-2 text-sm" role="status">
             <TessIcon className="size-7" thinking />
-            {lookup ? `Tess is looking things up: ${lookup}…` : messages[messages.length - 1]?.content ? "Tess is writing…" : "Tess is thinking…"}
+            {lookup ? `Tess is looking things up: ${lookup}…` : "Tess is thinking…"}
           </div>
         )}
-        <div ref={end} />
+      </div>
+      {showLatest && <Button variant="outline" size="sm" className="absolute bottom-2 left-1/2 z-10 -translate-x-1/2 rounded-full shadow" onClick={latest}><IconArrowDown />Latest message</Button>}
       </div>
 
       <form
-        className="bg-card sticky bottom-2 flex min-w-0 flex-col gap-3 rounded-xl border p-3 shadow-sm sm:p-4"
+        className="bg-card flex max-h-[48dvh] min-w-0 shrink-0 flex-col gap-2 overflow-y-auto rounded-xl border p-3 shadow-sm sm:gap-3 sm:p-4"
         onSubmit={(e) => {
           e.preventDefault()
           void send(question)
@@ -317,11 +375,12 @@ export function AskPage() {
             rows={2}
             maxLength={status?.max_question_chars ?? 2000}
             placeholder={status?.enabled ? "Ask Tess about your data…" : "Tess is off"}
-            disabled={!status?.enabled || busy}
+            disabled={!status?.enabled}
+            readOnly={busy}
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault()
                 void send(question)
               }
@@ -332,7 +391,7 @@ export function AskPage() {
             <Button type="submit" disabled={!status?.enabled || busy || blocked || !question.trim()} aria-label="Ask Tess">
               <IconSend />
             </Button>
-            <Button type="button" variant="ghost" disabled={messages.length === 0 || busy} onClick={() => setMessages([])} aria-label="Clear the conversation" title="Clear the conversation">
+            <Button type="button" variant="ghost" disabled={messages.length === 0 || busy} onClick={() => { latest(); setMessages([]) }} aria-label="Clear the conversation" title="Clear the conversation">
               <IconTrash />
             </Button>
           </div>
@@ -350,12 +409,12 @@ export function AskPage() {
                 </Button>
               ))}
             </div>
-            <div role="status" className="text-muted-foreground text-xs leading-relaxed">
+            <div role="status" className="text-muted-foreground min-h-[3.75rem] min-w-0 text-xs leading-relaxed sm:min-h-10">
               {blocked ? (matches.length > 1 ? "More than one source matches. Choose one above for this question." : "This source needs a connection. Sign in or choose another source.") :
               chosen ? <>
-                <p className="text-foreground font-medium">{chosen.label} · {scopeSummary(chosen)}</p>
+                <p className="text-foreground truncate font-medium" title={scopeSummary(chosen)}>{chosen.label} · {context ? `Confluence page ${context.id}` : scopeSummary(chosen)}</p>
                 <p>{chosen.provider === "atlassian" || chosen.provider === "github" ? "Only approved identifiers go to the source." : "Search terms may go to this source."} Results go to {status?.ai_provider ? AI_NAMES[status.ai_provider] ?? status.ai_provider : "the lattice’s AI provider"}.</p>
-              </> : connection === LOCAL ? "External reads are off." : "Tess matches Jira, Confluence and GitHub questions automatically. Other questions stay on this lattice unless you select a source."}
+              </> : connection === LOCAL ? "External reads are off." : "Tess matches Jira, Confluence and GitHub as you type. Other questions stay on this lattice unless you choose a source."}
             </div>
             {connections.filter((c) => c.state !== "ready" && c.auth === "oauth").map((c) => (
               <McpSignIn key={c.id} id={c.id} label={c.label} onDone={() => void api.chatStatus().then(setStatus, () => undefined)} />
@@ -364,7 +423,7 @@ export function AskPage() {
         )}
         {remaining.length > 0 && (
           <div className="text-muted-foreground text-xs">
-            <Badge variant="outline" className="font-normal" title="Daily allowances reset at midnight UTC.">
+            <Badge variant="outline" className="max-w-full font-normal whitespace-normal" title="Daily allowances reset at midnight UTC.">
               {formatNumber(Math.min(...remaining))} tokens left today · resets at midnight UTC
             </Badge>
           </div>

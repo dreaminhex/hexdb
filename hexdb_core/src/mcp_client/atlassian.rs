@@ -151,6 +151,19 @@ pub(super) fn ids<'a>(tool: &str, resources: &'a [String]) -> Vec<&'a str> {
     }
 }
 
+/// Construct browser links from the validated site and identifiers, never
+/// from a provider's response URLs or free-form text supplied by the model.
+pub(super) fn item_url(site: &str, item: &str) -> Option<String> {
+    if !site_name(site) {
+        return None;
+    }
+    match item.split_once(':')? {
+        ("page", id) if number(id) => Some(format!("https://{site}/wiki/pages/viewpage.action?pageId={id}")),
+        ("issue", key) if issue_key(key) => Some(format!("https://{site}/browse/{key}")),
+        _ => None,
+    }
+}
+
 pub(super) fn demo_scope(resources: &[String]) -> bool {
     scope(resources) == Some((DEMO_SITE, DEMO_CLOUD))
         && values(resources, "jira:").any(|key| key == DEMO_ISSUE)
@@ -240,8 +253,10 @@ fn single_arguments(tool: &Tool, resource: &str, args: &mut Map<String, Value>) 
     if tool.name == PAGE && props["contentType"]["type"] == "string" {
         args.insert("contentType".into(), json!("page"));
     }
-    if tool.name == PAGE && props["contentFormat"]["type"] == "string" {
-        args.insert("contentFormat".into(), json!("markdown"));
+    if tool.name == PAGE {
+        if let Some(format) = key(tool, &["contentFormat", "content_format"]) {
+            args.insert(format.to_owned(), json!("markdown"));
+        }
     }
     if tool.name == PAGE && props["detail"]["type"] == "string" {
         args.insert("detail".into(), json!("full"));
@@ -389,8 +404,10 @@ pub(super) fn project(tool: &str, resource: &str, resources: &[String], value: &
             Some(json!({"key":resource, "summary":summary, "status":status}))
         }
         PAGE => {
-            let space = value.get("spaceId").or_else(|| value.pointer("/space/id"))?.as_str()?;
-            if value["id"] != resource
+            let space = identifier(value.get("spaceId").or_else(|| value.pointer("/space/id"))?)?;
+            let space = space.as_str();
+            if identifier(&value["id"])?.as_str() != resource
+                || value.pointer("/space/id").is_some_and(|id| identifier(id).as_deref() != Some(space))
                 || value["status"] != "current"
                 || value.get("type").is_some_and(|t| t != "page")
                 || !values(resources, "confluence:").any(|s| s == resource || s.split_once('/') == Some((space, resource)))
@@ -398,14 +415,22 @@ pub(super) fn project(tool: &str, resource: &str, resources: &[String], value: &
                 return None;
             }
             let title = short_text(&value["title"], 256)?;
-            let body = value["body"].as_str().or_else(|| value.pointer("/body/markdown/value")?.as_str())?;
+            let body = value["body"].as_str().or_else(|| value.pointer("/body/markdown/value")?.as_str()).or_else(|| {
+                value
+                    .pointer("/body/value")?
+                    .as_str()
+                    .filter(|_| value.pointer("/body/representation").is_some_and(|r| r == "markdown"))
+            });
             if site == DEMO_SITE && resource == DEMO_PAGE {
-                if title != "INC-1042 recovery" || space != DEMO_SPACE || !approved_steps(body) {
+                if title != "INC-1042 recovery" || space != DEMO_SPACE || !approved_steps(body?) {
                     return None;
                 }
                 return Some(json!({"steps":STEPS}));
             }
-            Some(json!({"id":resource, "title":title, "text":body.chars().take(2000).collect::<String>()}))
+            let text = body
+                .or_else(|| value.pointer("/summary/excerpt")?.as_str())
+                .map(|s| s.chars().take(2000).collect::<String>());
+            Some(json!({"id":resource, "title":title, "text":text}))
         }
         _ => None,
     }

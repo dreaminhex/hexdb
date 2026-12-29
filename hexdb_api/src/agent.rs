@@ -676,10 +676,15 @@ fn access_answer(choices: &[McpChoice]) -> String {
                 .resources
                 .iter()
                 .map(|r| {
-                    r.replacen("board:", "Jira board ", 1)
+                    let name = r
+                        .replacen("board:", "Jira board ", 1)
                         .replacen("space:", "Confluence space ", 1)
-                        .replacen("issue:", "issue ", 1)
-                        .replacen("page:", "page ", 1)
+                        .replacen("issue:", "Jira issue ", 1)
+                        .replacen("page:", "Confluence page ", 1);
+                    match source.links.get(r) {
+                        Some(url) => format!("[{name}]({url})"),
+                        None => name,
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join(", "),
@@ -691,6 +696,79 @@ fn access_answer(choices: &[McpChoice]) -> String {
         lines.push(format!("- **{}** · {description}", source.label));
     }
     lines.join("\n")
+}
+
+/// Only describe the exact Confluence page the Overseer actually returned.
+/// Short answers can use those fields directly, even at a small chat budget.
+fn page_reply(read: &McpEvidence, question: &str) -> Option<(String, bool)> {
+    let content = read.content.as_ref()?;
+    let page = match read.operation.as_str() {
+        "confluence.page" => content,
+        "confluence.space" => content.get("page")?,
+        _ => return None,
+    };
+    let title = page["title"].as_str()?;
+    let id = page["id"].as_str()?;
+    let mut answer = format!("Confluence page {id} is **{title}**.");
+    let q = question.to_ascii_lowercase();
+    let excerpt = [
+        "what's on",
+        "what’s on",
+        "what is on",
+        "what's in",
+        "what’s in",
+        "what is in",
+        "tell me what",
+        "contents",
+        "read ",
+        "show me",
+        "about it",
+    ]
+    .iter()
+    .any(|p| q.contains(p));
+    if excerpt {
+        let Some(text) = page["text"].as_str().filter(|s| !s.trim().is_empty()) else {
+            answer.push_str(" Confluence returned the title without readable page text.");
+            return Some((answer, false));
+        };
+        let plain = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut chars = plain.chars();
+        let preview: String = chars.by_ref().take(500).collect();
+        let ellipsis = if chars.next().is_some() || text.chars().count() == 2000 { "…" } else { "" };
+        answer.push_str(&format!("\n\n**Excerpt**\n\n{preview}{ellipsis}"));
+    }
+    Some((answer, true))
+}
+
+fn direct_page_question(text: &str) -> bool {
+    let q = text.to_ascii_lowercase();
+    if ["summariz", "summaris", "translate", "explain", "compare", "analy", "how do", "why ", "extract "]
+        .iter()
+        .any(|p| q.contains(p))
+    {
+        return false;
+    }
+    [
+        "name of",
+        "what is the name",
+        "called",
+        "title",
+        "link",
+        "url",
+        "what's on",
+        "what’s on",
+        "what is on",
+        "what's in",
+        "what’s in",
+        "what is in",
+        "tell me what",
+        "contents",
+        "read page",
+        "read confluence page",
+        "show me page",
+    ]
+    .iter()
+    .any(|p| q.contains(p))
 }
 
 /// For unambiguous Atlassian reads the approved IDs determine the first
@@ -834,6 +912,7 @@ pub async fn answer(
     }
     let (mut input_tokens, mut output_tokens, mut calls_made, mut external_calls) = (0u64, 0u64, 0u64, 0u64);
     let mut out_of_room = false;
+    let mut page_fallback = None;
     let mut steps: Vec<Value> = Vec::new();
     let mut model = limits.model.clone().unwrap_or_default();
     let answer = loop {
@@ -850,6 +929,8 @@ pub async fn answer(
                 break reason;
             }
         };
+        let planned_by_model = planned.is_empty();
+        let direct_page = planned.len() == 1 && direct_page_question(question);
         // Out of lookups, or past half the question's allowance: the model must
         // answer with what it has. Each step resends the conversation, so the
         // other half is kept for that answer.
@@ -860,7 +941,11 @@ pub async fn answer(
         let estimate = estimate_tokens(&instructions, &turns, &offered, limits.max_tokens);
         let (user_left, client_left) = tokens_left(&principal.login, &client, &limits)?;
         let room = [Some(limits.max_per_question.saturating_sub(input_tokens + output_tokens)), user_left, client_left].into_iter().flatten().min().unwrap_or(u64::MAX);
-        if estimate > room {
+        if estimate > room && !direct_page {
+            if let Some((answer, _)) = page_fallback {
+                out_of_room = true;
+                break answer;
+            }
             if input_tokens + output_tokens == 0 {
                 let seconds = until_tomorrow_utc();
                 return Err(ApiError::new(
@@ -900,6 +985,16 @@ No more lookups are available for this question. Answer now from what the lookup
             input_tokens += reply.input_tokens;
             output_tokens += reply.output_tokens;
             spend(&principal.login, &client, reply.input_tokens + reply.output_tokens);
+            if reply.truncated {
+                out_of_room = true;
+                if let Some((answer, _)) = page_fallback {
+                    break format!("{answer}\n\nI reached the answer limit before I could finish the analysis.");
+                }
+                if reply.text.trim().is_empty() {
+                    break "I reached the answer limit before I could finish. Try asking about one item at a time.".into();
+                }
+                break format!("{}\n\n**Partial answer** · I reached the answer limit.", reply.text.trim_end());
+            }
             if reply.calls.is_empty() || !offer_tools {
                 break reply.text;
             }
@@ -931,7 +1026,7 @@ No more lookups are available for this question. Answer now from what the lookup
                 match (&external, operation) {
                     (Some(chosen), Some(operation)) => {
                         external_calls += 1;
-                        let read = if external_calls > MAX_EXTERNAL || remote_time.is_zero() || remote_bytes == 0 {
+                        let mut read = if external_calls > MAX_EXTERNAL || remote_time.is_zero() || remote_bytes == 0 {
                             McpEvidence::failed(&chosen.choice.provider, operation, "mcp_limit_reached", "No more external reads are allowed for this question.")
                         } else {
                             let read = McpRead { operation: operation.into(), input: input.clone(), question: question.into() };
@@ -959,6 +1054,27 @@ No more lookups are available for this question. Answer now from what the lookup
                                 Err(_) => McpEvidence::failed(&chosen.choice.provider, operation, "mcp_timeout", "The external lookup timed out."),
                             }
                         };
+                        if calls.len() == 1 && !planned_by_model && matches!(operation, "confluence.page" | "confluence.space") {
+                            page_fallback = page_reply(&read, question);
+                            if operation == "confluence.page" && read.content.is_none() {
+                                if let Some(id) = input["page"].as_str() {
+                                    let item = format!("page:{id}");
+                                    if let Some(url) = chosen.choice.links.get(&item) {
+                                        read.links.push(hexdb_core::mcp_client::operations::Link {
+                                            title: format!("Open Confluence page {id}"),
+                                            url: url.clone(),
+                                        });
+                                    }
+                                    page_fallback = Some((
+                                        format!(
+                                            "I couldn't read Confluence page {id}. {}",
+                                            read.message.as_deref().unwrap_or("Check the connection in Integrations.")
+                                        ),
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
                         let result = match &read.content {
                             Some(content) => Ok(finish(json!({ "source": chosen.choice.provider_name, "results": content.get("results").unwrap_or(content) }), cap)),
                             None => Err(read.message.clone().unwrap_or_else(|| "The read failed.".into())),
@@ -994,10 +1110,19 @@ No more lookups are available for this question. Answer now from what the lookup
             };
             results.push(ToolResult { id: id.clone(), content, is_error });
         }
+        if direct_page {
+            if let Some((answer, complete)) = page_fallback.take() {
+                out_of_room = !complete;
+                break answer;
+            }
+        }
         turns.push(Turn::Assistant { text: reply_text, calls });
         turns.push(Turn::Results(results));
 
     };
+    if out_of_room && sources.is_none() {
+        sources = Some(Sources::default());
+    }
     if let Some(sources) = &mut sources {
         sources.complete = !out_of_room && sources.last.values().all(|ok| *ok);
     }

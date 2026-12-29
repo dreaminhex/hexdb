@@ -2503,11 +2503,15 @@ approves it again. *Not offered* means this credential doesn't get the tool, and
 *With Tess.* The Ask Tess page previews the source for the next question.
 *Auto* matches Jira, Confluence and GitHub questions to a single authorized
 source. When several match, choose one. *Lattice only* disables external
-lookups. Ask “What can you see?” for an access summary. A question can use
-one connection. What the provider returns goes to the lattice's AI provider, like
-the data Tess looks up here. The answer lists its sources, this lattice's and the
-provider's apart, with links and the time each was read. If something it needed
-couldn't be read, it says that it's incomplete and why.
+lookups. Ask “What can you see?” for an access summary with links to approved
+issues and pages. Ask for a page by number, such as “What's on page 65958?”
+Tess can also use a reference like “What's its title?” after a single verified
+page. **Auto** previews the source before you send. One question can use one
+connection. Simple title and preview requests can use the approved result
+directly. For other questions, Tess sends the results to the lattice's AI
+provider, like the data it looks up here. The answer lists its sources with
+links and the time of each read. If you scroll up while Tess is writing, choose
+**Latest message** to follow the reply again.
 
 *What protects a credential.* It's encrypted with the lattice key and bound to
 its connection, user and address. No API returns it, and it isn't in errors,
