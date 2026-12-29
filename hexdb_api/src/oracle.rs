@@ -90,6 +90,7 @@ struct ForwardedRead {
     user_id: String,
     connection_id: String,
     provider: String,
+    #[serde(deserialize_with = "read_object")]
     read: ReadFields,
 }
 
@@ -100,6 +101,28 @@ struct ReadFields {
     question: String,
     #[serde(deserialize_with = "one_argument")]
     input: Value,
+}
+
+// Derived struct decoders also accept positional arrays. This protocol requires
+// named fields at both levels so each field is checked and duplicates are errors.
+fn read_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an MCP request object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
 }
 
 // Every approved operation takes one string argument. Read exactly that shape
@@ -130,7 +153,9 @@ fn parse_forwarded_read(body: &[u8]) -> Result<ForwardedRead, ApiError> {
     if body.is_empty() || body.len() > MCP_BODY_LIMIT {
         return Err(invalid());
     }
-    let request: ForwardedRead = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    let request: ForwardedRead = read_object(&mut decoder).map_err(|_| invalid())?;
+    decoder.end().map_err(|_| invalid())?;
     let identifier = |s: &str| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
     if ulid::Ulid::from_string(&request.user_id).is_err()
         || !identifier(&request.connection_id)
@@ -269,6 +294,18 @@ mod tests {
         assert!(parse_forwarded_read(&bytes).is_ok());
         bytes.push(b' ');
         assert!(parse_forwarded_read(&bytes).is_err());
+    }
+
+    #[test]
+    fn forwarded_mcp_reads_require_one_named_request_and_one_named_read() {
+        let mut request = forwarded();
+        let positional = json!([request["user_id"], request["connection_id"], request["provider"], request["read"]]);
+        assert!(parse_forwarded_read(&serde_json::to_vec(&positional).unwrap()).is_err());
+        let trailing = format!("{request} {request}");
+        assert!(parse_forwarded_read(trailing.as_bytes()).is_err());
+        let read = &request["read"];
+        request["read"] = json!([read["operation"], read["question"], read["input"]]);
+        assert!(parse_forwarded_read(&serde_json::to_vec(&request).unwrap()).is_err());
     }
 
     #[test]
