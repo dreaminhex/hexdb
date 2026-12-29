@@ -189,8 +189,25 @@ fn tess_lists_approved_work_without_guessing_and_preserves_public_reads() -> Res
     let partial = req(Method::POST, "/ai/chat", json!({"question":"Simulate a capped answer"}))?;
     assert_eq!(partial["complete"], false, "{partial}");
     assert!(partial["answer"].as_str().unwrap().contains("Useful partial text"));
+    assert!(partial["answer"]
+        .as_str()
+        .unwrap()
+        .contains("The Playground caps each AI reply at **600 tokens**"));
     assert_eq!(partial["tokens"]["output"], 600);
     assert_eq!(partial["steps"], json!([]));
+    configure(&server, json!({"ai.chat.max_tokens_per_answer":1200,"ai.chat.client_daily_tokens":120000}))?;
+    let events = streamed(&server, &visitor, "Simulate a capped answer")?;
+    let (kind, capped) = events.last().unwrap();
+    assert_eq!(kind, "answer", "{events:?}");
+    assert_eq!(capped["complete"], false);
+    let text = capped["answer"].as_str().unwrap();
+    assert!(
+        text.contains("Useful partial text") && text.contains("1200 tokens") && text.contains("share the AI budget"),
+        "{text}"
+    );
+    assert_eq!(capped["tokens"]["output"], 1200);
+    assert_eq!(capped["steps"], json!([]));
+    assert!(capped["left"]["client_today"].as_u64().unwrap() > 80_000);
     let recorded = serde_json::to_string(&*seen.lock().unwrap())?;
     for private in ["PRIVATE", "test-secret", "KAN-12", "KAN-19"] {
         assert!(!recorded.contains(private));
@@ -301,7 +318,7 @@ fn mock_claude() -> Result<(u16, Seen)> {
             let results: Vec<String> = last["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result").filter_map(|c| c["content"].as_str().map(String::from)).collect();
             let reviewing = body["system"].as_str().is_some_and(|s| s.contains("security reviewer"));
             let reply = if last.to_string().contains("Simulate a capped answer") {
-                json!({"content":[{"type":"text","text":"Useful partial text"},{"type":"tool_use","id":"unfinished","name":"count","input":{}}],"stop_reason":"max_tokens","usage":{"input_tokens":9,"output_tokens":600}})
+                json!({"content":[{"type":"text","text":"Useful partial text"},{"type":"tool_use","id":"unfinished","name":"count","input":{}}],"stop_reason":"max_tokens","usage":{"input_tokens":9,"output_tokens":body["max_tokens"]}})
             } else if reviewing {
                 let verdict = json!({ "severity": "medium", "summary": "Repeated failed sign-ins from one address.", "findings": [{ "title": "Password guessing", "severity": "medium", "evidence": "failed sign-ins from 127.0.0.1", "recommendation": "Block the address." }] });
                 json!({ "content": [{ "type": "text", "text": verdict.to_string() }], "stop_reason": "end_turn", "usage": { "input_tokens": 300, "output_tokens": 60 } })

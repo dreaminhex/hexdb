@@ -987,13 +987,12 @@ No more lookups are available for this question. Answer now from what the lookup
             spend(&principal.login, &client, reply.input_tokens + reply.output_tokens);
             if reply.truncated {
                 out_of_room = true;
-                if let Some((answer, _)) = page_fallback {
-                    break format!("{answer}\n\nI reached the answer limit before I could finish the analysis.");
-                }
-                if reply.text.trim().is_empty() {
-                    break "I reached the answer limit before I could finish. Try asking about one item at a time.".into();
-                }
-                break format!("{}\n\n**Partial answer** · I reached the answer limit.", reply.text.trim_end());
+                let partial = if reply.text.trim().is_empty() {
+                    page_fallback.map(|(answer, _)| answer).unwrap_or_default()
+                } else {
+                    reply.text
+                };
+                break capped_answer(&partial, limits.max_tokens, engine.config.security.demo_mode);
             }
             if reply.calls.is_empty() || !offer_tools {
                 break reply.text;
@@ -1140,6 +1139,20 @@ No more lookups are available for this question. Answer now from what the lookup
         )
         .await;
     Ok(ChatAnswer { answer, steps, model, input_tokens, output_tokens, user_left, client_left, sources })
+}
+
+fn capped_answer(partial: &str, limit: u64, demo: bool) -> String {
+    let reason = if demo {
+        format!("The Playground caps each AI reply at **{limit} tokens** to share the AI budget across visitors.")
+    } else {
+        format!("This HexDB lattice limits each AI reply to **{limit} tokens**.")
+    };
+    let notice = format!("{reason} This reply reached that limit. Try asking for one section at a time.");
+    if partial.trim().is_empty() {
+        notice
+    } else {
+        format!("{}\n\n**Partial answer** · {notice}", partial.trim_end())
+    }
 }
 
 /// AI errors as the API reports them (provider problems are 502, budget 429).
