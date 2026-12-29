@@ -236,6 +236,7 @@ function ConnectForm({
     if (!label.trim()) return "Give it a name."
     if (custom && !endpoint.trim()) return "Give the server's address."
     if (auth === "bearer" && !token) return `Paste the ${secretName(provider.id, auth)}.`
+    if (auth === "bearer" && provider.id === "github" && !/^(github_pat_|gh[a-z]_|[0-9a-f]{40}$)/.test(token)) return "That isn't a GitHub token. They start with github_pat_ or ghp_."
     if (account && !clientId) return "Paste the client ID."
     if (auth === "client_credentials" && !clientSecret) return "Paste the client secret."
     return scopeOf(provider, items, site).missing

@@ -786,6 +786,55 @@ fn the_incident_has_exactly_two_reads_and_no_browser_overrides() -> Result<()> {
     assert_no_secret(&server)
 }
 
+/// People know their site and which issues and pages they mean, not cloud and space IDs.
+#[test]
+fn an_atlassian_site_and_its_items_are_enough() -> Result<()> {
+    let mock = SimulatedMcp::start(
+        CURRENT,
+        vec![
+            read_tool("getJiraIssue", &["cloudId", "issueIdOrKey"]),
+            read_tool("getConfluenceContent", &["cloudId", "contentId"]),
+        ],
+        10,
+    )?;
+    mock.require_account("service", MARK, 3600);
+    let server = TestServer::start_with(TestOptions {
+        extra_toml: toml(&mock),
+        ..Default::default()
+    })?;
+    let new = |site: &str| json!({"id":"jira","provider":"atlassian","label":"Jira","auth":"client_credentials","resources":[format!("site:{site}"),"jira:KAN-7","confluence:425985"]});
+    let create = |site: &str| call(&server, None, Method::POST, CONNECTIONS, Some(new(site)));
+    // While external MCP is off, the site isn't asked either.
+    assert_eq!(create("hexdb.atlassian.net")?.status, 403);
+    assert_eq!(mock.received().len(), 0);
+    allow(&server)?;
+    for (site, sent) in [("missing.atlassian.net", 1), ("example.org", 1), ("127.0.0.1/x.atlassian.net", 1)] {
+        assert_eq!(create(site)?.status, 400, "{site}");
+        assert_eq!(mock.received().len(), sent, "{site}");
+    }
+    let made = ok(&server, Method::POST, CONNECTIONS, Some(new("hexdb.atlassian.net")))?;
+    let cloud = "cloud:f4e70953-9c71-44c4-a22f-44596c690863";
+    let scope = json!(["site:hexdb.atlassian.net", "jira:KAN-7", "confluence:425985", cloud]);
+    assert_eq!(made["resources"], scope);
+    let path = format!("{CONNECTIONS}/jira");
+    ok(&server, Method::PUT, &format!("{path}/credential"), Some(account("service", MARK)))?;
+    let approved = reviewed(&server, &path)?;
+    let saved = ok(
+        &server,
+        Method::PATCH,
+        &path,
+        Some(json!({"revision":1,"enabled":true,"operations":approved,"resources":new("hexdb.atlassian.net")["resources"]})),
+    )?;
+    assert_eq!(saved["resources"], scope);
+    let page = json!({"id":"425985","spaceId":"294916","title":"INC-1042 recovery","status":"current",
+        "body":"1. Check the confirmation queue depth\n2. Verify the payment processor status"});
+    mock.queue(McpReply::Json(text_result(&page.to_string())));
+    let read = |page: &str| ok(&server, Method::POST, &format!("{path}/read"), Some(json!({"operation":"confluence.page","input":{"page":page}})));
+    assert_eq!(read("425985")?["content"]["steps"].as_array().map(Vec::len), Some(2));
+    assert_eq!(read("425986")?["code"], "mcp_argument_refused");
+    assert_no_secret(&server)
+}
+
 #[test]
 fn a_new_overseer_uses_the_replicated_grant_and_honors_revocation() -> Result<()> {
     let first = SimulatedMcp::start(CURRENT, vec![tool("getJiraIssue")], 10)?;

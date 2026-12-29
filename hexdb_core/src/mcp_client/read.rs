@@ -96,7 +96,7 @@ pub struct McpToolset {
 }
 
 impl HexDBEngine {
-    fn mcp_enabled(&self) -> bool {
+    pub(super) fn mcp_enabled(&self) -> bool {
         self.config_value(ENABLED) == json!(true)
     }
 
@@ -570,7 +570,7 @@ pub(super) fn check_resources(provider: &str, resources: &[String]) -> Result<()
         .any(|(i, r)| resources[..i].iter().any(|other| other.eq_ignore_ascii_case(r)));
     if provider == "atlassian" && !resources.is_empty() && super::atlassian::scope(resources).is_none() {
         bail!(invalid(
-            "Choose one Atlassian site and its cloud ID, with approved issue keys and space/page IDs."
+            "Give one Atlassian site (site:example.atlassian.net), then each issue (jira:OPS-12) and page (confluence:<page ID>) it may read."
         ));
     }
     if !resources.is_empty() && super::presets::endpoint(provider, "", resources).is_none() {

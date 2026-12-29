@@ -1,6 +1,10 @@
 //! Direct product reads. A connection binds one site and cloud, and lists each
-//! permitted issue and space/page pair. The provider grant alone never sets scope.
+//! permitted issue and page (alone, or pinned to its space). The provider grant alone
+//! never sets scope.
+use super::transport::{check_destination, Failure, Limits};
 use super::Tool;
+use crate::egress;
+use reqwest::Url;
 use serde_json::{json, Map, Value};
 
 pub(super) const ISSUE: &str = "getJiraIssue";
@@ -51,9 +55,58 @@ pub(super) fn valid_resource(s: &str) -> bool {
         Some(("site", site)) => site_name(site),
         Some(("cloud", cloud)) => cloud_id(cloud),
         Some(("jira", key)) => issue_key(key),
-        Some(("confluence", pair)) => pair.split_once('/').is_some_and(|(space, page)| number(space) && number(page)),
+        Some(("confluence", page)) => number(page) || page.split_once('/').is_some_and(|(space, page)| number(space) && number(page)),
         _ => false,
     }
+}
+
+/// The site whose cloud ID is still to be looked up, when that's all that is missing.
+pub(super) fn site_without_cloud(resources: &[String]) -> Option<&str> {
+    let site = one(resources, "site:").filter(|s| site_name(s))?;
+    values(resources, "cloud:").next().is_none().then_some(site)
+}
+
+/// Where a site says which cloud it is, without signing in.
+pub(super) fn tenant_url(site: &str) -> Option<Url> {
+    site_name(site).then(|| Url::parse(&format!("https://{site}/_edge/tenant_info")).ok())?
+}
+
+/// Ask a site for its cloud ID. `None` when there's no such site.
+pub(super) async fn look_up_cloud(url: &Url, private_networks: bool, limits: &Limits) -> Result<Option<String>, Failure> {
+    let work = async {
+        let host = url.host_str().unwrap_or_default().to_string();
+        let (host, addrs) = check_destination(url, &[host], private_networks).await?;
+        let client = egress::pinned_builder(&host, &addrs, limits.total)
+            .connect_timeout(limits.connect)
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| Failure::Unavailable("client"))?;
+        let mut response = client
+            .get(url.clone())
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| if e.is_timeout() { Failure::Timeout } else { Failure::Unavailable("connect") })?;
+        match response.status().as_u16() {
+            200 => {}
+            404 => return Ok(None),
+            429 => return Err(Failure::throttled(None)),
+            300..=399 => return Err(Failure::Blocked),
+            500..=599 => return Err(Failure::Unavailable("server_error")),
+            _ => return Err(Failure::InvalidResponse),
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Unavailable("interrupted"))? {
+            if body.len() + chunk.len() > 4096 {
+                return Err(Failure::TooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let answer: Value = serde_json::from_slice(&body).map_err(|_| Failure::InvalidResponse)?;
+        let id = answer["cloudId"].as_str().filter(|id| cloud_id(id)).ok_or(Failure::InvalidResponse)?;
+        Ok(Some(id.to_string()))
+    };
+    tokio::time::timeout(limits.total, work).await.unwrap_or(Err(Failure::Timeout))
 }
 
 fn values<'a>(resources: &'a [String], prefix: &'static str) -> impl Iterator<Item = &'a str> {
@@ -81,7 +134,7 @@ pub(super) fn ids<'a>(tool: &str, resources: &'a [String]) -> Vec<&'a str> {
     }
     match tool {
         ISSUE => values(resources, "jira:").collect(),
-        PAGE => values(resources, "confluence:").filter_map(|s| s.split_once('/').map(|(_, id)| id)).collect(),
+        PAGE => values(resources, "confluence:").map(|s| s.split_once('/').map_or(s, |(_, id)| id)).collect(),
         _ => vec![],
     }
 }
@@ -90,7 +143,7 @@ pub(super) fn demo_scope(resources: &[String]) -> bool {
     scope(resources) == Some((DEMO_SITE, DEMO_CLOUD))
         && resources.len() == 4
         && one(resources, "jira:") == Some(DEMO_ISSUE)
-        && one(resources, "confluence:") == Some("294916/425985")
+        && matches!(one(resources, "confluence:"), Some("294916/425985" | DEMO_PAGE))
 }
 
 /// Allow only reviewed parameter names. The negotiated schema chooses the
@@ -193,7 +246,7 @@ pub(super) fn project(tool: &str, resource: &str, resources: &[String], value: &
             if value["id"] != resource
                 || value["status"] != "current"
                 || value.get("type").is_some_and(|t| t != "page")
-                || !values(resources, "confluence:").any(|s| s.split_once('/') == Some((space, resource)))
+                || !values(resources, "confluence:").any(|s| s == resource || s.split_once('/') == Some((space, resource)))
             {
                 return None;
             }
