@@ -285,7 +285,16 @@ fn tenant_matches(value: &Value, site: &str, cloud: &str) -> bool {
     if value.get("cloudId").is_some_and(|id| id != cloud) {
         return false;
     }
-    for address in [value.get("self"), value.pointer("/_links/base"), value.get("siteUrl")].into_iter().flatten() {
+    for address in [
+        value.get("self"),
+        value.pointer("/_links/base"),
+        value.get("siteUrl"),
+        value.get("baseUrl"),
+        value.get("webUrl"),
+    ]
+    .into_iter()
+    .flatten()
+    {
         let Some(url) = address.as_str().and_then(|s| reqwest::Url::parse(s).ok()) else {
             return false;
         };
@@ -310,8 +319,19 @@ fn identifier(value: &Value) -> Option<String> {
         .or_else(|| value.as_u64().filter(|n| *n > 0).map(|n| n.to_string()))
 }
 
+// Atlassian's executeRead and direct tools can return a single data envelope.
+// Never search an arbitrary tree for matches or drop scope fields on the outside.
+fn payload(value: &Value) -> Option<&Value> {
+    match value.get("data") {
+        Some(data) if value.as_object()?.len() == 1 && data.is_object() => Some(data),
+        Some(_) => None,
+        None => Some(value),
+    }
+}
+
 pub(super) fn resolve_key(key: &str, resources: &[String], value: &Value) -> Option<String> {
     let (site, cloud) = scope(resources)?;
+    let value = payload(value)?;
     let space = value.get("space").unwrap_or(value);
     if !tenant_matches(value, site, cloud) || !tenant_matches(space, site, cloud) || !space["key"].as_str()?.eq_ignore_ascii_case(key) {
         return None;
@@ -383,12 +403,23 @@ pub(super) fn named_page(content: &Value, question: &str) -> Option<String> {
 
 pub(super) fn project(tool: &str, resource: &str, resources: &[String], value: &Value) -> Option<Value> {
     let (site, cloud) = scope(resources)?;
+    let value = payload(value)?;
     if !ids(tool, resources).contains(&resource) || !tenant_matches(value, site, cloud) {
         return None;
     }
     match tool {
         BOARD | SPACE => collection(tool, resource, value, site, cloud),
         ISSUE => {
+            // getJiraIssue may also supply structuredContent as one Jira node.
+            let value = if let Some(issues) = value.get("issues") {
+                let [node] = issues["nodes"].as_array()?.as_slice() else { return None };
+                if value.as_object()?.len() != 1 || issues.as_object()?.len() != 1 || !tenant_matches(node, site, cloud) {
+                    return None;
+                }
+                node
+            } else {
+                value
+            };
             if value["key"] != resource {
                 return None;
             }
@@ -416,10 +447,13 @@ pub(super) fn project(tool: &str, resource: &str, resources: &[String], value: &
             }
             let title = short_text(&value["title"], 256)?;
             let body = value["body"].as_str().or_else(|| value.pointer("/body/markdown/value")?.as_str()).or_else(|| {
-                value
-                    .pointer("/body/value")?
-                    .as_str()
-                    .filter(|_| value.pointer("/body/representation").is_some_and(|r| r == "markdown"))
+                value.pointer("/body/value")?.as_str().filter(|_| {
+                    value
+                        .pointer("/body/representation")
+                        .or_else(|| value.pointer("/body/format"))
+                        .is_some_and(|r| r == "markdown")
+                        && value.pointer("/body/format").is_none_or(|f| f == "markdown")
+                })
             });
             if site == DEMO_SITE && resource == DEMO_PAGE {
                 if title != "INC-1042 recovery" || space != DEMO_SPACE || !approved_steps(body?) {
@@ -468,6 +502,15 @@ mod tests {
         }
         let rows = json!({"boardId":2,"issues":[{"key":"OPS-11","summary":"Fix","status":"In progress","assignee":"PRIVATE"}],"nextPageToken":"PRIVATE"});
         let kept = project(BOARD, "2", &r, &rows).unwrap();
+        assert_eq!(project(BOARD, "2", &r, &json!({"data":rows})), Some(kept.clone()));
+        for wrong in [
+            json!({"data":rows,"cloudId":"wrong"}),
+            json!({"data":{"boardId":3,"issues":[]}}),
+            json!({"data":{"data":rows}}),
+            json!({"data":{"issues":[],"siteUrl":"https://wrong.atlassian.net"}}),
+        ] {
+            assert!(project(BOARD, "2", &r, &wrong).is_none());
+        }
         assert_eq!(kept["may_have_more"], true);
         assert!(!kept.to_string().contains("PRIVATE"));
         assert!(project(BOARD, "1", &r, &rows).is_none());
@@ -500,6 +543,16 @@ mod tests {
         assert!(demo_scope(&r));
         assert_eq!(project(ISSUE, DEMO_ISSUE, &r, &jira), Some(json!({"status":"To Do"})));
         assert_eq!(project(PAGE, DEMO_PAGE, &r, &page), Some(json!({"steps":STEPS})));
+        assert_eq!(
+            project(ISSUE, DEMO_ISSUE, &r, &json!({"issues":{"nodes":[jira]}})),
+            Some(json!({"status":"To Do"}))
+        );
+        assert!(project(ISSUE, DEMO_ISSUE, &r, &json!({"issues":{"nodes":[jira,jira]}})).is_none());
+        let mut wrapped = json!({"data":page});
+        wrapped["data"]["body"] = json!({"format":"markdown","value":page["body"]});
+        assert_eq!(project(PAGE, DEMO_PAGE, &r, &wrapped), Some(json!({"steps":STEPS})));
+        wrapped["data"]["body"]["format"] = json!("html");
+        assert!(project(PAGE, DEMO_PAGE, &r, &wrapped).is_none());
         for pair in snapshot["pairs"].as_array().unwrap().iter().skip(1) {
             assert!(!ids(ISSUE, &r).contains(&pair["issue"].as_str().unwrap()));
             assert!(!ids(PAGE, &r).contains(&pair["page"].as_str().unwrap()));

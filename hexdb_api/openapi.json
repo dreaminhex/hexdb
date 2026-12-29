@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "HexDB REST API",
-    "version": "3.3.3",
+    "version": "3.3.4",
     "description": "HexDB's REST API. Authenticate with `Authorization: Bearer <API key or session token>` or the `hexdb_session` cookie (admin UI). Errors are `{\"error\": {\"code\", \"message\"}}`. See MANUAL.md for filters, aggregations, permissions and everything else."
   },
   "servers": [
@@ -1890,6 +1890,10 @@
                     "type": "string",
                     "description": "One of the caller's connections from GET /ai/chat"
                   },
+                  "preview_operation": {
+                    "type": "string",
+                    "description": "Preview one authorized preset read without a model call. Supply the approved resource identifier or Learn search terms as question. Omit history and stream."
+                  },
                   "history": {
                     "type": "array",
                     "items": {
@@ -1936,6 +1940,14 @@
                         "type": "object",
                         "additionalProperties": true
                       }
+                    },
+                    "limits": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "preview": {
+                      "type": "object",
+                      "additionalProperties": true
                     }
                   }
                 }

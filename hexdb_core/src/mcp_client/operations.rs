@@ -360,7 +360,12 @@ impl<'a> Operation<'a> {
     /// Keep the fields this operation is for. `None` when the answer isn't what the tool gives.
     pub fn project(&self, reply: &Reply, prepared: &Prepared, resources: &[String]) -> Option<Projected> {
         // Some servers give structured results, others the same JSON as text.
-        let parsed = reply.structured.clone().or_else(|| serde_json::from_str(reply.text.first()?).ok())?;
+        let mut parsed = reply.structured.clone().or_else(|| serde_json::from_str(reply.text.first()?).ok())?;
+        // Some built-ins put the same result in a single data object. Keep
+        // custom schemas and the stricter Atlassian envelope checks separate.
+        if !matches!(self.kind, Kind::Custom(_) | Kind::Atlassian) && parsed.as_object().is_some_and(|o| o.len() == 1) && parsed["data"].is_object() {
+            parsed = parsed["data"].take();
+        }
         match self.kind {
             Kind::Custom(policy) => policy.project(&parsed),
             Kind::Scoped => {
@@ -555,7 +560,8 @@ mod tests {
             { "title": "Elsewhere", "content": null, "contentUrl": "https://learn.microsoft.com.evil.example/a" },
             { "title": "Script", "contentUrl": "javascript:alert(1)" },
         ] });
-        let kept = learn().project(&reply(found), &nothing, &[]).unwrap();
+        let kept = learn().project(&reply(found.clone()), &nothing, &[]).unwrap();
+        assert_eq!(learn().project(&reply(json!({"data":found})), &nothing, &[]).unwrap().content, kept.content);
         assert_eq!(
             kept.links,
             vec![Link {
@@ -587,6 +593,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!((kept.content["tag"].as_str(), kept.links.len()), (Some("v1.2"), 1));
+        assert_eq!(release().project(&reply(json!({"data":answer})), &asked, &[]).unwrap().content, kept.content);
+        assert!(release().project(&reply(json!({"data":answer,"draft":true})), &asked, &[]).is_none());
         assert!(!kept.content.to_string().contains("someone"));
         assert!(!kept.content.to_string().contains("Fixes"));
         assert!(release().project(&reply(json!({"tag_name":"rc","prerelease":true})), &asked, &[]).is_none());
@@ -659,6 +667,16 @@ mod tests {
             };
             let projected = op.project(&reply(result.clone()), &prepared, &resources).unwrap();
             assert!(!projected.content.to_string().contains("MARKER"));
+            let wrapped = Reply {
+                structured: None,
+                text: vec![json!({"data":result}).to_string()],
+            };
+            assert_eq!(op.project(&wrapped, &prepared, &resources).unwrap().content, projected.content, "{provider}");
+            let conflicting = Reply {
+                structured: Some(json!({"data":result,"error":true})),
+                text: wrapped.text,
+            };
+            assert!(op.project(&conflicting, &prepared, &resources).is_none(), "{provider}");
             assert!(op.project(&reply(json!({})), &prepared, &resources).is_none());
             if provider == "stripe" {
                 result["livemode"] = json!(true);

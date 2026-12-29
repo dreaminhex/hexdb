@@ -175,10 +175,20 @@ export interface ChatStatus {
   enabled: boolean
   max_question_chars: number
   left: { user_today: number | null; client_today: number | null }
+  limits?: { user_daily: number; client_daily: number; per_reply: number }
   /** External MCP connections this user may choose for a question; absent when there are none. */
   mcp_connections?: McpChoice[]
   /** Who the lookups' results go to, given with `mcp_connections`. */
   ai_provider?: string
+}
+
+export interface SourcePreview {
+  operation: string
+  resource: string | null
+  code: string | null
+  message: string | null
+  content: Record<string, unknown> | null
+  links: { title: string; url: string }[]
 }
 
 export interface McpChoice {
@@ -219,6 +229,7 @@ export interface ChatAnswer {
   model: string
   tokens: { input: number; output: number }
   left: ChatStatus["left"]
+  limits?: ChatStatus["limits"]
 }
 
 export interface ResolvedGrant {
@@ -1816,6 +1827,8 @@ export const api = {
   reconcileDelivery: (partition: number, body: { action: "release_hold"; restored: "resume" | "mark_unknown"; confirm: true } | { action: "resume_capture"; confirm: true }) =>
     request<unknown>("POST", `/integrations/delivery/${partition}/reconcile`, body),
   me: () => request<Me>("GET", "/auth/me"),
+  previewSource: (id: string, operation: string, resource: string) =>
+    request<{ preview: SourcePreview }>("POST", "/ai/chat", { mcp_connection_id: id, preview_operation: operation, question: resource }).then((r) => r.preview),
   chatStatus: () => request<ChatStatus>("GET", "/ai/chat"),
   quota: () => request<QuotaView>("GET", "/auth/quota"),
   shares: (all = false) => request<{ shares: ShareLink[] }>("GET", `/shares${all ? "?all=true" : ""}`),

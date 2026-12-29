@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
-import { IconAlertTriangle, IconArrowDown, IconExternalLink, IconSend, IconTool, IconTrash } from "@tabler/icons-react"
+import { IconAlertTriangle, IconArrowDown, IconArrowUpRight, IconExternalLink, IconSend, IconTool, IconTrash } from "@tabler/icons-react"
 
+import { SourceExplorer } from "@/components/source-explorer"
 import { McpSignIn } from "@/components/mcp-sign-in"
 import { TessIcon } from "@/components/tess-icon"
 import { Badge } from "@/components/ui/badge"
@@ -27,7 +28,7 @@ const EXAMPLES = ["What's in this database?", "Which five orders have the highes
 /** Inline Markdown: **bold** and `code`. Built from React elements, never HTML. */
 function inline(text: string, links: ReadonlySet<string>): ReactNode[] {
   return text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[(?:Jira issue|Confluence page) [\w-]+\]\(https:\/\/[^\s)]+\))/g).map((part, i) => {
-    // Only grant links furnished by chat status are clickable here. Arbitrary
+    // Only links verified by HexDB for this message or chat status are clickable. Arbitrary
     // URLs in user, provider or model text stay inert.
     const link = /^\[([^\]]+)\]\((https:\/\/[^\s)]+)\)$/.exec(part)
     if (link && links.has(link[2])) {
@@ -117,6 +118,7 @@ const FAILURES: Record<string, string> = {
   mcp_throttled: "the provider is limiting requests",
   mcp_timeout: "it didn't answer in time",
   mcp_unavailable: "it couldn't be reached",
+  mcp_invalid_response: "HexDB couldn’t verify the returned data",
   mcp_limit_reached: "its limit for now is used up",
   mcp_tool_changed: "the provider changed this tool, and an administrator has to review it",
   mcp_operation_not_approved: "an administrator hasn't approved this read",
@@ -127,7 +129,7 @@ const FAILURES: Record<string, string> = {
 const isWebLink = (url: string) => /^https:\/\//i.test(url)
 
 /** Where an answer's facts came from: this lattice and the other service, kept apart. */
-function Sources({ sources, complete, names }: { sources: AnswerSource[]; complete: boolean; names: Map<string, string> }) {
+function Sources({ sources, complete, names, content }: { sources: AnswerSource[]; complete: boolean; names: Map<string, string>; content: string }) {
   const local = [...new Set(sources.flatMap((s) => (s.kind === "local" && s.ok ? [s.tessellation ?? "this lattice"] : [])))]
   const external = [...new Map(sources.filter((s) => s.kind === "external").map((s) => [[s.connection, s.operation, s.resource, s.code].join("/"), s])).values()]
   return (
@@ -149,7 +151,7 @@ function Sources({ sources, complete, names }: { sources: AnswerSource[]; comple
             {s.resource ? ` · ${s.operation === "jira.board" ? "Jira board " : s.operation === "confluence.space" ? "Confluence space " : ""}${s.resource}` : ""}
             {s.ok ? (s.retrieved_at ? `, read ${new Date(s.retrieved_at).toLocaleString()}` : "") : ` · ${s.operation === "learn.search" && s.code === "mcp_argument_refused" ? "use search words from your question" : FAILURES[s.code ?? ""] ?? "its answer couldn't be used"}`}
           </p>
-          {s.links.filter((l) => isWebLink(l.url)).map((l) => (
+          {s.links.filter((l) => isWebLink(l.url) && !content.includes(`](${l.url})`)).map((l) => (
             <a key={l.url} href={l.url} target="_blank" rel="noopener noreferrer" className="hover:text-foreground inline-flex items-center gap-1 underline underline-offset-2">
               {l.title} <IconExternalLink className="size-3 shrink-0" aria-label="(opens in a new tab)" />
             </a>
@@ -186,7 +188,17 @@ export function AskPage() {
   }
 
   useEffect(() => {
-    api.chatStatus().then(setStatus, (e) => setStatusError(errorMessage(e)))
+    let active = true
+    const refresh = () => {
+      void api.chatStatus().then((next) => {
+        if (!active) return
+        setStatus(next)
+        setStatusError(null)
+      }, (e) => { if (active) setStatusError(errorMessage(e)) })
+    }
+    refresh()
+    window.addEventListener("focus", refresh)
+    return () => { active = false; window.removeEventListener("focus", refresh) }
   }, [])
   // Keep scrolling local to the transcript. Observe the viewport too so that
   // resizing the composer or keyboard keeps the last message above the input.
@@ -194,7 +206,7 @@ export function AskPage() {
     const el = transcript.current
     if (!el) return
     const observer = new ResizeObserver(() => {
-      if (follow.current) {
+      if (follow.current && el.querySelector("[data-message]")) {
         el.scrollTop = el.scrollHeight
         pinnedTop.current = el.scrollTop
       }
@@ -204,7 +216,9 @@ export function AskPage() {
   }, [])
   useLayoutEffect(() => {
     const el = transcript.current
-    if (!el || !follow.current) return
+    if (!el) return
+    if (!messages.length) { el.scrollTop = 0; pinnedTop.current = 0; return }
+    if (!follow.current) return
     // A chunk can arrive between a manual scroll and the next scroll event.
     if (el.scrollTop < pinnedTop.current - 1 && el.scrollHeight - el.clientHeight - el.scrollTop > 24) {
       follow.current = false
@@ -231,10 +245,10 @@ export function AskPage() {
   ]
   const names = new Map(connections.map((c) => [c.id, c.label]))
 
-  const send = async (text: string) => {
+  const send = async (text: string, selected?: McpChoice) => {
     const q = text.trim()
-    if (!q || busy || blocked) return
-    const submitted = context ? `${q} (Confluence page ${context.id})` : q
+    if (!q || busy || (!selected && blocked)) return
+    const submitted = !selected && context ? `${q} (Confluence page ${context.id})` : q
     latest()
     const history = messages.filter((m) => !m.failed).map((m) => ({ role: m.role, content: m.content }))
     setMessages((m) => [...m, { role: "user", content: q }, { role: "assistant", content: "", streaming: true }])
@@ -245,18 +259,18 @@ export function AskPage() {
     // The answer in progress is always the last message.
     const update = (change: (last: Message) => Message) => setMessages((m) => [...m.slice(0, -1), change(m[m.length - 1])])
     try {
-      const answer = await api.chatStream(submitted, history, chosen?.id ?? null, (event) => {
+      const answer = await api.chatStream(submitted, history, selected?.id ?? chosen?.id ?? null, (event) => {
         if (event.kind === "text") {
           setLookup(null)
           update((last) => ({ ...last, content: last.content + event.text }))
         } else {
           // What came before a lookup was the AI thinking aloud, not the answer.
-          setLookup(event.tool.startsWith("external_") ? (chosen?.label ?? "the external service") : event.tessellation ? `${event.tool} in ${event.tessellation}` : event.tool)
+          setLookup(event.tool.startsWith("external_") ? (selected?.label ?? chosen?.label ?? "the external service") : event.tessellation ? `${event.tool} in ${event.tessellation}` : event.tool)
           update((last) => ({ ...last, content: "" }))
         }
       })
       update(() => ({ role: "assistant", content: answer.answer || "(no answer)", steps: answer.steps, complete: answer.complete, sources: answer.sources }))
-      setStatus((s) => (s ? { ...s, left: answer.left } : s))
+      setStatus((s) => (s ? { ...s, left: answer.left, limits: answer.limits ?? s.limits } : s))
     } catch (e) {
       update(() => ({ role: "assistant", content: errorMessage(e), failed: true }))
     } finally {
@@ -266,9 +280,19 @@ export function AskPage() {
   }
 
   const left = status?.left
-  const remaining = [left?.user_today, left?.client_today].filter((n): n is number => typeof n === "number")
+  const client = left?.client_today != null && (left.user_today == null || left.client_today <= left.user_today)
+  const remaining = client ? left?.client_today : left?.user_today
+  const daily = client ? status?.limits?.client_daily : status?.limits?.user_daily
   return (
     <div className="relative mx-auto flex min-h-0 w-full max-w-3xl min-w-0 flex-1 flex-col gap-3 overflow-hidden px-3 pb-3 sm:px-5 sm:pb-5">
+      {connections.length > 0 && <div className="flex items-center justify-between gap-2 border-b pt-3 pb-2">
+        <span className="text-muted-foreground truncate text-xs">{ready.length} {ready.length === 1 ? "source" : "sources"} ready</span>
+        <SourceExplorer disabled={busy} onAsk={(id, q) => {
+          const source = ready.find(s => s.id === id)
+          if (source) void send(q,source)
+          else setStatusError("This source changed. Refresh to check your access.")
+        }} />
+      </div>}
       {statusError && <p className="text-destructive text-sm">{statusError}</p>}
       {status && !status.enabled && (
         <Card>
@@ -293,31 +317,37 @@ export function AskPage() {
         }}
       >
         {messages.length === 0 && status?.enabled && (
-          <div className="text-muted-foreground flex flex-col items-center gap-3 py-4 text-sm">
-            <TessIcon full className="size-20" />
+          <div className="text-muted-foreground my-auto flex flex-col items-center gap-3 py-2 text-sm">
+            <TessIcon full className="size-14 sm:size-16" />
             <div className="text-center">
               <p className="text-foreground text-lg font-medium">Hi, I'm Tess.</p>
               <p>Ask about this lattice{connections.length ? " or your connected sources" : ""}.</p>
             </div>
-            <div className="flex flex-wrap justify-center gap-2">
-              {(examples.length > 1 && connection !== LOCAL ? examples : EXAMPLES).map((e) => (
-                <Button key={e} variant="outline" size="sm" onClick={() => { setQuestion(e); if (connection !== LOCAL) setConnection(null) }}>
-                  {e}
-                </Button>
-              ))}
+            <div className="mt-1 grid w-full max-w-lg gap-2 sm:grid-cols-2">
+              {(examples.length > 1 && connection !== LOCAL ? examples : EXAMPLES).map((e) => {
+                const targets = candidates(e, ready)
+                const source = targets.length === 1 ? targets[0] : undefined
+                return (
+                  <button key={e} type="button" disabled={busy} className="group hover:bg-muted/50 hover:border-foreground/30 flex min-w-0 items-center justify-between gap-3 rounded-xl border p-3.5 text-left transition-colors"
+                    onClick={() => {
+                      if (targets.length > 1 || question.trim() || (connection && source?.id !== connection)) { setQuestion(e); if(connection !== LOCAL) setConnection(null) }
+                      else void send(e, source)
+                    }}>
+                    <span className="grid gap-1">
+                      <span className="text-xs">{source?.label ?? (targets.length > 1 ? "Choose a source" : "This lattice")}</span>
+                      <span className="text-foreground text-sm leading-snug font-medium">{e}</span>
+                    </span>
+                    <IconArrowUpRight aria-hidden="true" className="group-hover:text-primary size-4 shrink-0" />
+                  </button>
+                )
+              })}
             </div>
-            {ready.length > 0 && connection !== LOCAL && !chosen && (
-              <div className="mt-3 grid w-full max-w-md gap-2 rounded-xl border p-4 text-xs">
-                <h3 className="text-foreground text-sm font-medium">What I can read</h3>
-                {ready.map((c) => <div key={c.id} className="leading-relaxed break-words"><span className="text-foreground font-medium">{c.label}</span> · {scopeSummary(c)}</div>)}
-              </div>
-            )}
           </div>
         )}
         {messages
           .filter((m) => !(m.streaming && !m.content))
           .map((m, i) => (
-            <div key={i} className={cn("flex gap-2", m.role === "user" ? "justify-end" : "justify-start")}>
+            <div key={i} data-message className={cn("flex gap-2", m.role === "user" ? "justify-end" : "justify-start")}>
               {m.role === "assistant" && (
                 <>
                   <TessIcon className="mt-1 size-7" thinking={m.streaming} />
@@ -331,8 +361,8 @@ export function AskPage() {
                   m.failed && "border-destructive/40 bg-destructive/10 text-destructive border text-sm",
                 )}
               >
-                {m.role === "user" || m.failed ? <span className="whitespace-pre-wrap">{m.content}</span> : <Answer text={m.content} links={links} />}
-                {m.sources && <Sources sources={m.sources} complete={m.complete !== false} names={names} />}
+                {m.role === "user" || m.failed ? <span className="whitespace-pre-wrap">{m.content}</span> : <Answer text={m.content} links={new Set([...links, ...(m.sources ?? []).flatMap((s) => s.kind === "external" && s.ok && s.provider === "atlassian" ? s.links.filter((l) => isWebLink(l.url)).map((l) => l.url) : [])])} />}
+                {m.sources && <Sources content={m.content} sources={m.sources} complete={m.complete !== false} names={names} />}
                 {m.steps && m.steps.length > 0 && (
                   <details className="text-muted-foreground mt-2 text-xs">
                     <summary className="cursor-pointer">
@@ -413,18 +443,19 @@ export function AskPage() {
               {blocked ? (matches.length > 1 ? "More than one source matches. Choose one above for this question." : "This source needs a connection. Sign in or choose another source.") :
               chosen ? <>
                 <p className="text-foreground truncate font-medium" title={scopeSummary(chosen)}>{chosen.label} · {context ? `Confluence page ${context.id}` : scopeSummary(chosen)}</p>
-                <p>{chosen.provider === "atlassian" || chosen.provider === "github" ? "Only approved identifiers go to the source." : "Search terms may go to this source."} Results go to {status?.ai_provider ? AI_NAMES[status.ai_provider] ?? status.ai_provider : "the lattice’s AI provider"}.</p>
-              </> : connection === LOCAL ? "External reads are off." : "Tess matches Jira, Confluence and GitHub as you type. Other questions stay on this lattice unless you choose a source."}
+                <p>{chosen.provider === "atlassian" || chosen.provider === "github" ? "Only approved identifiers go to the source." : "Search terms may go to this source."} Results may go to {status?.ai_provider ? AI_NAMES[status.ai_provider] ?? status.ai_provider : "the lattice’s AI provider"}.</p>
+              </> : connection === LOCAL ? "External reads are off." : "Auto selects a matching source as you type. Choose Lattice only to keep external reads off."}
             </div>
             {connections.filter((c) => c.state !== "ready" && c.auth === "oauth").map((c) => (
               <McpSignIn key={c.id} id={c.id} label={c.label} onDone={() => void api.chatStatus().then(setStatus, () => undefined)} />
             ))}
           </div>
         )}
-        {remaining.length > 0 && (
+        {remaining != null && (
           <div className="text-muted-foreground text-xs">
-            <Badge variant="outline" className="max-w-full font-normal whitespace-normal" title="Daily allowances reset at midnight UTC.">
-              {formatNumber(Math.min(...remaining))} tokens left today · resets at midnight UTC
+            <Badge variant="outline" className="max-w-full font-normal whitespace-normal" title={client ? "Daily allowance for this client address, shared by people using the same address." : "Daily allowance for this signed-in account."}>
+              {formatNumber(remaining)}{daily ? ` of ${formatNumber(daily)}` : ""} tokens left today · resets at midnight UTC
+              {status?.limits?.per_reply ? ` · ${formatNumber(status.limits.per_reply)} per AI reply` : ""}
             </Badge>
           </div>
         )}
