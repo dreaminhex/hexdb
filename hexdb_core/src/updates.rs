@@ -340,7 +340,7 @@ pub async fn hand_over_before_stopping(engine: &HexDBEngine, limit: Duration) {
     }
     info!("🤝 Handing the Overseer role over before stopping...");
     let started = Instant::now();
-    match tokio::time::timeout(limit, step_down(engine)).await {
+    match tokio::time::timeout(limit, step_down(engine, None)).await {
         Ok(Ok(())) => {
             let overseer = engine.peers.lock().await.iter().find(|p| p.status == "active" && p.hex.role == crate::network::discovery::ROLE_OVERSEER && engine.in_my_group(&p.hex.id)).map(|p| p.hex.name.clone());
             info!("🤝 '{}' is the Overseer now ({} ms); stopping.", overseer.unwrap_or_default(), started.elapsed().as_millis());
@@ -355,19 +355,20 @@ static HAND_BACK_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
 static HANDING_BACK: AtomicBool = AtomicBool::new(false);
 const HAND_BACK_RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// Hand the Overseer role over now (`step_down`), and carry on as a replica.
+/// Hand the Overseer role over now (`step_down`) to `to`, which must still hold
+/// every slice when it comes to it, and carry on as a replica.
 /// Audited as `lattice.handover` with `reason`. One handover at a time.
-pub(crate) async fn hand_over(engine: &HexDBEngine, to: &str, reason: &str) -> anyhow::Result<()> {
+pub(crate) async fn hand_over(engine: &HexDBEngine, to: &PeerHex, reason: &str) -> anyhow::Result<()> {
     if HANDING_BACK.swap(true, AtomicOrdering::Relaxed) {
         anyhow::bail!("a handover is already running");
     }
-    let result = step_down(engine).await;
+    let result = step_down(engine, Some(&to.id)).await;
     STEPPING_DOWN.store(false, AtomicOrdering::Relaxed);
     WITHDRAWN.store(false, AtomicOrdering::Relaxed);
     HANDING_BACK.store(false, AtomicOrdering::Relaxed);
     if result.is_ok() {
-        info!("🤝 Handed the Overseer role to '{}'.", to);
-        engine.audit("system", "lattice.handover", to, serde_json::json!({ "reason": reason })).await;
+        info!("🤝 Handed the Overseer role to '{}'.", to.name);
+        engine.audit("system", "lattice.handover", &to.name, serde_json::json!({ "reason": reason })).await;
     }
     result
 }
@@ -397,12 +398,12 @@ pub async fn hand_over_to_preferred(engine: &HexDBEngine) {
             // Sliced: it must hold every slice, or it would have to collect the rest first.
             .filter(|p| !p.hex.slicing || p.hex.slices_held == crate::slicing::ALL_SLICES)
             .find(|p| engine.replica_applied(&p.hex.id).is_some_and(|applied| applied >= head))
-            .map(|p| p.hex.name.clone())
+            .map(|p| (p.hex.id.clone(), p.hex.name.clone()))
     };
-    let Some(preferred) = preferred else { return };
+    let Some((preferred_id, preferred)) = preferred else { return };
     HANDING_BACK.store(true, AtomicOrdering::Relaxed);
     info!("🤝 '{}' prefers to lead and has every change; handing the Overseer role to it...", preferred);
-    let result = step_down(engine).await;
+    let result = step_down(engine, Some(&preferred_id)).await;
     // This hex keeps running, as a replica: it takes writes (forwarding them) and is a candidate again.
     STEPPING_DOWN.store(false, AtomicOrdering::Relaxed);
     WITHDRAWN.store(false, AtomicOrdering::Relaxed);
@@ -751,7 +752,7 @@ async fn update_self(engine: &HexDBEngine, config: &UpdatesConfig, me: &PeerHex,
     }
     if engine.peers.lock().await.iter().any(|p| p.status == "active" && engine.in_my_group(&p.hex.id)) {
         set_step(&me.id, "handing over");
-        step_down(engine).await?;
+        step_down(engine, None).await?;
     }
     set_step(&me.id, "updating");
     info!("⬆️  Updating this hex ({}) to HexDB {}; it restarts on the new release.", me.name, target);
@@ -771,7 +772,13 @@ async fn update_self(engine: &HexDBEngine, config: &UpdatesConfig, me: &PeerHex,
 /// lattice to elect someone else now rather than at its next discovery round.
 /// The order matters: a replica elected before it caught up would lack the
 /// last writes.
-async fn step_down(engine: &HexDBEngine) -> anyhow::Result<()> {
+///
+/// With `full_copy` (a hex's ID), only while that hex holds every slice: it's
+/// asked again once writes have stopped, because what it said at the last
+/// discovery round may be out of date (it was just giving slices back). Without
+/// every slice it would have to collect the rest, with writes and queries
+/// waiting, so this hex keeps its role instead.
+async fn step_down(engine: &HexDBEngine, full_copy: Option<&str>) -> anyhow::Result<()> {
     STEPPING_DOWN.store(true, AtomicOrdering::Relaxed);
     // Writes already past the check finish committing.
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -806,7 +813,15 @@ async fn step_down(engine: &HexDBEngine) -> anyhow::Result<()> {
         }
         let caught_up = replicas.iter().all(|id| engine.replica_applied(id).is_some_and(|applied| applied >= head));
         if caught_up && engine.changes.published_seq() == head {
-            break;
+            let Some(id) = full_copy else { break };
+            crate::network::discovery::elect_now(engine).await;
+            if !holds_every_slice(&engine.peers.lock().await, id, engine.owned_slices()) {
+                anyhow::bail!("it no longer keeps every slice, so this hex kept its role");
+            }
+            // Nothing was committed while asking.
+            if engine.changes.published_seq() == head {
+                break;
+            }
         }
         if Instant::now() > deadline {
             anyhow::bail!("the replicas didn't catch up within a minute, so this hex kept its role");
@@ -829,9 +844,31 @@ async fn step_down(engine: &HexDBEngine) -> anyhow::Result<()> {
     }
 }
 
+/// True if the hex with this ID is active and holds all of `owned`.
+fn holds_every_slice(peers: &[crate::network::discovery::LatticeMember], id: &str, owned: crate::slicing::SliceMask) -> bool {
+    peers.iter().any(|p| p.hex.id == id && p.status == "active" && (!p.hex.slicing || p.hex.slices_held & owned == owned))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_copy_is_an_active_hex_with_every_slice() {
+        use crate::slicing::ALL_SLICES;
+        let member = |status: &str, slicing: bool, held: u64| {
+            let mut hex: PeerHex = serde_json::from_value(serde_json::json!({ "id": "A", "name": "a", "role": "Harvester", "lattice": "l", "ip": "x" })).unwrap();
+            hex.slicing = slicing;
+            hex.slices_held = held;
+            vec![crate::network::discovery::LatticeMember { hex, last_seen: crate::clock::UtcTime::now(), status: status.into(), missed: 0 }]
+        };
+        assert!(holds_every_slice(&member("active", true, ALL_SLICES), "A", ALL_SLICES));
+        assert!(!holds_every_slice(&member("active", true, ALL_SLICES >> 1), "A", ALL_SLICES), "one slice short");
+        assert!(!holds_every_slice(&member("lost", true, ALL_SLICES), "A", ALL_SLICES));
+        assert!(!holds_every_slice(&member("active", true, ALL_SLICES), "B", ALL_SLICES), "another hex");
+        assert!(holds_every_slice(&member("active", true, 0b11), "A", 0b11), "every slice its partition owns");
+        assert!(holds_every_slice(&member("active", false, 0), "A", ALL_SLICES), "without slicing every replica is a full copy");
+    }
 
     #[test]
     fn the_release_email_shows_versions_and_notes() {

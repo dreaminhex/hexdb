@@ -1248,8 +1248,17 @@ impl Follower {
         }
 
         let held = self.session.as_ref().map_or(held, |s| s.held);
-        let lost = held & !wanted;
+        let mut lost = held & !wanted;
         if lost != 0 {
+            // Decide on how things are now, not at the last discovery round: the Overseer may have
+            // started retiring (its successor keeps everything), and another replica may have given
+            // up the very slices it's counted on for.
+            crate::retire::refresh(&engine).await;
+            crate::network::discovery::elect_now(&engine).await;
+            lost = held & !self.wanted_slices(overseer).await;
+        }
+        // Elected meanwhile: an Overseer gives nothing up.
+        if lost != 0 && !engine.is_writable() {
             // Give up a slice only when enough other live replicas hold it.
             let copies = overseer.hex.slice_copies.max(1);
             let me = engine.id.to_string();
