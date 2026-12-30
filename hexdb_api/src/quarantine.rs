@@ -40,6 +40,26 @@ pub async fn rescan(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     Ok((StatusCode::ACCEPTED, Json(json!({ "rescan": "started" }))).into_response())
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestScanner {
+    /// The ClamAV to try (as `files.clamav_address`); empty: the one in use.
+    #[serde(default)]
+    address: String,
+}
+
+/// `POST /quarantine/test-scanner`: whether a ClamAV answers, and its version and
+/// signatures, before (or after) it's saved as `files.clamav_address`.
+pub async fn test_scanner(State(engine): Engine, Auth(principal): Auth, Json(body): Json<TestScanner>) -> ApiResult {
+    principal.require_admin()?;
+    match engine.test_clamav(Some(&body.address)).await {
+        Ok(version) => Ok(Json(json!({ "ok": true, "version": version })).into_response()),
+        // Not an address, or no scanner to test: a plain 400.
+        Err(e) if matches!(e.downcast_ref::<hexdb_core::EngineError>(), Some(hexdb_core::EngineError::Invalid(_))) => Err(e.into()),
+        Err(e) => Ok(Json(json!({ "ok": false, "error": format!("{:#}", e) })).into_response()),
+    }
+}
+
 /// `DELETE /quarantine/{id}`: delete a quarantined file for good. Audited.
 pub async fn delete(Path(id): Path<String>, State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_admin()?;

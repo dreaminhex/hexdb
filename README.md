@@ -298,23 +298,23 @@ Every command takes `--config <path>`. The config is otherwise found through `HE
 
 The admin UI is served at `/ui/`. Users see only the pages their roles allow.
 
-| Page | What it does |
+Each menu entry is one job; its pages are tabs at the top. The search box (Ctrl+K) finds any page or setting by everyday words.
+
+| Menu | What it does |
 | --- | --- |
-| Dashboard | Live document, memory, disk and operation figures; activity charts; vertex health; the lattice, with each hex's version and a mark on those that need an update, and "Add a hex" for joining new servers; flush and back up; on HexDB Enterprise, rolling updates one hex at a time |
-| Queries | GraphQL and SQL consoles with completion, examples and history |
-| Tessellations | Create and delete tessellations; manage indexes (with analyzer choice and index suggestions) and schemas (with version history and rollback) |
-| Schemas | Every tessellation's schema: version history, rollback, migration progress, and a JSON editor for the next version, saved to apply now or later |
-| Documents | Browse with filters and sorting; create, edit and delete documents (files tessellations too, to filter on their metadata) |
-| Files | Folders, thumbnails, search, uploads, previews and an audio player, metadata and AI tags, versions and the trash |
-| Streams | Create streams, publish, read messages, and watch consumer groups and deliveries |
-| Functions | Create and run functions; manage schedules and triggers |
-| Users, Roles | Accounts, temporary passwords that must be changed at the next sign-in, role grants, user attributes, custom roles with row filters, hidden and masked fields, MFA resets |
-| Audit Trail | Security events, filterable by user, action and time |
-| Plugins | Loaded plugins, their state and deliveries |
-| Logs | The server log, tailed live |
-| Configuration | Lattice-wide file storage and AI settings, write-only secrets, AI usage and estimates, each hex's applied version, history and rollback |
-| Settings | This hex's runtime settings and its effective configuration |
-| Account | Your password, MFA and API keys |
+| Home | Live document, memory, disk and operation figures; activity charts; vertex health; the lattice, with each hex's version and "Add a hex" for joining new servers; flush and back up |
+| Ask Tess | Questions about your data in plain words, once an AI provider is set |
+| Query | GraphQL and SQL consoles with completion, examples and history; the slowest queries and the indexes they need |
+| Data | Tessellations with their indexes; documents, with filters and sorting; schemas, with version history and rollback; the trash, with restore |
+| Files | Folders, thumbnails, search, uploads, previews, metadata, versions; approvals, shared links and the malware quarantine |
+| Automation | Functions with schedules and triggers, streams and queues |
+| People | Accounts, temporary passwords, MFA resets, roles with row filters and hidden or masked fields, and where people sign in from |
+| Security | The audit trail, AI security reviews and blocked addresses |
+| Connections | Integrations (Slack, HubSpot, sources for Tess) and plugins |
+| Servers | Updates, partitions and the live server log |
+| Settings | Email, malware scanning, AI, backups, alerts, sign-in, limits and more, in plain words, with a history you can roll back |
+
+Your password, MFA and API keys are under your name, at the bottom of the menu.
 
 ## Drivers
 

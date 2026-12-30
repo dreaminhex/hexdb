@@ -74,7 +74,7 @@ export function PartitionsPage() {
   const cutAge = p.last_cut_ms ? Math.max(0, Math.round((Date.now() - p.last_cut_ms) / 1000)) : null
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
       {confirm && (
         <form
           className="flex flex-col gap-2 rounded-md border p-3 text-sm"
@@ -100,7 +100,7 @@ export function PartitionsPage() {
           <CardTitle>Partitions</CardTitle>
           <CardDescription>
             {!p.enabled
-              ? "Partitioning is off (partitioning.enabled)."
+              ? "Your data isn't split: every server holds all of it. Splitting is for data too big for one server, and is turned on in the config file (partitioning.enabled)."
               : p.partitions.length === 1
                 ? "This lattice is one partition: every hex holds every slice."
                 : `Map epoch ${p.epoch}. Each partition owns some of the 64 slices and has its own Overseer.${cutAge !== null ? ` Last cut ${cutAge} s ago.` : ""}`}

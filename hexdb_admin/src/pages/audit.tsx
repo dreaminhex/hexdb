@@ -1,6 +1,7 @@
 import { useState } from "react"
 import { IconChevronLeft, IconChevronRight, IconSearch } from "@tabler/icons-react"
 
+import { HowItWorks } from "@/components/how-it-works"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -75,10 +76,10 @@ export function AuditPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
-      <p className="text-muted-foreground min-w-0 flex-1 text-sm">
+      <HowItWorks>
         Every hex records sign-ins, credential and permission changes, schema changes, maintenance and refused requests here. Events are kept
         for <code>security.audit_retention_days</code> and replicate across the lattice like any other data.
-      </p>
+      </HowItWorks>
       <div className="flex flex-wrap items-center gap-2">
         <Select value={area} onValueChange={(v) => setFilter("area", v)}>
           <SelectTrigger className="w-56" aria-label="Area">

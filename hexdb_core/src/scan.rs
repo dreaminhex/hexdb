@@ -93,6 +93,37 @@ impl ClamdAddress {
     }
 }
 
+/// The port clamd listens on unless it's told otherwise.
+const CLAMD_PORT: u16 = 3310;
+
+/// A ClamAV address as an administrator types it (`scanner`, `scanner:3310`,
+/// `tcp://10.0.0.5:3310`, `[fd00::5]`), as `host:port`. The port is 3310 unless given.
+pub fn clamav_address(text: &str) -> Result<String> {
+    let bad = || anyhow::anyhow!("ClamAV's address must be a server name or IP address, with the port if it isn't {} (e.g. scanner.internal:{}).", CLAMD_PORT, CLAMD_PORT);
+    let text = text.trim();
+    let text = text.strip_prefix("tcp://").unwrap_or(text).trim_end_matches('/');
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or_else(bad)?;
+        host.parse::<std::net::Ipv6Addr>().map_err(|_| bad())?;
+        (format!("[{}]", host), after.strip_prefix(':').or(after.is_empty().then_some("")).ok_or_else(bad)?)
+    } else if text.parse::<std::net::Ipv6Addr>().is_ok() {
+        (format!("[{}]", text), "")
+    } else {
+        let (host, port) = match text.split_once(':') {
+            Some((_, "")) => return Err(bad()),
+            Some(parts) => parts,
+            None => (text, ""),
+        };
+        let valid = !host.is_empty() && host.len() <= 253 && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        if !valid {
+            return Err(bad());
+        }
+        (host.to_string(), port)
+    };
+    let port = if port.is_empty() { CLAMD_PORT } else { port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(bad)? };
+    Ok(format!("{}:{}", host, port))
+}
+
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
@@ -363,6 +394,20 @@ impl Scanner {
         }))
     }
 
+    /// This scanner with the ClamAV at `address` in place of the hex's own: the lattice
+    /// setting `files.clamav_address`, which every hex shares.
+    pub fn with_clamav(&self, address: &str) -> Result<Scanner> {
+        let clamd = Clamd::new(ClamdAddress::Tcp(clamav_address(address)?), self.timeout);
+        Ok(Scanner {
+            clamd: tokio::sync::OnceCell::new_with(Some(Some(clamd))),
+            timeout: self.timeout,
+            #[cfg(feature = "yara")]
+            yara: self.yara.clone(),
+            max_bytes: self.max_bytes,
+            yara_max_bytes: self.yara_max_bytes,
+        })
+    }
+
     /// ClamAV, once known: with `clamd = "auto"`, the first call looks for one on this
     /// machine. Once found it's required like a configured one (uploads are held while
     /// it's down); without one, YARA-X scans alone.
@@ -399,9 +444,9 @@ impl Scanner {
         #[cfg(not(feature = "yara"))]
         let yara = false;
         Some(if yara {
-            "ClamAV isn't configured: uploads are scanned by HexDB's built-in YARA rules only, which catch far less. Install ClamAV and set files.scan.clamd (see the manual's Malware scanning).".into()
+            "ClamAV isn't configured: uploads are scanned by HexDB's built-in YARA rules only, which catch far less. Add one in the admin UI under Settings, Files and malware scanning.".into()
         } else {
-            "No malware scanner: this build has no YARA-X and ClamAV isn't configured, so uploads aren't scanned. Install ClamAV and set files.scan.clamd (see the manual's Malware scanning).".into()
+            "No malware scanner: this build has no YARA-X and ClamAV isn't configured, so uploads aren't scanned. Add one in the admin UI under Settings, Files and malware scanning.".into()
         })
     }
 
@@ -695,6 +740,32 @@ mod tests {
         // Over files.scan.max_size_mb: not even sent.
         let report = scanner.scan(2 * 1024 * 1024, pieces(vec![])).await.unwrap();
         assert_eq!(report.status, "not_scanned");
+    }
+
+    #[test]
+    fn clamav_addresses_take_what_people_type() {
+        for (typed, address) in [
+            ("scanner", "scanner:3310"),
+            (" scanner.internal:3311 ", "scanner.internal:3311"),
+            ("tcp://10.0.0.5:3310", "10.0.0.5:3310"),
+            ("tcp://clamav/", "clamav:3310"),
+            ("fd00::5", "[fd00::5]:3310"),
+            ("[fd00::5]:99", "[fd00::5]:99"),
+        ] {
+            assert_eq!(clamav_address(typed).unwrap(), address, "{}", typed);
+        }
+        for bad in ["", "http://scanner", "scanner:", "scanner:0", "scanner:99999", "a b", "/run/clamd.sock", "[nope]"] {
+            assert!(clamav_address(bad).is_err(), "{}", bad);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_clamav_replaces_the_hexs_own() {
+        let own = Scanner::from_config(&config("off")).unwrap().unwrap();
+        assert!(own.clamd().await.is_none());
+        let shared = own.with_clamav(&fake_clamd(b"MALWARE", 1024).await).unwrap();
+        assert!(shared.warning().is_none());
+        assert!(shared.scan(7, pieces(vec![b"MALWARE".to_vec()])).await.unwrap().is_infected());
     }
 
     #[tokio::test]

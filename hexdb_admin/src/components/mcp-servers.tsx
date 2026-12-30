@@ -3,6 +3,7 @@ import { IconArrowLeft, IconBooks, IconLayoutKanban, IconPlugConnected, IconShie
 import { toast } from "@/lib/toast"
 
 import { useAuth } from "@/lib/auth"
+import { SettingsLink } from "@/components/settings-link"
 import { SourceExplorer } from "@/components/source-explorer"
 import { McpSignIn } from "@/components/mcp-sign-in"
 import { ConfirmDialog } from "@/components/confirm-dialog"
@@ -491,7 +492,7 @@ function AccountFields({ app, id, secret, onId, onSecret }: { app: boolean; id: 
           <Label htmlFor="k-callback">Callback address to register with the provider</Label>
           <Input id="k-callback" readOnly value={`${window.location.origin}/integrations/mcp/oauth/callback`} onFocus={(e) => e.target.select()} className="font-mono text-xs" />
           <p className="text-muted-foreground text-xs">
-            This is right when you're on the lattice's public https address, and <code>email.link_url</code> (Configuration page) is that address too.
+            This is right when you're on the lattice's public https address, and <SettingsLink topic="email" setting="email.link_url">the lattice's address in Settings</SettingsLink> is the same one.
           </p>
         </div>
       )}

@@ -89,7 +89,7 @@ pub async fn alert_test(axum::extract::State(engine): Engine, Auth(principal): A
             return Err(ApiError::invalid(format!("Unknown channel '{}' (one of {}).", c, hexdb_core::alerts::CHANNELS.join(", "))));
         }
     } else if engine.alert_channels().is_empty() {
-        return Err(ApiError::invalid("No alert channel is set up (alerts.* on this page or the Configuration page)."));
+        return Err(ApiError::invalid("No alert channel is set up. Add one under Settings, Alerts and reports."));
     }
     let deliveries = engine.send_alert(&hexdb_core::alerts::Alert::test(&engine, &principal.login), channel.as_deref()).await;
     let summary: Vec<_> = deliveries.iter().map(|d| json!({ "channel": d.channel, "ok": d.ok })).collect();

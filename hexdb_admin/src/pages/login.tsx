@@ -79,7 +79,7 @@ export function LoginPage() {
 
   const title = { password: "Sign in", choose: "Choose a new password", code: "Verification code" }[step]
   const description = {
-    password: "Use your HexDB account. Administrators can create accounts on the Users page.",
+    password: "Use your HexDB account. On a new server, the login is hexdbadmin unless its config file sets another.",
     choose: `The password for ${login.trim()} works once. Choose your own to finish signing in.`,
     code: `Enter the 6-digit code from your authenticator app for ${login.trim()}, or one of your backup codes.`,
   }[step]
@@ -88,7 +88,7 @@ export function LoginPage() {
   return (
     <div className="bg-muted/40 flex min-h-svh items-center justify-center p-4">
       <div className="w-full max-w-sm space-y-6">
-        <img src="hexdb_lg.png" alt="HexDB" className="mx-auto h-12 w-auto" />
+        <img src={`${import.meta.env.BASE_URL}hexdb_lg.png`} alt="HexDB" className="mx-auto h-12 w-auto invert hue-rotate-180 dark:invert-0 dark:hue-rotate-0" />
         {notice && (
           <p role="note" className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-center text-xs text-amber-900 dark:text-amber-200">
             {notice}

@@ -2,6 +2,7 @@ import { useState } from "react"
 import { IconLoader2, IconPlus, IconShieldCheck, IconTrash } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
+import { HowItWorks } from "@/components/how-it-works"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -43,10 +44,10 @@ export function BlocklistPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
-      <p className="text-muted-foreground min-w-0 flex-1 text-sm">
+      <HowItWorks>
         Every hex refuses requests from these addresses and ranges before they're authenticated (403). Health checks and the hexes' own traffic are
         never blocked, and an entry can't cover your own address. Adding and removing entries is audited.
-      </p>
+      </HowItWorks>
       <form onSubmit={add} className="flex flex-wrap items-end gap-2">
         <Input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="203.0.113.0/24 or 2001:db8::1" className="h-8 w-64 font-mono text-xs" aria-label="Address or range" required />
         <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Why (optional)" className="h-8 w-64 text-xs" aria-label="Note" />

@@ -1665,7 +1665,7 @@ fn print_sql_delete(page: &serde_json::Value) {
     if summary["dry_run"] == true {
         println!("Would delete {} document(s) from {}{}. Nothing was deleted; run it again with --expect {} to delete exactly these.", matched, table, cascade, total);
     } else if let Some(batch) = summary["batch"].as_str() {
-        println!("Deleted {} document(s) from {}{}. Delete batch {}: restore it from the admin UI's Deletes page or POST /deletes/{}/restore.", matched, table, cascade, batch, batch);
+        println!("Deleted {} document(s) from {}{}. Delete batch {}: restore it from the admin UI's Trash page or POST /deletes/{}/restore.", matched, table, cascade, batch, batch);
     } else {
         println!("Nothing matched; nothing was deleted.");
     }

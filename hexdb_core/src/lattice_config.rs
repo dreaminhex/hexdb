@@ -72,6 +72,8 @@ pub enum ConfigKind {
     Set { choices: &'static [&'static str] },
     /// Web origins (`https://app.example.com`), comma-separated, or `*`.
     Origins,
+    /// ClamAV's address (`scanner.internal:3310`), or empty.
+    ClamavAddress,
 }
 
 /// One configurable setting.
@@ -139,7 +141,8 @@ pub const CONFIG: &[ConfigDef] = &[
     def("backup.continuous.max_lag_seconds", ConfigKind::Integer { min: 10, max: 3600 }, "60", "Most seconds acknowledged writes wait before they're shipped (the WAL is rotated to ship them)."),
     def("backup.drill.every_days", ConfigKind::Integer { min: 0, max: 365 }, "7", "How often each hex proves its newest backup restores: it opens a copy as a hex, offline and at low priority, reads everything back, and alerts if anything is missing (0: off). The copy needs disk space for everything but the SSTables, which are linked."),
     def("backup.drill.history", ConfigKind::Boolean, "false", "Also prove the point-in-time history restores, on the same schedule: one hex (a Replicant if there is one) restores its newest moment from the store into a scratch folder, reads it back and deletes it. Costs money: every drill downloads the whole history from the bucket, and the store charges its owner for that (egress), so it's off unless you turn it on. Needs free disk about the size of the data."),
-    def("files.scanning", ConfigKind::Boolean, "true", "Scan uploaded files for malware before they're stored, and stored files again when signatures change. Off: uploads are stored unscanned. Each hex's files.scan settings choose the scanners."),
+    def("files.scanning", ConfigKind::Boolean, "true", "Scan uploaded files for malware before they're stored, and stored files again when signatures change. Off: uploads are stored unscanned. ClamAV is the one at files.clamav_address, or each hex's own (files.scan)."),
+    def("files.clamav_address", ConfigKind::ClamavAddress, "\"\"", "The ClamAV every hex uses to scan uploads: its server name or IP address, and its port if it isn't 3310 (e.g. scanner.internal:3310). While it can't answer, uploads are held. Empty: the ClamAV set in each hex's own config file, or one found on its machine."),
     def("sharing.enabled", ConfigKind::Boolean, "true", "Let users with the share permission make sharing links to files and folders for people without an account."),
     def("sharing.default_days", ConfigKind::Integer { min: 0, max: 3650 }, "7", "Days a new link lasts when its maker doesn't say (0: no expiry, if sharing.max_days allows it)."),
     def("sharing.max_days", ConfigKind::Integer { min: 0, max: 3650 }, "30", "Longest a link may last, in days (0: links may never expire)."),
@@ -237,6 +240,17 @@ pub fn validate(def: &ConfigDef, value: &Value) -> Result<Value> {
                 }
             }
             Ok(Value::String(s.trim_end_matches('/').to_string()))
+        }
+        ConfigKind::ClamavAddress => {
+            let s = value.as_str().ok_or_else(|| invalid(format!("{} must be a string.", key)))?.trim();
+            if s.is_empty() {
+                return Ok(Value::String(String::new()));
+            }
+            let address = crate::scan::clamav_address(s).map_err(|e| invalid(e.to_string()))?;
+            if is_metadata_host(&format!("http://{}", address)) {
+                return Err(invalid(format!("{} can't point at a cloud metadata service.", key)));
+            }
+            Ok(Value::String(address))
         }
         ConfigKind::Origins => {
             let s = value.as_str().ok_or_else(|| invalid(format!("{} must be a string.", key)))?;

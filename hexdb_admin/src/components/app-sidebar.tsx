@@ -1,34 +1,17 @@
 import * as React from "react"
 import {
-  IconBrandGoogleBigQuery,
-  IconGauge,
-  IconCircleArrowUp,
-  IconHexagons,
-  IconDashboard,
-  IconFileCode2,
+  IconBolt,
+  IconDatabase,
   IconFolders,
-  IconFileDescription,
-  IconHexagon3d,
-  IconListCheck,
-  IconVirus,
-  IconBan,
-  IconChecklist,
-  IconShieldSearch,
-  IconWorld,
-  IconTrashX,
-  IconMathFunction,
-  IconLink,
-  IconStack2,
-  IconArrowsSplit,
+  IconHome,
   IconLogout,
-  IconPlug,
   IconPlugConnected,
-  IconReport,
+  IconServer,
   IconSettings,
-  IconAdjustments,
-  IconUserCheck,
+  IconShieldLock,
+  IconTerminal2,
   IconUserCircle,
-  type Icon,
+  IconUsers,
 } from "@tabler/icons-react"
 
 import TessMenuSvg from "@/components/tess-menu.svg?react"
@@ -40,7 +23,6 @@ import {
   SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
-  SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
@@ -49,76 +31,28 @@ import {
 } from "@/components/ui/sidebar"
 import { usePoll } from "@/hooks/use-poll"
 import { useReviewQueue } from "@/hooks/use-review-queue"
-import type { Requirement } from "@/lib/auth"
-import { has, useAuth } from "@/lib/auth"
+import { AREAS, locate, type Area } from "@/lib/areas"
+import { has, useAuth, type Requirement } from "@/lib/auth"
 import { href, linkHandler } from "@/lib/router"
 import { cn } from "@/lib/utils"
-
-interface NavItem {
-  title: string
-  icon: Icon
-  /** In-app route; items without one aren't built yet and render disabled. */
-  route?: string
-  /** Shown only to users with this permission. */
-  requires?: Requirement
-}
 
 function TessMenuIcon() {
   return <TessMenuSvg aria-hidden="true" focusable="false" />
 }
 
-const SECTIONS: { label?: string; items: NavItem[] }[] = [
-  {
-    items: [
-      { title: "Dashboard", route: "/", icon: IconDashboard, requires: "status" },
-      { title: "Queries", route: "/queries", icon: IconBrandGoogleBigQuery },
-      { title: "Query Performance", route: "/queries/performance", icon: IconGauge },
-      { title: "Ask Tess", route: "/ask", icon: TessMenuIcon, requires: "chat" },
-    ],
-  },
-  {
-    label: "Database",
-    items: [
-      { title: "Tessellations", route: "/tessellations", icon: IconHexagon3d },
-      { title: "Schemas", route: "/schemas", icon: IconFileDescription },
-      { title: "Documents", route: "/documents", icon: IconFileCode2 },
-      { title: "Files", route: "/files", icon: IconFolders },
-      { title: "Reviews", route: "/reviews", icon: IconChecklist },
-      { title: "Deletes", route: "/deletes", icon: IconTrashX },
-      { title: "Shared links", route: "/shares", icon: IconLink, requires: "share" },
-      { title: "Streams", route: "/streams", icon: IconArrowsSplit },
-      { title: "Queues", route: "/queues", icon: IconStack2 },
-      { title: "Functions", route: "/functions", icon: IconMathFunction },
-    ],
-  },
-  {
-    label: "Security",
-    items: [
-      { title: "Users", route: "/users", icon: IconUserCircle, requires: "admin" },
-      { title: "Roles", route: "/roles", icon: IconUserCheck, requires: "admin" },
-      { title: "Audit Trail", route: "/audit", icon: IconListCheck, requires: "audit" },
-      { title: "Quarantine", route: "/quarantine", icon: IconVirus, requires: "admin" },
-      { title: "Blocklist", route: "/blocklist", icon: IconBan, requires: "admin" },
-      { title: "Security Reviews", route: "/security-reviews", icon: IconShieldSearch, requires: "admin" },
-      { title: "Access", route: "/access", icon: IconWorld, requires: "admin" },
-    ],
-  },
-  {
-    label: "System",
-    items: [
-      { title: "Plugins", route: "/plugins", icon: IconPlug, requires: "plugins" },
-      { title: "Integrations", route: "/integrations", icon: IconPlugConnected, requires: "integrations" },
-      { title: "Updates", route: "/updates", icon: IconCircleArrowUp, requires: "admin" },
-      { title: "Partitions", route: "/partitions", icon: IconHexagons, requires: "admin" },
-    ],
-  },
-]
-
-const FOOTER_ITEMS: NavItem[] = [
-  { title: "Logs", route: "/logs", icon: IconReport, requires: "logs" },
-  { title: "Configuration", route: "/configuration", icon: IconAdjustments, requires: "view_config" },
-  { title: "Settings", route: "/settings", icon: IconSettings, requires: "admin" },
-]
+const ICONS: Record<string, React.ComponentType> = {
+  home: IconHome,
+  ask: TessMenuIcon,
+  query: IconTerminal2,
+  data: IconDatabase,
+  files: IconFolders,
+  automation: IconBolt,
+  people: IconUsers,
+  security: IconShieldLock,
+  connections: IconPlugConnected,
+  servers: IconServer,
+  settings: IconSettings,
+}
 
 /** The signed-in user, with links to the account page and to sign out. */
 function SignedInUser({ active }: { active: boolean }) {
@@ -145,25 +79,16 @@ function SignedInUser({ active }: { active: boolean }) {
   )
 }
 
-function NavLink({ item, active, count }: { item: NavItem; active: boolean; count?: number }) {
-  if (!item.route) {
-    return (
-      <SidebarMenuButton tooltip={`${item.title} (coming soon)`} aria-disabled className="text-muted-foreground cursor-default hover:bg-transparent">
-        <item.icon />
-        <span>{item.title}</span>
-        <Badge variant="outline" className="ml-auto px-1.5 py-0 text-[10px] font-normal">
-          Soon
-        </Badge>
-      </SidebarMenuButton>
-    )
-  }
+/** An area of the menu: opens its first page the user may see. */
+function AreaLink({ area, route, active, count }: { area: Area; route: string; active: boolean; count?: number }) {
+  const Icon = ICONS[area.id]
   return (
-    <SidebarMenuButton tooltip={item.title} isActive={active} asChild>
-      <a href={href(item.route)} onClick={linkHandler(item.route)}>
-        <item.icon />
-        <span>{item.title}</span>
+    <SidebarMenuButton tooltip={area.title} isActive={active} asChild>
+      <a href={href(route)} onClick={linkHandler(route)} aria-current={active ? "page" : undefined}>
+        <Icon />
+        <span>{area.title}</span>
         {!!count && (
-          <Badge className="ml-auto h-5 min-w-5 justify-center rounded-full px-1.5 text-[10px] tabular-nums" aria-label={`${count} waiting`}>
+          <Badge className="ml-auto h-5 min-w-5 justify-center rounded-full px-1.5 text-[10px] tabular-nums" aria-label={`${count} waiting for approval`}>
             {count}
           </Badge>
         )}
@@ -199,10 +124,11 @@ function HexIdentity() {
 
 export function AppSidebar({ activeRoute = "/", ...props }: React.ComponentProps<typeof Sidebar> & { activeRoute?: string }) {
   const { me } = useAuth()
-  const visible = (item: NavItem) => !item.requires || has(me, item.requires)
-  const sections = SECTIONS.map((section) => ({ ...section, items: section.items.filter(visible) })).filter((s) => s.items.length > 0)
-  const footerItems = FOOTER_ITEMS.filter(visible)
-  // Uploads waiting for review (administrators: all pending): the count on "Reviews".
+  const areas = AREAS.map((area) => ({ area, first: area.pages.find((p) => !p.requires || has(me, p.requires as Requirement)) })).flatMap(({ area, first }) =>
+    first ? [{ area, route: first.route }] : [],
+  )
+  const here = locate(activeRoute)?.area.id
+  // Uploads waiting for review (administrators: all pending): the count on "Files".
   const queue = useReviewQueue()
   return (
     <Sidebar collapsible="offcanvas" {...props}>
@@ -211,7 +137,7 @@ export function AppSidebar({ activeRoute = "/", ...props }: React.ComponentProps
           <SidebarMenuItem>
             <a href={href("/")} onClick={linkHandler("/")} aria-label="HexDB dashboard">
               {/* Transparent, with outlined lettering, so one image works in light and dark themes. */}
-              <img src="hexdb_lg.png" alt="HexDB" className="h-9 w-auto" />
+              <img src={href("/hexdb_lg.png")} alt="HexDB" className="h-9 w-auto invert hue-rotate-180 dark:invert-0 dark:hue-rotate-0" />
             </a>
           </SidebarMenuItem>
           <SidebarMenuItem>
@@ -220,26 +146,12 @@ export function AppSidebar({ activeRoute = "/", ...props }: React.ComponentProps
         </SidebarMenu>
       </SidebarHeader>
       <SidebarContent>
-        {sections.map((section, i) => (
-          <SidebarGroup key={section.label ?? i}>
-            {section.label && <SidebarGroupLabel>{section.label}</SidebarGroupLabel>}
-            <SidebarGroupContent>
-              <SidebarMenu>
-                {section.items.map((item) => (
-                  <SidebarMenuItem key={item.title}>
-                    <NavLink item={item} active={item.route === activeRoute} count={item.route === "/reviews" ? queue?.count : undefined} />
-                  </SidebarMenuItem>
-                ))}
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-        ))}
-        <SidebarGroup className="mt-auto">
+        <SidebarGroup>
           <SidebarGroupContent>
             <SidebarMenu>
-              {footerItems.map((item) => (
-                <SidebarMenuItem key={item.title}>
-                  <NavLink item={item} active={item.route === activeRoute} />
+              {areas.map(({ area, route }) => (
+                <SidebarMenuItem key={area.id}>
+                  <AreaLink area={area} route={route} active={area.id === here} count={area.id === "files" ? queue?.count : undefined} />
                 </SidebarMenuItem>
               ))}
             </SidebarMenu>

@@ -2,6 +2,8 @@ import { useEffect, useState } from "react"
 import { IconArrowRight, IconLoader2, IconPencil, IconPlayerPause, IconPlayerPlay, IconPlus, IconSend, IconTrash } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
+import { HowItWorks } from "@/components/how-it-works"
+import { SettingsLink } from "@/components/settings-link"
 import { CodeSnippets } from "@/components/code-snippets"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { JsonEditor, parseJson } from "@/components/json-editor"
@@ -107,7 +109,7 @@ function StreamDialog({ stream, open, onOpenChange, onSaved }: { stream: StreamC
             </p>
             <p className="text-muted-foreground text-xs">
               Header values and URL query values show as <code>********</code>; leave them as they are to keep the stored value. Webhooks must be on
-              public addresses unless <code>streams.private_networks</code> is on in Configuration.
+              public addresses, unless <SettingsLink topic="apps" setting="streams.private_networks">private ones are allowed in Settings</SettingsLink>.
             </p>
           </div>
           {error && <p className="text-destructive text-sm">{error}</p>}
@@ -294,7 +296,7 @@ export function StreamsPage() {
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
       <div className="flex items-start gap-4">
-        <div className="text-muted-foreground min-w-0 flex-1 space-y-1.5 text-sm">
+        <HowItWorks className="flex-1">
           <p>
             A stream is an ordered log of messages. Producers <strong className="text-foreground font-medium">publish</strong> to it, or a source turns
             a tessellation's changes into messages; every subscriber <strong className="text-foreground font-medium">gets every message</strong>, in
@@ -304,7 +306,7 @@ export function StreamsPage() {
             Open a stream to watch it live and to get code that subscribes. Grant <code>stream:&lt;name&gt;</code> in a role: read to subscribe,
             write to publish. For work that should be done once, use a queue.
           </p>
-        </div>
+        </HowItWorks>
         {me?.is_admin && (
           <Button size="sm" className="ml-auto shrink-0" onClick={() => setEditing(null)}>
             <IconPlus /> New stream

@@ -230,6 +230,37 @@ uploads = false
     Ok(())
 }
 
+/// The ClamAV address is a lattice setting: it can be tried and saved from the admin UI,
+/// takes effect at once, and clearing it goes back to the hex's own.
+#[test]
+fn clamav_can_be_set_up_without_a_config_file() -> Result<()> {
+    let server = files_server(TestOptions { extra_toml: scanning("off"), ..Default::default() })?;
+    assert_eq!(put(&server, "before.txt", &infected_with_marker())?.status, StatusCode::CREATED, "no ClamAV yet");
+
+    let clamd = fake_clamd();
+    let test = |address: &str| server.request(Method::POST, "/quarantine/test-scanner", Some(&json!({ "address": address })), &[]);
+    let found = test(&clamd)?;
+    assert_eq!((found.status, &found.body["ok"]), (StatusCode::OK, &json!(true)), "{}", found.body);
+    assert!(found.body["version"].as_str().unwrap().starts_with("ClamAV 1.4.1"), "{}", found.body);
+    let unused = TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string();
+    assert_eq!(test(&unused)?.body["ok"], json!(false), "nothing listens there");
+    assert_eq!(test("not an address")?.status, StatusCode::BAD_REQUEST);
+    assert_eq!(test("")?.status, StatusCode::BAD_REQUEST, "none in use yet");
+
+    let set = |value: serde_json::Value| server.request(Method::PUT, "/config", Some(&json!({ "changes": { "files.clamav_address": value } })), &[]);
+    assert_eq!(set(json!("http://nope"))?.status, StatusCode::BAD_REQUEST);
+    let saved = set(json!(format!("tcp://{}", clamd)))?;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["lattice"]["files.clamav_address"], json!(clamd));
+    assert_eq!(put(&server, "after.txt", &infected_with_marker())?.status, StatusCode::UNPROCESSABLE_ENTITY, "scanned by ClamAV now");
+    let scan = server.request(Method::GET, "/status", None, &[])?.body["storage"]["scan"].clone();
+    assert_eq!((&scan["warning"], &scan["engines"][0]["engine"]), (&json!(null), &json!("ClamAV")), "{}", scan);
+
+    assert_eq!(set(json!(null))?.status, StatusCode::OK);
+    assert_eq!(put(&server, "cleared.txt", &infected_with_marker())?.status, StatusCode::CREATED);
+    Ok(())
+}
+
 #[test]
 fn quarantine_never_reaches_a_replica() -> Result<()> {
     let clamd = fake_clamd();

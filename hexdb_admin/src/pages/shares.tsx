@@ -2,6 +2,7 @@ import { useState } from "react"
 import { IconCopy, IconLock, IconTrash } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
+import { HowItWorks } from "@/components/how-it-works"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -26,10 +27,10 @@ export function SharesPage() {
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-muted-foreground min-w-0 flex-1 text-sm">
+        <HowItWorks className="flex-1">
           Links that give people without an account a file or a folder. Make them from the Files page. A link shows only what its maker can see,
           and stops working when it expires, runs out of downloads, or is deleted.
-        </p>
+        </HowItWorks>
         {me?.is_admin && (
           <label className="flex items-center gap-2 text-sm">
             <Checkbox checked={all} onCheckedChange={(v) => setAll(v === true)} /> Everyone's links

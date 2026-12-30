@@ -234,12 +234,12 @@ pub async fn hand_over_if_retiring(engine: &HexDBEngine) {
         successor(peers.iter().filter(|p| engine.in_my_group(&p.hex.id)).map(|p| (&p.hex, p.status.as_str())), &retiring)
             .filter(|h| !h.slicing || h.slices_held == ALL_SLICES)
             .filter(|h| engine.replica_applied(&h.id).is_some_and(|applied| applied >= head))
-            .map(|h| h.name.clone())
+            .cloned()
     };
     let Some(target) = target else { return };
-    info!("🌅 This Overseer is retiring and '{}' has every change; handing the role over...", target);
+    info!("🌅 This Overseer is retiring and '{}' has every change; handing the role over...", target.name);
     if let Err(e) = crate::updates::hand_over(engine, &target, "retiring").await {
-        warn!("⚠️ Couldn't hand the Overseer role to '{}' ({:#}); trying again next round.", target, e);
+        warn!("⚠️ Couldn't hand the Overseer role to '{}' ({:#}); trying again next round.", target.name, e);
     }
 }
 

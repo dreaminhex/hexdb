@@ -249,7 +249,7 @@ export interface Me {
   permissions: Action[]
   is_admin: boolean
   credential: { kind: "session"; session_id: string; expires_at: number } | { kind: "api_key"; key_id: string } | { kind: "oauth"; issuer: string; subject: string }
-  /** The hex runs in demo mode: everyone may view the Configuration page (read-only). */
+  /** The hex runs in demo mode: everyone may view the shared settings (read-only). */
   demo_mode?: boolean
 }
 
@@ -776,7 +776,7 @@ export interface Setting {
 export interface ConfigDef {
   key: string
   kind:
-    | { type: "text" | "url" | "origins" | "secret" | "boolean" }
+    | { type: "text" | "url" | "origins" | "clamav_address" | "secret" | "boolean" }
     | { type: "integer"; min: number; max: number }
     | { type: "choice" | "set"; choices: string[] }
   description: string
@@ -1990,6 +1990,8 @@ export const api = {
   roles: () => request<{ roles: Role[] }>("GET", "/roles").then((r) => r.roles),
   roleCatalog: () => request<{ roles: Role[]; permissions: PermissionInfo[] }>("GET", "/roles"),
 
+  /** Whether a ClamAV answers at `address` (empty: the one in use), before it's saved. */
+  testScanner: (address: string) => request<{ ok: boolean; version?: string; error?: string }>("POST", "/quarantine/test-scanner", { address }),
   settings: () => request<SettingsResponse>("GET", "/settings"),
   saveSettings: (changes: Record<string, number | boolean | null>) => request<SettingsResponse>("PUT", "/settings", changes),
   config: () => request<LatticeConfig>("GET", "/config"),

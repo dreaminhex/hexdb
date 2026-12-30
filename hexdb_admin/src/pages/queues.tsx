@@ -2,6 +2,7 @@ import { useEffect, useState } from "react"
 import { IconArrowBackUp, IconCheck, IconDownload, IconLoader2, IconPlus, IconRefresh, IconSend, IconTrash } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
+import { HowItWorks } from "@/components/how-it-works"
 import { CodeSnippets } from "@/components/code-snippets"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Badge } from "@/components/ui/badge"
@@ -296,7 +297,7 @@ export function QueuesPage() {
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="text-muted-foreground min-w-0 flex-1 space-y-1.5 text-sm">
+        <HowItWorks className="flex-1">
           <p>
             A queue hands out work. Producers <strong className="text-foreground font-medium">send</strong> messages; workers{" "}
             <strong className="text-foreground font-medium">receive</strong> them, each message leased to one worker at a time, and{" "}
@@ -307,7 +308,7 @@ export function QueuesPage() {
             Unlike a stream, where every subscriber sees every message, each queue message is handled once. Grant <code>queue:&lt;name&gt;</code> in a
             role: write to send, read to receive.
           </p>
-        </div>
+        </HowItWorks>
         {me?.is_admin && (
           <Button onClick={() => setCreating(true)}>
             <IconPlus /> New queue

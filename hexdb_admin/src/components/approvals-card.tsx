@@ -120,7 +120,7 @@ export function ApprovalsCard({ readOnly }: { readOnly: boolean }) {
       <CardHeader>
         <CardTitle>File approvals</CardTitle>
         <CardDescription>
-          With approvals on for a files tessellation, every upload to it, administrators' included, waits on the Reviews page until it has the
+          With approvals on for a files tessellation, every upload to it, administrators' included, waits under Files, Approvals until it has the
           approvals it needs and no open thread. An uploader can't approve their own file, and one decline declines it. Reviewers are lattice users,
           by email address. Off by default; existing files stay live.
         </CardDescription>
@@ -130,7 +130,7 @@ export function ApprovalsCard({ readOnly }: { readOnly: boolean }) {
         {!email && (
           <p className="flex items-center gap-2 text-sm text-amber-600 dark:text-amber-400">
             <IconAlertTriangle className="size-4 shrink-0" /> Outbound email isn't set up (the Email section), so reviewers and uploaders aren't
-            emailed. The Reviews page still lists what's waiting.
+            emailed. Files, Approvals still lists what's waiting.
           </p>
         )}
         <fieldset disabled={readOnly || busy || !saved} className="grid gap-4">
@@ -195,7 +195,7 @@ export function ApprovalsCard({ readOnly }: { readOnly: boolean }) {
         description={`${(turningOff ?? [])
           .filter((c) => c.pending > 0)
           .map((c) => `${c.tess}: ${c.pending} upload(s) waiting`)
-          .join("; ")}. They stay pending and can still be approved or declined on the Reviews page. New uploads go live at once.`}
+          .join("; ")}. They stay pending and can still be approved or declined under Files, Approvals. New uploads go live at once.`}
         confirmLabel="Turn off"
         onConfirm={async () => {
           const rules = build()

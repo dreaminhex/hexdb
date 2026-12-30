@@ -263,7 +263,7 @@ impl HexDBEngine {
                     }
                 }
             }
-            return Err(EngineError::Invalid("No AI provider is configured: set ai.provider and ai.api_key on the Configuration page or with `hexdb config`.".into()).into());
+            return Err(EngineError::Invalid("No AI provider is configured: choose one under Settings, AI and Tess, or set ai.provider and ai.api_key with `hexdb config`.".into()).into());
         }
         let configured_url = text("ai.base_url");
         let base_url = match (kind.as_str(), configured_url.is_empty()) {

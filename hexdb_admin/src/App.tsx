@@ -1,11 +1,13 @@
 import { lazy, Suspense } from "react"
 
 import { AppSidebar } from "@/components/app-sidebar"
+import { AreaTabs } from "@/components/area-tabs"
 import { SiteHeader } from "@/components/site-header"
 import { NoticeBar } from "@/components/notice-bar"
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { Toaster } from "@/components/ui/sonner"
 import { AuthProvider, has, useAuth, type Requirement } from "@/lib/auth"
+import { locate } from "@/lib/areas"
 import { ReviewQueueContext, usePendingReviews } from "@/hooks/use-review-queue"
 import { useRoute } from "@/lib/router"
 import { ShareView } from "@/pages/share-view"
@@ -21,7 +23,6 @@ const AccessPage = lazy(() => import("@/pages/access").then((m) => ({ default: m
 const SecurityReviewsPage = lazy(() => import("@/pages/security-reviews").then((m) => ({ default: m.SecurityReviewsPage })))
 const QuarantinePage = lazy(() => import("@/pages/quarantine").then((m) => ({ default: m.QuarantinePage })))
 const AuditPage = lazy(() => import("@/pages/audit").then((m) => ({ default: m.AuditPage })))
-const ConfigurationPage = lazy(() => import("@/pages/configuration").then((m) => ({ default: m.ConfigurationPage })))
 const LogsPage = lazy(() => import("@/pages/logs").then((m) => ({ default: m.LogsPage })))
 const OverviewPage = lazy(() => import("@/pages/overview").then((m) => ({ default: m.OverviewPage })))
 const PluginsPage = lazy(() => import("@/pages/plugins").then((m) => ({ default: m.PluginsPage })))
@@ -42,43 +43,35 @@ const FunctionsPage = lazy(() => import("@/pages/functions").then((m) => ({ defa
 const ReviewsPage = lazy(() => import("@/pages/reviews").then((m) => ({ default: m.ReviewsPage })))
 const FilesPage = lazy(() => import("@/pages/files").then((m) => ({ default: m.FilesPage })))
 
-interface Page {
-  title: string
-  element: React.ComponentType
-  /** Shown only to users with this permission (the server enforces it too). */
-  requires?: Requirement
-}
-
-const PAGES: Record<string, Page> = {
-  "/": { title: "Overview", element: OverviewPage, requires: "status" },
-  "/queries": { title: "Query Console", element: QueriesPage },
-  "/queries/performance": { title: "Query Performance", element: QueryPerformancePage },
-  "/ask": { title: "Ask Tess", element: AskPage, requires: "chat" },
-  "/tessellations": { title: "Tessellations", element: TessellationsPage },
-  "/schemas": { title: "Schemas", element: SchemasPage },
-  "/documents": { title: "Documents", element: DocumentsPage },
-  "/files": { title: "Files", element: FilesPage },
-  "/reviews": { title: "Reviews", element: ReviewsPage },
-  "/deletes": { title: "Deletes", element: DeletesPage },
-  "/shares": { title: "Shared links", element: SharesPage, requires: "share" },
-  "/streams": { title: "Streams", element: StreamsPage },
-  "/queues": { title: "Queues", element: QueuesPage },
-  "/functions": { title: "Functions", element: FunctionsPage },
-  "/users": { title: "Users", element: UsersPage, requires: "admin" },
-  "/roles": { title: "Roles", element: RolesPage, requires: "admin" },
-  "/audit": { title: "Audit Trail", element: AuditPage, requires: "audit" },
-  "/quarantine": { title: "Quarantine", element: QuarantinePage, requires: "admin" },
-  "/blocklist": { title: "IP Blocklist", element: BlocklistPage, requires: "admin" },
-  "/security-reviews": { title: "Security Reviews", element: SecurityReviewsPage, requires: "admin" },
-  "/access": { title: "Access", element: AccessPage, requires: "admin" },
-  "/logs": { title: "Logs", element: LogsPage, requires: "logs" },
-  "/plugins": { title: "Plugins", element: PluginsPage, requires: "plugins" },
-  "/updates": { title: "Updates", element: UpdatesPage, requires: "admin" },
-  "/integrations": { title: "Integrations", element: IntegrationsPage, requires: "integrations" },
-  "/partitions": { title: "Partitions", element: PartitionsPage, requires: "admin" },
-  "/configuration": { title: "Configuration", element: ConfigurationPage, requires: "view_config" },
-  "/settings": { title: "Settings", element: SettingsPage, requires: "admin" },
-  "/account": { title: "Account", element: AccountPage },
+const PAGES: Record<string, React.ComponentType> = {
+  "/": OverviewPage,
+  "/queries": QueriesPage,
+  "/queries/performance": QueryPerformancePage,
+  "/ask": AskPage,
+  "/tessellations": TessellationsPage,
+  "/schemas": SchemasPage,
+  "/documents": DocumentsPage,
+  "/files": FilesPage,
+  "/reviews": ReviewsPage,
+  "/deletes": DeletesPage,
+  "/shares": SharesPage,
+  "/streams": StreamsPage,
+  "/queues": QueuesPage,
+  "/functions": FunctionsPage,
+  "/users": UsersPage,
+  "/roles": RolesPage,
+  "/audit": AuditPage,
+  "/quarantine": QuarantinePage,
+  "/blocklist": BlocklistPage,
+  "/security-reviews": SecurityReviewsPage,
+  "/access": AccessPage,
+  "/logs": LogsPage,
+  "/plugins": PluginsPage,
+  "/updates": UpdatesPage,
+  "/integrations": IntegrationsPage,
+  "/partitions": PartitionsPage,
+  "/settings": SettingsPage,
+  "/account": AccountPage,
 }
 
 // One poll and one change listener per signed-in shell. Keep page renders
@@ -100,18 +93,27 @@ function Shell() {
   }
 
   const home = has(me, "status") ? "/" : "/tessellations"
-  const allowed = (path: string) => !!PAGES[path] && (!PAGES[path].requires || has(me, PAGES[path].requires!))
-  const active = allowed(route) ? route : home
-  const page = PAGES[active]
-  const Page = page.element
+  // Names and permissions are in lib/areas.ts (the server enforces the permissions too).
+  const allowed = (path: string) => {
+    const page = locate(path)?.page
+    return path === "/account" || (!!page && !!PAGES[page.route] && (!page.requires || has(me, page.requires as Requirement)))
+  }
+  // The Configuration page became part of Settings.
+  const wanted = route === "/configuration" ? "/settings" : route
+  const active = allowed(wanted) ? wanted : home
+  const here = locate(active)
+  const Page = PAGES[here?.page.route ?? "/account"]
+  const title = here?.page.title ?? "Your account"
 
   return (
     <ReviewQueueProvider key={me.login}>
       <SidebarProvider className={active === "/ask" ? "h-dvh min-h-0 overflow-hidden" : undefined}>
         <AppSidebar variant="inset" activeRoute={active} />
-        <SidebarInset className={active === "/ask" ? "min-h-0 min-w-0 overflow-hidden" : undefined}>
+        <SidebarInset className={active === "/ask" ? "min-h-0 min-w-0 overflow-hidden" : "min-w-0"}>
+          <title>{`${title} · HexDB`}</title>
           <NoticeBar />
-          <SiteHeader title={page.title} />
+          <SiteHeader title={here?.area.title ?? "Your account"} />
+          <AreaTabs route={active} />
           <div className="flex min-h-0 flex-1 flex-col">
             <Suspense fallback={<div className="text-muted-foreground p-6 text-sm">Loading…</div>}>
               <Page />
@@ -132,7 +134,7 @@ function App() {
   return (
     <AuthProvider>
       <Shell />
-      <Toaster richColors closeButton position="bottom-right" />
+      <Toaster richColors closeButton position="top-center" />
     </AuthProvider>
   )
 }

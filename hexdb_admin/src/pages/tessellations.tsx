@@ -250,8 +250,8 @@ export function TessellationsPage() {
                   className={cn(user ? "cursor-pointer" : "bg-muted/15 text-muted-foreground hover:bg-muted/25")}
                   onClick={user ? () => navigate(openRoute(t)) : undefined}
                 >
-                  <TableCell className="pl-4 font-medium whitespace-normal break-all sm:pl-6 sm:whitespace-nowrap sm:break-normal">
-                    <span className="flex items-center gap-2.5">
+                  <TableCell className="pl-4 font-medium whitespace-normal wrap-anywhere sm:pl-6 sm:whitespace-nowrap sm:wrap-normal">
+                    <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1 sm:flex-nowrap">
                       <span
                         className={cn(
                           "flex size-7 shrink-0 items-center justify-center rounded-md",

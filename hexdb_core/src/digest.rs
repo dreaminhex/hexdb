@@ -415,7 +415,7 @@ fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &Acc
     }
     let archive = &integrity["archive"];
     if archive["enabled"] != true {
-        let _ = writeln!(t, "  !! No write-once archive: someone who takes over the lattice could erase the trail. Set one up on the Configuration page.");
+        let _ = writeln!(t, "  !! No write-once archive: someone who takes over the lattice could erase the trail. Set one up under Settings, Audit history.");
     } else if archive["status"]["failing_since"].is_i64() {
         let _ = writeln!(t, "  !! The archive hasn't received events since {}: {}", iso(archive["status"]["failing_since"].as_i64().unwrap_or(0)), archive["status"]["last_error"].as_str().unwrap_or_default());
     } else {
@@ -475,7 +475,7 @@ fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &Acc
     }
     let unlisted = access.logins.keys().filter(|login| !by_login.contains_key(*login)).count();
     if unlisted > 0 {
-        let _ = writeln!(t, "  and {} more login(s) on the admin UI's Access page", unlisted);
+        let _ = writeln!(t, "  and {} more login(s) on the admin UI's Sign-ins page", unlisted);
     }
     let _ = writeln!(t, "\nPROGRAMS AND SERVICES ({})", programs.len());
     let (shown, more_programs) = listed(&programs);
@@ -586,7 +586,7 @@ fn render(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access: &Acc
             let _ = writeln!(t, "  {}", table.note);
         }
     }
-    let _ = writeln!(t, "\nAll {} audit events of the period are on the admin UI's Audit page; sign-ins on its Access page.", events.len());
+    let _ = writeln!(t, "\nAll {} audit events of the period are on the admin UI's Audit trail page; sign-ins on its Sign-ins page.", events.len());
     t
 }
 
@@ -647,7 +647,7 @@ fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access:
     if !issues.is_empty() {
         b.push_str(&l::banner(Tone::Danger, "The audit trail needs attention", &issues.iter().map(|i| l::para(i)).collect::<String>()));
     } else if archive["enabled"] != true {
-        b.push_str(&l::banner(Tone::Warning, "No write-once audit archive", &l::para("The hash chain verifies, but someone who takes over the lattice could erase the whole trail. Set up an archive bucket on the Configuration page.")));
+        b.push_str(&l::banner(Tone::Warning, "No write-once audit archive", &l::para("The hash chain verifies, but someone who takes over the lattice could erase the whole trail. Set up an archive bucket under Settings, Audit history.")));
     } else {
         b.push_str(&l::banner(
             Tone::Good,
@@ -710,7 +710,7 @@ fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access:
         ]);
     }
     let sign_ins = if rows.is_empty() { l::para("No one signed in from a browser.") } else { l::table(&["When (UTC)", "Login", "", "Where", "Network and browser"], &rows) };
-    let more = if access.browser_count() > browsers.len() { l::note(&format!("And {} more on the admin UI's Access page.", access.browser_count() - browsers.len())) } else { String::new() };
+    let more = if access.browser_count() > browsers.len() { l::note(&format!("And {} more on the admin UI's Sign-ins page.", access.browser_count() - browsers.len())) } else { String::new() };
     b.push_str(&l::section("Sign-ins and new addresses from browsers", &format!("{}{}", sign_ins, more)));
 
     // Programs, one row each however many addresses they used.
@@ -802,7 +802,7 @@ fn render_html(lattice: &str, from: i64, to: i64, events: &[AuditEvent], access:
         }
         b.push_str(&l::section(&table.title, &inner));
     }
-    b.push_str(&l::note(&format!("All {} audit events of the period are on the admin UI's Audit page; sign-ins on its Access page.", events.len())));
+    b.push_str(&l::note(&format!("All {} audit events of the period are on the admin UI's Audit trail page; sign-ins on its Sign-ins page.", events.len())));
 
     let preheader = if issues.is_empty() { format!("{} from browsers, {} failed sign-ins, {} admin changes", ok, failed, admin.len()) } else { "The audit trail needs attention".to_string() };
     let b = format!("{}{}", l::note(&format!("{} to {}", iso(from), iso(to))), b);

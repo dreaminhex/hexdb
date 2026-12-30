@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { IconAlertTriangle, IconArrowDown, IconArrowUpRight, IconExternalLink, IconSend, IconTool, IconTrash } from "@tabler/icons-react"
 
+import { SettingsLink } from "@/components/settings-link"
 import { SourceExplorer } from "@/components/source-explorer"
 import { McpSignIn } from "@/components/mcp-sign-in"
 import { TessIcon } from "@/components/tess-icon"
@@ -295,10 +296,9 @@ export function AskPage() {
       </div>}
       {statusError && <p className="text-destructive text-sm">{statusError}</p>}
       {status && !status.enabled && (
-        <Card>
+        <Card className="mt-4 shrink-0 sm:mt-5">
           <CardContent className="text-muted-foreground text-sm">
-            Tess isn't available yet: an administrator turns the AI chat on (<code>ai.chat.enabled</code>) and sets up an AI provider on the
-            Configuration page.
+            Tess isn't on yet. An administrator can choose an AI provider and turn Tess on in <SettingsLink topic="ai">Settings, AI and Tess</SettingsLink>.
           </CardContent>
         </Card>
       )}
