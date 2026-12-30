@@ -3485,6 +3485,55 @@
         }
       }
     },
+    "/quarantine/test-scanner": {
+      "post": {
+        "tags": [
+          "Files"
+        ],
+        "summary": "Whether a ClamAV answers at an address, before saving it as files.clamav_address (administrators)",
+        "operationId": "post_quarantine_test_scanner",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "address": {
+                    "type": "string",
+                    "description": "host or host:port (3310 unless given); empty: the ClamAV in use"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "{\"ok\": true, \"version\"} or {\"ok\": false, \"error\"}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error: {\"error\": {\"code\", \"message\"}}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/quarantine/{id}": {
       "delete": {
         "tags": [
