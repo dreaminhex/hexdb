@@ -2041,7 +2041,7 @@ impl HexDBEngine {
 
     /// The scanner's state for `/status` (reaches clamd): None when scanning is off.
     pub async fn scan_status(&self) -> Option<Value> {
-        let scanner = self.scanner.clone()?;
+        let scanner = self.current_scanner()?;
         let quarantined = if self.tessellation_exists(QUARANTINE_TESSELLATION) { self.tessellation_stats(QUARANTINE_TESSELLATION).await.document_count } else { 0 };
         let rescan = self.rescan.lock().unwrap().clone();
         Some(json!({
@@ -2053,9 +2053,53 @@ impl HexDBEngine {
         }))
     }
 
+    /// This hex's scanner, with the lattice's shared ClamAV if it has one (`files.clamav_address`).
+    pub(crate) fn current_scanner(&self) -> Option<Arc<crate::scan::Scanner>> {
+        let own = self.scanner.clone()?;
+        let value = self.config_value("files.clamav_address");
+        let address = value.as_str().unwrap_or_default();
+        let mut shared = self.shared_scanner.lock().unwrap();
+        if address.is_empty() {
+            *shared = None;
+            return Some(own);
+        }
+        if let Some((_, scanner)) = shared.as_ref().filter(|(a, _)| a == address) {
+            return Some(scanner.clone());
+        }
+        match own.with_clamav(address) {
+            Ok(scanner) => {
+                let scanner = Arc::new(scanner);
+                *shared = Some((address.to_string(), scanner.clone()));
+                Some(scanner)
+            }
+            // Saving checks the address, so this doesn't happen; keep scanning if it does.
+            Err(e) => {
+                warn!("⚠️ files.clamav_address: {:#}", e);
+                Some(own)
+            }
+        }
+    }
+
+    /// Ask a ClamAV for its version and signatures: the one at `address`, or the one in use.
+    /// Err if it can't be reached; Invalid if the address isn't one or there's none.
+    pub async fn test_clamav(&self, address: Option<&str>) -> Result<String> {
+        let scanner = self.scanner.clone().ok_or_else(|| invalid("Malware scanning is off on this hex (files.scan.enabled = false in its config file)."))?;
+        let scanner = match address.map(str::trim).filter(|a| !a.is_empty()) {
+            Some(address) => {
+                let checked = crate::lattice_config::definition("files.clamav_address").map(|def| crate::lattice_config::validate(def, &json!(address)));
+                Arc::new(scanner.with_clamav(checked.transpose()?.as_ref().and_then(Value::as_str).unwrap_or(address))?)
+            }
+            None => self.current_scanner().unwrap_or(scanner),
+        };
+        match scanner.clamd().await {
+            Some(clamd) => clamd.version().await,
+            None => Err(invalid("No ClamAV is set up, and none was found on this machine.")),
+        }
+    }
+
     /// The scanner, unless the lattice has scanning turned off (`files.scanning`).
     pub(crate) fn active_scanner(&self) -> Option<Arc<crate::scan::Scanner>> {
-        self.scanner.clone().filter(|_| self.config_value("files.scanning") != json!(false))
+        self.current_scanner().filter(|_| self.config_value("files.scanning") != json!(false))
     }
 
     /// Uploads are refused when this hex has them turned off (`files.uploads`).
@@ -2188,13 +2232,15 @@ const RESCAN_FILE: &str = "rescan.json";
 /// Rescan stored files on the Overseer when the signatures or rules have changed
 /// (at most every `files.scan.rescan_hours`), or when an administrator asks.
 pub fn spawn_rescan_task(engine: Arc<HexDBEngine>, shutdown_rx: tokio::sync::watch::Receiver<()>) {
-    let Some(scanner) = engine.scanner.clone() else { return };
+    if engine.scanner.is_none() {
+        return;
+    }
     let path = engine.config.storage_dir().join(RESCAN_FILE);
     if let Ok(saved) = std::fs::read(&path).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<RescanProgress>(&b)?)) {
         *engine.rescan.lock().unwrap() = saved;
     }
     crate::tasks::supervise("rescans", shutdown_rx.clone(), move || {
-        let (engine, scanner, path, mut shutdown_rx) = (engine.clone(), scanner.clone(), path.clone(), shutdown_rx.clone());
+        let (engine, path, mut shutdown_rx) = (engine.clone(), path.clone(), shutdown_rx.clone());
         async move {
             loop {
                 tokio::select! {
@@ -2207,9 +2253,10 @@ pub fn spawn_rescan_task(engine: Arc<HexDBEngine>, shutdown_rx: tokio::sync::wat
                     let p = engine.rescan.lock().unwrap();
                     (p.requested, p.fingerprint.clone(), p.finished_at.clone(), p.position.is_some())
                 };
-                if !engine.is_writable() || (!requested && hours == 0) || engine.active_scanner().is_none() {
+                if !engine.is_writable() || (!requested && hours == 0) {
                     continue;
                 }
+                let Some(scanner) = engine.active_scanner() else { continue };
                 let Some(fingerprint) = scanner.fingerprint().await else { continue };
                 let age_ok = finished_at
                     .as_deref()

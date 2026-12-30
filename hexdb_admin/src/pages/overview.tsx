@@ -18,6 +18,7 @@ import {
 } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
+import { SettingsLink } from "@/components/settings-link"
 import { JoinDialog } from "@/components/join-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -104,7 +105,7 @@ function StatCards({ status, samples }: { status: Status; samples: MetricsSample
   const reads = ratePerMinute(samples, "reads_total")
 
   return (
-    <div className="grid grid-cols-1 gap-4 px-4 @xl/main:grid-cols-2 @5xl/main:grid-cols-3 lg:px-6 @7xl/main:grid-cols-6">
+    <div className="grid grid-cols-2 gap-3 px-4 @xl/main:gap-4 @5xl/main:grid-cols-3 lg:px-6 @7xl/main:grid-cols-6">
       <Stat
         label="Documents"
         value={formatNumber(userDocs)}
@@ -430,7 +431,11 @@ function AuditArchiveWarning() {
           <span className="text-muted-foreground">
             {failing
               ? `Shipping has failed since ${new Date(a.status?.failing_since ?? 0).toLocaleString()}: ${a.status?.last_error ?? ""}`
-              : "Someone who takes over the lattice could delete the audit trail and leave no trace. Set up an archive bucket with Object Lock on the Configuration page."}
+              : (
+                <>
+                  Someone who takes over the lattice could delete the audit trail and leave no trace. <SettingsLink topic="audit">Keep a copy they can't change</SettingsLink>.
+                </>
+              )}
           </span>
         </div>
       </CardContent>
@@ -621,8 +626,10 @@ function ScanCard({ status }: { status: Status }) {
     scan === null
       ? "Malware scanning is off (files.scan.enabled = false): uploads aren't scanned."
       : scan.enabled === false
-        ? "Malware scanning is turned off in Settings (files.scanning): uploads are stored unscanned."
-        : scan.warning
+        ? "Malware scanning is off: uploads are stored unscanned."
+        : scan.warning && !scan.engines.some((e) => e.engine === "ClamAV")
+          ? "Only basic checks are running, because ClamAV isn't set up."
+          : scan.warning
   return (
     <Card>
       <CardHeader>
@@ -645,7 +652,10 @@ function ScanCard({ status }: { status: Status }) {
       <CardContent className="flex flex-col gap-3 text-sm">
         {warning && (
           <p className="flex items-start gap-2 text-amber-600 dark:text-amber-400">
-            <IconAlertTriangle className="mt-0.5 size-4 shrink-0" /> {warning}
+            <IconAlertTriangle className="mt-0.5 size-4 shrink-0" /> 
+            <span>
+              {warning} {me?.is_admin && <SettingsLink topic="files">Set it up</SettingsLink>}
+            </span>
           </p>
         )}
         {scan && (

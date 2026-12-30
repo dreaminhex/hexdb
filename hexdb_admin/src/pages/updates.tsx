@@ -2,6 +2,7 @@ import { useState } from "react"
 import { IconCircleArrowUp, IconExternalLink, IconLoader2 } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
+import { HowItWorks } from "@/components/how-it-works"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { RolloutProgress } from "@/components/rollout-progress"
 import { Badge } from "@/components/ui/badge"
@@ -39,11 +40,11 @@ export function UpdatesPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
-      <p className="text-muted-foreground text-sm">
+      <HowItWorks>
         Each hex checks for a new release a minute after it starts and then daily, and administrators are emailed once per release. Pressing Update
         moves the hexes one at a time: the next waits until the last is back and caught up, and the Overseer goes last, after handing its role to an
         updated hex. A release marked as an emergency starts on its own 30 minutes after the email. Every step is in the audit trail.
-      </p>
+      </HowItWorks>
       {updates.error && <p className="text-destructive text-sm">{updates.error.message}</p>}
       {!data && !updates.error && <IconLoader2 className="text-muted-foreground size-5 animate-spin" aria-label="Loading" />}
       {data && (
@@ -56,7 +57,7 @@ export function UpdatesPage() {
                 {offer && isNewer(offer, data.running) && <Badge>HexDB {offer} is available</Badge>}
               </CardTitle>
               <CardDescription>
-                {!release?.enabled && "Release checks are off (updates.check). "}
+                {!release?.enabled && "This server doesn't look for new releases, because its config file turns that off (updates.check). "}
                 {release?.error && `The last check failed: ${release.error}. `}
                 {release?.checked && `Last checked ${new Date(release.checked).toLocaleString()}. `}
                 {release?.latest && `The newest release is ${release.latest}.`}
@@ -64,7 +65,7 @@ export function UpdatesPage() {
             </CardHeader>
             <CardContent className="flex flex-wrap items-center gap-3">
               <Button size="sm" disabled={!canRoll} onClick={() => setConfirming(true)}>
-                <IconCircleArrowUp /> {offer && behind.length > 0 ? `Update to ${offer}` : "Up to date"}
+                <IconCircleArrowUp /> {offer && behind.length > 0 ? `Update to ${offer}` : release?.enabled ? "Up to date" : "No update found"}
               </Button>
               {release?.url && (
                 <a href={release.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs font-medium underline underline-offset-4">

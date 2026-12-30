@@ -2,6 +2,7 @@ import { useEffect, useState } from "react"
 import { IconKey, IconLoader2, IconLock, IconPencil, IconPlus, IconShieldCheck, IconShieldLock, IconTrash } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
+import { SettingsLink } from "@/components/settings-link"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -258,7 +259,7 @@ function UserDialog({
               <Label htmlFor="user-quota-files">Upload quota, files</Label>
               <Input id="user-quota-files" inputMode="numeric" value={quotaFiles} onChange={(e) => setQuotaFiles(e.target.value)} placeholder="Lattice default" />
             </div>
-            <p className="text-muted-foreground col-span-2 -mt-1 text-xs">Empty: the lattice's default (quotas.* on the Configuration page). 0: no limit.</p>
+            <p className="text-muted-foreground col-span-2 -mt-1 text-xs">Empty: the usual limit, set in <SettingsLink topic="files" setting="quotas.default_mb">Settings</SettingsLink>. 0: no limit.</p>
           </div>
           <div className="grid gap-2">
             <Label htmlFor="user-attributes">Attributes (optional)</Label>

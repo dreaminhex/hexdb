@@ -798,7 +798,7 @@ impl HexDBEngine {
 
     /// Email the people `event` concerns about `submission` (as the API shows it),
     /// one message each; `by` (who acted) gets none. Best effort: without outbound
-    /// email set up nothing is sent, and a failure is logged. The Reviews page
+    /// email set up nothing is sent, and a failure is logged. The Approvals page
     /// lists submissions either way.
     pub async fn notify_approval(&self, event: ApprovalEvent, submission: &Value, by: &str) {
         if !crate::email::configured(self) {
@@ -893,7 +893,7 @@ fn approval_message(lattice: &str, subject: &str, text: &str, label: &str, link:
     match link {
         Some(url) => (format!("{}\n\n{}: {}", text, label, url), layout::page(lattice, subject, first, &(paragraphs + &layout::button(label, url)))),
         None => {
-            let text = format!("{}\n\nOpen Reviews in the HexDB admin UI.", text);
+            let text = format!("{}\n\nOpen Files, Approvals in the HexDB admin UI.", text);
             let html = layout::from_text(lattice, subject, &text);
             (text, html)
         }
@@ -940,7 +940,7 @@ mod tests {
         assert!(text.ends_with("Review the file: https://lab.example/ui/reviews?id=01ABC"), "{}", text);
         assert!(html.contains(r#"href="https://lab.example/ui/reviews?id=01ABC""#) && html.contains(">Review the file</a>"));
         let (text, html) = approval_message("lab", "Review needed: /a.txt", "rex uploaded /a.txt.", "Review the file", None);
-        assert!(text.ends_with("Open Reviews in the HexDB admin UI.") && !html.contains("href=\"http"));
+        assert!(text.ends_with("Open Files, Approvals in the HexDB admin UI.") && !html.contains("href=\"http"));
     }
 
     #[test]

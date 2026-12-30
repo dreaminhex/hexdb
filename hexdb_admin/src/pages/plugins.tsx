@@ -1,3 +1,4 @@
+import { HowItWorks } from "@/components/how-it-works"
 import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -21,7 +22,7 @@ export function PluginsPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
-      <p className="text-muted-foreground min-w-0 flex-1 text-sm">
+      <HowItWorks>
         Plugins run while this hex is the Overseer. Stream plugins receive every committed change, in order (a process reads JSON lines on
         stdin; a webhook receives batched POSTs); log and metrics plugins receive this hex's logs and metrics; source plugins write into
         HexDB with their own API key.
@@ -29,10 +30,10 @@ export function PluginsPage() {
           <>
             {" "}
             Registry: <span className="text-foreground font-mono text-xs">{plugins.data.registry}</span>
-            {!plugins.data.enabled && " (plugins are disabled in hexdb.toml)"}.
+            {!plugins.data.enabled && " (loading plugins is off in Settings)"}.
           </>
         )}
-      </p>
+      </HowItWorks>
       {plugins.error && <p className="text-destructive text-sm">{plugins.error.message}</p>}
       <Card className="gap-0 overflow-hidden py-0">
         <Table>

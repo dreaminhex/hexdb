@@ -317,7 +317,53 @@ Keep the data directory on an SSD (USB 3) rather than the SD card: the write-ahe
 
 The admin UI is at `/ui/` on every hex (`/` redirects there). It's built from [hexdb_admin](hexdb_admin) into `hexdb_admin/dist`, which `ui.path` points at. Everything it does goes through the same API as any client, with the signed-in user's permissions. Pages and buttons a user can't use are hidden, and the server refuses them anyway.
 
-**Dashboard** (needs `status`)
+The menu on the left has one entry for each job. An entry with several pages shows them as tabs at the top.
+
+| Menu | Pages |
+| --- | --- |
+| Home | How the lattice is doing |
+| Ask Tess | Questions about your data in plain words |
+| Query | Run a query, Slow queries |
+| Data | Tessellations, Documents, Schemas, Trash |
+| Files | Browse files, Approvals, Shared links, Quarantine |
+| Automation | Functions, Streams, Queues |
+| People | Users, Roles, Sign-ins |
+| Security | Audit trail, AI security reviews, Blocked addresses |
+| Connections | Integrations, Plugins |
+| Servers | Updates, Partitions, Logs |
+| Settings | Every setting you can change without editing a file |
+
+**Finding something.** The search box at the top of every page (Ctrl+K, Cmd+K on macOS) finds pages, single settings and your tessellations, by everyday words or by a setting's technical name: "clamav", "virus", "backup", `files.scanning`. Picking a setting opens it, marked.
+
+### Settings
+
+Settings are grouped by what they're for, each group with its state (such as "ClamAV is scanning" or "Not set up"):
+
+| Group | What's there |
+| --- | --- |
+| Email | The mail server and sender, and a test email |
+| Files and malware scanning | ClamAV's address and a test of it, scanning on or off, upload limits, file approvals |
+| AI and Tess | The AI provider, key and model, what the AI may do, usage and estimates |
+| Backups | The copy in cloud storage, and restore tests |
+| Alerts and reports | Alert channels, AI security reviews, the daily digest |
+| Signing in | Session length, lockouts, your company's sign-in provider |
+| Shared links | Whether links are allowed, passwords and how long they last |
+| Audit history | How long events are kept, and the write-once archive |
+| Apps and connections | Websites that may call the API, other AI agents, plugins |
+| Updates | How servers on Fly.io move to a new version |
+| Memory, disk and limits | This server's memory, disk and request limits |
+| Copies and failover | How servers keep copies of each other's data |
+| Change history | Every change with a Roll back button, each server's applied version, and the effective configuration with secrets hidden |
+
+- Most settings are shared by the whole lattice (see [Lattice configuration](#lattice-configuration)). Those marked "For this server only" belong to the hex you're signed in to (see [Runtime settings](#runtime-settings)).
+- Settings few people change are folded under Advanced. "Show technical names" shows each setting's name for `hexdb config` and the API.
+- Changes wait in a bar at the bottom until you press Save. A setting that needs a restart says so until the server has restarted.
+- Secrets are write-only: the page shows whether one is set, never its value.
+- The former Configuration page is part of Settings; `/ui/configuration` opens it.
+
+### Pages
+
+**Home** (needs `status`)
 - Cards: documents, tessellations, memory and disk against their budgets, operation rates, uptime.
 - An activity chart: documents per tessellation, operations per minute, or storage, over 15 minutes to 6 hours.
 - Vertex health: a hexagon of the six fragments.
@@ -325,50 +371,49 @@ The admin UI is at `/ui/` on every hex (`/` redirects there). It's built from [h
 - A banner when a newer release is out or the hexes run different versions, naming the hexes behind and linking the release notes; on HexDB Enterprise it has the button for a rolling update, and shows its progress hex by hex (see [Operations](#23-operations)).
 - A per-tessellation table. On a replica, a banner names the Overseer. For users with the `maintenance` permission, "Flush to disk" writes unflushed data to SSTables and "Back up" writes a backup (see [Operations](#23-operations)).
 
-**Files.** Browse a files tessellation by folder, as a grid with thumbnails or as a list, or pick a type (audio, images, video, documents, archives) to list those files from every folder below. Upload by dropping files or with the Upload button (large files resume after a dropped connection), and search names, tags and metadata. Audio files have a play button in the grid and the list; they play in a bar at the bottom of the page (one at a time, streamed with Range requests, so long WAV masters start at once and can be seeked). When a search finds nothing, the page looks for close matches instead, so a typo such as "tatoo" still finds "tattooed". Videos without a server thumbnail show a frame the browser decodes itself. Open a file to preview it (images, audio, video), read its metadata, edit its name, folder, tags and description, download or restore earlier versions, or move it to the trash. Delete folder deletes a folder and everything below it, after showing what would go. The Trash view restores or deletes trashed files.
+**Run a query.** A console for GraphQL and SQL, switched at the top left. GraphQL has schema-aware completion and validation, and variables; SQL has table and column completion, `?` or `$1` parameters (a JSON array), and runs `SELECT`s and `DELETE ... WHERE` (see [SQL](#10-sql); a delete is restorable from the Trash page, and deleting a whole table needs the API's `all`). Both have examples written against the tessellations the hex has, history, and JSON or table results. Ctrl+Enter (Cmd+Enter on macOS) runs the query.
 
-**Reviews.** Uploads held for approval (see [File approvals](#file-approvals)): those waiting for your decision, the pending ones, or all you take part in. A submission opens in a side panel with a preview and a download, its reviewers and their decisions, Approve and Decline with a note, its threads with replies and Resolve, and Withdraw, Change reviewers and Roll back for those allowed. The bell in the page header and the Reviews link show how many are waiting: for administrators, every pending upload; for everyone else, those waiting for their decision. The bell lists them, and picking one opens it here. On the Files page, a tessellation with approvals on says so above its files, with the pending count and a link to this queue. Administrators set the rules on the Configuration page, under File approvals.
-
-**Queries.** A console for GraphQL and SQL, switched at the top left. GraphQL has schema-aware completion and validation, and variables; SQL has table and column completion, `?` or `$1` parameters (a JSON array), and runs `SELECT`s and `DELETE ... WHERE` (see [SQL](#10-sql); a delete is restorable from the Deletes page, and deleting a whole table needs the API's `all`). Both have examples written against the tessellations the hex has, history, and JSON or table results. Ctrl+Enter (Cmd+Enter on macOS) runs the query.
+**Slow queries.** The query shapes that cost the most on this hex, and those that need an index (see [The query advisor](#the-query-advisor)).
 
 **Tessellations**
 - Create and delete tessellations and see their sizes.
 - The key button opens the indexes dialog. It lists indexes, creates field or text indexes (choosing an analyzer for text), and has a Suggestions section. "From recent queries" runs the rule-based advisor; "Ask Tess" adds the configured AI provider's suggestions. Each suggestion has a button to apply it.
 - The document button opens the schema dialog. It shows the version history and any migration in progress, and edits the next version. Check reports compatibility and how many existing documents wouldn't fit (running migration functions on them); Save registers the version. "Roll back to" restores an earlier version's fields.
 
+**Documents.** Pick a tessellation, filter with JSON, sort and page. Files tessellations are listed too: each file is a document whose `meta` holds its extracted metadata, so `{"meta.artist": "Ashes Gone"}` filters files (files are added on the Browse files page, not here). A side panel creates, edits (with an optional TTL) and deletes documents. Delete matching (Delete all, without a filter) shows what the applied filter would delete, the cascade included, and asks for the tessellation's name to delete everything or more than 100 documents. After a delete, Undo restores it. The footer shows which index answered the query.
+
 **Schemas.** Every tessellation with its schema version, and a mark on those with a version waiting to be applied. Pick one to see its version history, migration progress and rollback, and to edit the next version in a JSON editor that marks errors as you type and completes schema keywords. A tessellation's parent links, and the tessellations that link to it, are listed above the versions. The editor starts from the current version, or on a tessellation without a schema, from one read from its documents (see [Schemas](#13-schemas)). Check reports compatibility and how many existing documents would fit; saving checks first, refuses an incompatible version, and asks before saving one some documents wouldn't fit. **Save, apply later** keeps the version without applying it (writes follow the current version until then); **Save and apply now** registers it and migrates existing documents in the background. A saved version can be applied, edited or discarded. The same editor is in the schema dialog on the Tessellations page.
 
-**Documents.** Pick a tessellation, filter with JSON, sort and page. Files tessellations are listed too: each file is a document whose `meta` holds its extracted metadata, so `{"meta.artist": "Ashes Gone"}` filters files (files are added on the Files page, not here). A side panel creates, edits (with an optional TTL) and deletes documents. Delete matching (Delete all, without a filter) shows what the applied filter would delete, the cascade included, and asks for the tessellation's name to delete everything or more than 100 documents. After a delete, Undo restores it. The footer shows which index answered the query.
+**Trash.** The delete history: each delete with its kind, who made it, what it removed and whether it's in the trash, restored or purged, with details, Restore and Purge (see [The trash and the delete history](#the-trash-and-the-delete-history)). Users with `audit` see everyone's deletes.
 
-**Deletes.** The delete history: each delete with its kind, who made it, what it removed and whether it's in the trash, restored or purged, with details, Restore and Purge (see [The trash and the delete history](#the-trash-and-the-delete-history)). Users with `audit` see everyone's deletes.
+**Browse files.** Browse a files tessellation by folder, as a grid with thumbnails or as a list, or pick a type (audio, images, video, documents, archives) to list those files from every folder below. Upload by dropping files or with the Upload button (large files resume after a dropped connection), and search names, tags and metadata. Audio files have a play button in the grid and the list; they play in a bar at the bottom of the page (one at a time, streamed with Range requests, so long WAV masters start at once and can be seeked). When a search finds nothing, the page looks for close matches instead, so a typo such as "tatoo" still finds "tattooed". Videos without a server thumbnail show a frame the browser decodes itself. Open a file to preview it (images, audio, video), read its metadata, edit its name, folder, tags and description, download or restore earlier versions, or move it to the trash. Delete folder deletes a folder and everything below it, after showing what would go. The Trash view restores or deletes trashed files.
 
-**Streams**
-- Lists the streams you can read. Administrators and stream managers create and edit them: retention, sources and destinations as JSON.
-- A stream's panel shows delivery status for each source and destination, consumer groups with their pending counts, a publish box, and the messages.
+**Approvals.** Uploads held for approval (see [File approvals](#file-approvals)): those waiting for your decision, the pending ones, or all you take part in. A submission opens in a side panel with a preview and a download, its reviewers and their decisions, Approve and Decline with a note, its threads with replies and Resolve, and Withdraw, Change reviewers and Roll back for those allowed. The bell in the page header and the Files link show how many are waiting: for administrators, every pending upload; for everyone else, those waiting for their decision. The bell lists them, and picking one opens it here. On the Browse files page, a tessellation with approvals on says so above its files, with the pending count and a link to this queue. Administrators set the rules under Settings, Files and malware scanning.
+
+**Quarantine** (administrators). Uploads the malware scan stopped, with what matched, and Rescan now (see [Malware scanning](#malware-scanning)).
 
 **Functions**
 - Functions: create and edit with a template for each kind, run with parameters, see the result and timing.
 - Schedules (administrators): interval or cron, last and next run, last status, run now.
 - Triggers (administrators): the tessellation, events and timing of each trigger, its runs, failures and refusals, and create, edit, disable and delete.
 
+**Streams**
+- Lists the streams you can read. Administrators and stream managers create and edit them: retention, sources and destinations as JSON.
+- A stream's panel shows delivery status for each source and destination, consumer groups with their pending counts, a publish box, and the messages.
+
 **Users.** Create, edit, lock, reset passwords, reset MFA, grant roles with the tessellations (or `stream:<name>`) they apply to, and set attributes that role filters refer to.
 
 **Roles.** The built-in roles and who holds them. Create, edit and delete custom roles by picking permissions and, optionally, restrictions (row filters and hidden fields) as JSON.
 
-**Audit Trail** (needs `audit`). Security events, newest first, filtered by user, action area, target, outcome and time.
+**Sign-ins** (administrators). Who signed in and from where, on a map and in a table.
+
+**Audit trail** (needs `audit`). Security events, newest first, filtered by user, action area, target, outcome and time.
 
 **Plugins** (needs `plugins`). Each plugin's type, runtime, state, deliveries, restarts and last error.
 
 **Logs** (needs `logs`). The server's recent log, tailed live, with level, module and text filters.
 
-**Configuration** (administrators). The lattice configuration (see [Lattice configuration](#lattice-configuration)): the AI settings in a form, secrets as write-only fields that show only whether they are set and a fingerprint, an optional comment saved with the version, each hex's applied version and state, and the history with the keys each version changed and a Roll back button.
-
-**Settings** (administrators)
-- Runtime settings grouped by area, each marked "live" (applies at once) or "restart".
-- Saving shows which changes are waiting for a restart. "Use the config file's value" removes an override.
-- The effective configuration, with secrets hidden.
-
-**Account.** Change your password, set up or turn off MFA, regenerate backup codes, and create or revoke API keys.
+**Your account** (your name, at the bottom of the menu). Change your password, set up or turn off MFA, regenerate backup codes, and create or revoke API keys.
 
 The header's sun/moon button switches between light, dark and system themes.
 
@@ -956,7 +1001,7 @@ Query  (rows=2, time=1.912 ms)
 
 ### Deleting with SQL
 
-`DELETE FROM orders WHERE status = ? AND placed_at < ?` runs as [`POST /orders/_delete`](#deleting) would: one atomic delete batch, with what [cascades](#parent-links-and-cascading-deletes) from it, audited as `data.delete.filter` (with `"sql": true`) and restorable from the Deletes page or `POST /deletes/{batch}/restore`. It needs the same permission (`write`, or `delete` on a files tessellation), and the caller's row filters apply.
+`DELETE FROM orders WHERE status = ? AND placed_at < ?` runs as [`POST /orders/_delete`](#deleting) would: one atomic delete batch, with what [cascades](#parent-links-and-cascading-deletes) from it, audited as `data.delete.filter` (with `"sql": true`) and restorable from the Trash page or `POST /deletes/{batch}/restore`. It needs the same permission (`write`, or `delete` on a files tessellation), and the caller's row filters apply.
 
 ```bash
 curl -X POST http://localhost:7700/sql -H "Authorization: Bearer $HEXDB_API_KEY" -H "Content-Type: application/json" -d '{
@@ -1619,6 +1664,7 @@ Rules are compiled when HexDB starts (a few seconds for the core package), so re
 | `GET /quarantine` | Quarantined files, newest first: tessellation, path, name, size, uploader and `scan` with its `detections` |
 | `POST /quarantine/{id}/release` | A false positive: store it in its tessellation as a normal file (or a new version), recorded as `scan.released_by` |
 | `DELETE /quarantine/{id}` | Delete it for good; its content goes with the next garbage collection |
+| `POST /quarantine/test-scanner` | Whether a ClamAV answers at `{"address"}`, before saving it: `{"ok", "version"}` or `{"ok": false, "error"}` |
 | `POST /quarantine/rescan` | Scan every stored file again now (202), for example after adding YARA rules |
 
 Quarantining, releasing and deleting are audited (`file.quarantined`, `file.released`, `file.quarantine_deleted`). Asked on a replica, these requests are passed to the Overseer. Quarantine stays with the hex that scanned the file: after a failover, the files quarantined on the old Overseer are on that hex, not the new one.
@@ -1629,7 +1675,7 @@ Quarantining, releasing and deleting are audited (`file.quarantined`, `file.rele
 
 **Without ClamAV.** `files.scan.clamd` is `auto` by default: at startup HexDB looks for a ClamAV on its own machine (`127.0.0.1:3310` and the usual Unix sockets). If there's none, uploads are scanned by YARA-X's rules alone, which catch far less, and HexDB says so in its startup log, in `/status` (`storage.scan.warning`) and on the dashboard. `files.scan.enabled = false` turns scanning off on a hex (also said loudly).
 
-**Turning it off and on.** An administrator can turn scanning off for the whole lattice, and back on, under Settings > Files (the lattice setting `files.scanning`, which takes effect at once, without a restart). While it's off, uploads are stored unscanned, stored files aren't rescanned, and the dashboard says so. Files stored while it was off are scanned by the next rescan after it's back on, once the signatures change, or at once with `POST /quarantine/rescan`.
+**Turning it off and on.** An administrator can turn scanning off for the whole lattice, and back on, under Settings, Files and malware scanning (the lattice setting `files.scanning`, which takes effect at once, without a restart). While it's off, uploads are stored unscanned, stored files aren't rescanned, and the dashboard says so. Files stored while it was off are scanned by the next rescan after it's back on, once the signatures change, or at once with `POST /quarantine/rescan`.
 
 **Turning uploads off.** `files.uploads = false` on a hex refuses new uploads (403) while files already stored can still be read, moved and deleted; a host whose plan has no scanner uses it.
 
@@ -1637,19 +1683,19 @@ Quarantining, releasing and deleting are audited (`file.quarantined`, `file.rele
 1. Install it: `sudo apt install clamav-daemon clamav-freshclam` (Debian, Ubuntu), `brew install clamav` (macOS), the installer from clamav.net (Windows), or a container image: `ghcr.io/dreaminhex/hexdb-clamav:1.5` (linux/amd64 only), the official `clamav/clamav` image with Alpine's current packages. The official image can go weeks without Alpine's security fixes; HexDB's is rebuilt weekly, and one with a High or Critical flaw that has a fix isn't published. The Docker Compose file builds and runs it for the lattice already ([deploy/clamav/Dockerfile](deploy/clamav/Dockerfile); `docker compose build --pull --no-cache clamav` picks up later fixes); the Helm chart runs it when `clamav.enabled` is true.
 2. Let `freshclam` keep the signatures current; the packages and the image run it. ClamAV's download servers limit how often a host may update, and expect a private mirror (`cvdupdate`) for more than about ten hosts, so run one ClamAV per lattice, not one per hex.
 3. Raise clamd's limits to HexDB's: by default clamd refuses streams over 25 MB and checks only the first 100 MB of a file, answering "clean" for the rest. [deploy/clamav/clamd.conf](deploy/clamav/clamd.conf) sets `StreamMaxLength` and `MaxFileSize` to 2000M and `AlertExceedsMax`, so a file clamd couldn't fully check is reported rather than passed. Use it as `/etc/clamav/clamd.conf` (the image) or merge it into your `clamd.conf`.
-4. Point HexDB at it. On the same machine, `auto` finds it. Elsewhere, give every hex the same address, since any hex can become the Overseer:
+4. Point HexDB at it. On the same machine, `auto` finds it. Elsewhere, open **Settings, Files and malware scanning** in the admin UI, enter its address (`scanner.internal`, or `scanner.internal:3310`) under ClamAV address, press Test, then Save. Every hex uses it at once, without a restart. The command line does the same: `hexdb config set files.clamav_address scanner.internal:3310`. To set it in the config file instead, give every hex the same address, since any hex can become the Overseer; the shared setting, when there is one, wins:
 
    ```toml
    [files.scan]
    clamd = "tcp://scanner.internal:3310"   # or HEXDB_FILES__SCAN__CLAMD
    ```
-5. Check it: `/status` and the dashboard show ClamAV's version and signature date, and uploading the [EICAR test file](https://www.eicar.org/download-anti-malware-testfile/) (harmless, flagged by every scanner) puts it in quarantine.
+5. Check it: Settings, `/status` and the dashboard show ClamAV's version and signature date, and uploading the [EICAR test file](https://www.eicar.org/download-anti-malware-testfile/) (harmless, flagged by every scanner) puts it in quarantine.
 
 ClamAV needs 3-4 GB of memory: its engine takes about 1.2 GB, and twice that briefly while it loads new signatures. `ConcurrentDatabaseReload no` in `clamd.conf` keeps it near 1.3 GB, at the cost of about a minute's pause in scanning (uploads are held) while it reloads. The connection to clamd isn't encrypted, so keep it on a private network.
 
 ### File approvals
 
-A files tessellation can hold every upload for review before it goes live, like a pull request. Approvals are off by default and are turned on per files tessellation. Administrators set them on the Configuration page, under File approvals, or with `PUT /approvals/rules`:
+A files tessellation can hold every upload for review before it goes live, like a pull request. Approvals are off by default and are turned on per files tessellation. Administrators set them under Settings, Files and malware scanning, or with `PUT /approvals/rules`:
 
 ```json
 {
@@ -1671,7 +1717,7 @@ A tessellation uses the default's reviewers and count unless it sets its own. Re
 
 **Rollback.** An administrator, or a reviewer of an approved submission, can roll it back while its version is still the file's current one. A new version is undone by restoring the version before it, as a new version; a new file goes to the trash. Both are live at once. Earlier versions were all live once, so restoring a version directly needs no approval.
 
-**Notifications.** With outbound email set up (`email.*`), reviewers are emailed when a file is submitted, the uploader when it is approved, declined or rolled back, and the other participants when someone comments. Addresses on domains reserved never to deliver (`example.com`, `.example`, `.test`, `.invalid`, `.local`, `localhost`) are skipped, so demo and test users are never mailed. Each email has a button straight to the submission on the Reviews page (`/ui/reviews?id=...`) when `email.link_url` is set to the lattice's public address (e.g. `hexdb config set email.link_url https://hexdb.example.com`; when it isn't, `oauth.resource`, then the hex's own `network.public_url` in `hexdb.toml` or `HEXDB_NETWORK__PUBLIC_URL`, which HexDB Enterprise sets to the lattice's address); without either, it says to open Reviews. The Reviews page lists submissions either way, and the header's bell shows how many are waiting.
+**Notifications.** With outbound email set up (`email.*`), reviewers are emailed when a file is submitted, the uploader when it is approved, declined or rolled back, and the other participants when someone comments. Addresses on domains reserved never to deliver (`example.com`, `.example`, `.test`, `.invalid`, `.local`, `localhost`) are skipped, so demo and test users are never mailed. Each email has a button straight to the submission on the Approvals page (`/ui/reviews?id=...`) when `email.link_url` is set to the lattice's public address (e.g. `hexdb config set email.link_url https://hexdb.example.com`; when it isn't, `oauth.resource`, then the hex's own `network.public_url` in `hexdb.toml` or `HEXDB_NETWORK__PUBLIC_URL`, which HexDB Enterprise sets to the lattice's address); without either, it says to open Files, Approvals. The Approvals page lists submissions either way, and the header's bell shows how many are waiting.
 
 **Quotas.** A submission is checked against its uploader's quota when it is submitted, counting their other pending uploads, so pending uploads can't pile up past it. It is charged only when it goes live.
 
@@ -2830,12 +2876,12 @@ Each event holds the actor, the action, the target, the outcome, the client addr
 
 **Tamper evidence.** Every event the trail stores is linked to the one before it: it carries `chain`, `seq` (1, 2, 3... in the chain), `prev` (the previous event's hash) and `hash` (SHA-256 of the event's canonical JSON). A hex starts a new chain each time it starts storing events (at start, and after a role change such as a failover) with an `audit.chain_started` event that names the head of the chain before it. Deleting, editing or reordering an event, even directly in storage with the storage key, breaks the chain. `GET /audit/verify` (administrators) and `hexdb audit-verify` check every chain and report each problem: `changed` (an event no longer matches its hash, or its link to the one before), `missing` (sequence numbers absent, including a chain's newest events), `link` (a chain doesn't continue from where the next one says) and `fork` (two hexes stored events at once). The hex that stores events also verifies the trail every hour. A new problem is recorded as `audit.tampered`, emailed to administrators (the security review's recipients, when outbound email is set up) and sent to every alert channel, once. Events from before 2.7.2 aren't chained and are counted as `unchained`. Events missing from the start of a chain look the same as events that expired, unless events never expire.
 
-**Write-once archive.** A copy of the trail outside the lattice, which no one can delete or change, not even someone who takes over every hex. Set `security.audit_archive.provider` (`aws`, recommended, `backblaze`, `wasabi`, `other`, or `none`), `endpoint`, `bucket`, `region`, `prefix` (default: the lattice's name), `access_key_id` and `secret_access_key` in the lattice configuration (the Configuration page has a picker with each provider's guide). Every 5 minutes the hex that stores events ships the new ones: `<prefix>/audit/<chain>/<first>-<last>.hxe` (sealed with the storage key) and `<prefix>/audit/<chain>/checkpoints/<seq>.json` (the chain, seq, hash and time in plaintext, signed with the lattice key, so the archive can be checked without the storage key).
-- **The bucket** must have Object Lock in compliance mode, with a default retention at least as long as the audit retention (a year when events are kept forever): until it ends, no account can delete or replace an object, the bucket owner included. Most stores only allow Object Lock when a bucket is created. HexDB checks it before the first shipment and when you press Check on the Configuration page (`POST /audit/archive/check`, which also writes a small test object), and refuses a bucket without it.
+**Write-once archive.** A copy of the trail outside the lattice, which no one can delete or change, not even someone who takes over every hex. Set `security.audit_archive.provider` (`aws`, recommended, `backblaze`, `wasabi`, `other`, or `none`), `endpoint`, `bucket`, `region`, `prefix` (default: the lattice's name), `access_key_id` and `secret_access_key` in the lattice configuration (Settings, Audit history has a picker with each provider's guide). Every 5 minutes the hex that stores events ships the new ones: `<prefix>/audit/<chain>/<first>-<last>.hxe` (sealed with the storage key) and `<prefix>/audit/<chain>/checkpoints/<seq>.json` (the chain, seq, hash and time in plaintext, signed with the lattice key, so the archive can be checked without the storage key).
+- **The bucket** must have Object Lock in compliance mode, with a default retention at least as long as the audit retention (a year when events are kept forever): until it ends, no account can delete or replace an object, the bucket owner included. Most stores only allow Object Lock when a bucket is created. HexDB checks it before the first shipment and when you press Check under Settings, Audit history (`POST /audit/archive/check`, which also writes a small test object), and refuses a bucket without it.
 - **The credentials** need only to put objects and read the bucket's Object Lock configuration. Without list, read or delete permissions, the lattice can't touch its own archive, and neither can anyone who controls it. What's been shipped is kept in `audit-archive.hxe` in the data directory.
 - **Checking the trail against it.** `hexdb audit-verify --archive`, with read-only credentials in `HEXDB_ARCHIVE_ACCESS_KEY_ID` and `HEXDB_ARCHIVE_SECRET_ACCESS_KEY` (`POST /audit/archive/verify`, administrators; the credentials aren't kept), reads every archived event and checks it's still in the trail unchanged, or expired: `removed` and `changed` are raised like a broken chain. This also tells expiry from deletion at the start of a chain.
 - **Status.** `GET /audit/archive` (administrators). Shipping that fails for 10 minutes is recorded as `audit.archive_failing`, emailed to administrators and sent to every alert channel; `audit.archive_recovered` when it works again. On a split lattice each hex ships its own events under `<prefix>/hex-<name>`.
-- **HexDB Enterprise.** The archive is chosen when the lattice is created on hexdb.app (AWS S3 is preselected; None needs a confirmation), and the hosting service sets it with `POST /lattice/control/audit-archive` (its control token), which checks the bucket before saving. Change it later on the Configuration page.
+- **HexDB Enterprise.** The archive is chosen when the lattice is created on hexdb.app (AWS S3 is preselected; None needs a confirmation), and the hosting service sets it with `POST /lattice/control/audit-archive` (its control token), which checks the bucket before saving. Change it later on Settings, Audit history.
 
 **Where clients come from.** Each hex looks up client addresses in two local databases: a city database (country, region, city, and coordinates rounded to 0.1 degree, about 10 km) and an ASN database (the network: an ISP, a cloud provider, a VPN). Lookups never leave the hex, so no outside service sees the addresses. Audit events record the client's country (`country`: an ISO code such as `US`, or `local` for private and loopback addresses).
 - **The databases.** By default each hex downloads DB-IP's free IP to City Lite and IP to ASN Lite databases (about 125 MB and 10 MB, in `<data>/geoip/`) at start, and again when they're a month old. They're memory-mapped, so they use the page cache rather than the hex's memory budget.
@@ -2855,9 +2901,9 @@ Each event holds the actor, the action, the target, the outcome, the client addr
 - from the admin UI's sign-in: the browser's time zone, screen size, pixel ratio, languages, and whether cookies are on. No canvas, font or audio fingerprinting;
 - the login, how it authenticated (with an API key, the key's name and ID), and why a sign-in failed.
 
-The admin UI's **Access** page (administrators) shows the entries on a world map and in a table, filtered by login, outcome and period, with each login's first use of a country or network in the period marked. `GET /audit/access?login=&outcome=&country=&since=&until=&limit=&offset=` (administrators) returns them. Entries are kept `security.access_log_days` (30; 7 to 90, on the Settings page). Addresses, locations and browser details are personal data: tell your users, and shorten the period if you need to. Entries are written like audit events (on the Overseer; on a split lattice, by each hex).
+The admin UI's **Sign-ins** page (administrators) shows the entries on a world map and in a table, filtered by login, outcome and period, with each login's first use of a country or network in the period marked. `GET /audit/access?login=&outcome=&country=&since=&until=&limit=&offset=` (administrators) returns them. Entries are kept `security.access_log_days` (30; 7 to 90, under Settings, Audit history). Addresses, locations and browser details are personal data: tell your users, and shorten the period if you need to. Entries are written like audit events (on the Overseer; on a split lattice, by each hex).
 
-**The daily digest.** With `security.digest.enabled` (the Configuration page's Daily digest card, or `hexdb config set security.digest.enabled true`), the Overseer emails a plain-text summary of the last 24 hours every day at `security.digest.hour` (UTC, default 7) to `security.digest.recipients` (empty: every administrator with an email address). It needs outbound email (`email.smtp_url` and `email.from`). It has, in this order:
+**The daily digest.** With `security.digest.enabled` (Settings, Alerts and reports, or `hexdb config set security.digest.enabled true`), the Overseer emails a plain-text summary of the last 24 hours every day at `security.digest.hour` (UTC, default 7) to `security.digest.recipients` (empty: every administrator with an email address). It needs outbound email (`email.smtp_url` and `email.from`). It has, in this order:
 - the audit trail: whether the hash chain verifies, the archive's state (or a warning that there's none), tampering and retention events, and any long stretch without audit events;
 - sign-ins and new addresses from browsers, by login, each with the address, place, network, browser and operating system, and the countries and networks a login used for the first time since the week before;
 - programs and services, one line for each login, API key (told apart by ID when two share a name), program and network, with how often and from how many addresses, however many addresses a cloud service uses. The program is the name its `User-Agent` gives, so give your own services one (`billing-sync/1.2`) and an API key each;
@@ -2919,15 +2965,15 @@ hexdb config set security.review.interval_hours 6      # 1 to 24; 24 by default
 - **What it reads.** HexDB sums up the audit trail since the last review itself: failed sign-ins by client address (with the logins tried) and by login (with the addresses), refused requests by user, addresses a user hadn't used in the week before, activity by hour (UTC), and the recent administrative and security-relevant events (users, roles, keys, configuration, deletes and purges, detokenization, the blocklist, functions and triggers). The AI gets that summary, at most 5,000 events' worth: counts, logins, addresses and actions, never documents.
 - **Audit integrity and access.** The summary also says whether the audit trail's hash chain verifies, the write-once archive's state, the audit retention and any lowering of it, tampering events, and the longest stretch with no audit events at all; and, from the access log, sign-ins by country and each login's countries and networks it hadn't used in the week before. A broken chain, a failing archive, a lowered retention or an `audit.tampered` event makes the review at least high severity, with a finding added if the AI didn't report one: HexDB enforces that itself, it doesn't rely on the model.
 - **What comes back.** A severity (none, low, medium or high), a short summary, and findings, each with its evidence and what to do. The overall severity is at least that of the worst finding. Treat it as a lead, not a verdict: check the evidence in the audit trail before acting.
-- **Who's told.** A review of `security.review.notify_severity` or worse (medium by default; low or high also) is emailed to `security.review.recipients` (addresses separated by commas), or, if that's empty, to every administrator with an email address, and sent to every [alert channel](#alert-channels) that's set up. Every review, quiet or not, is kept for 90 days and listed on the Security Reviews page, with whom it was emailed to, what each channel did, and why anything wasn't sent. Each is audited as `security.review`.
+- **Who's told.** A review of `security.review.notify_severity` or worse (medium by default; low or high also) is emailed to `security.review.recipients` (addresses separated by commas), or, if that's empty, to every administrator with an email address, and sent to every [alert channel](#alert-channels) that's set up. Every review, quiet or not, is kept for 90 days and listed on the AI security reviews page, with whom it was emailed to, what each channel did, and why anything wasn't sent. Each is audited as `security.review`.
 - **Where it runs.** On the lattice's [Oracle](#the-oracle) when one is live (the audit trail replicates to it, and it sends the finished review to the Overseer to keep), otherwise on the Overseer. Usage counts as the `security.review` feature, within `ai.monthly_token_budget`; a review takes a few thousand tokens.
 - **By hand.** **Review now** on the page, or `POST /security/reviews`, reviews the last `security.review.interval_hours` at once and returns the review; `GET /security/reviews` lists them (administrators).
 
-**Outbound email.** `email.smtp_url` names the SMTP server with its credentials; it's a secret, so it's write-only. `smtps://` uses TLS from the start (usually port 465); `smtp://host:587?tls=required` upgrades with STARTTLS; plain `smtp://` sends unencrypted and is only for a relay on the same machine or network. Any provider with SMTP works (Amazon SES, Postmark, Resend, SendGrid, Microsoft 365, Gmail with an app password). `email.from` is the sender. **Send me a test email** on the Security Reviews page, or `POST /security/email-test` (`{"to"?}`, your own address by default), checks the settings; errors never show the URL.
+**Outbound email.** `email.smtp_url` names the SMTP server with its credentials; it's a secret, so it's write-only. `smtps://` uses TLS from the start (usually port 465); `smtp://host:587?tls=required` upgrades with STARTTLS; plain `smtp://` sends unencrypted and is only for a relay on the same machine or network. Any provider with SMTP works (Amazon SES, Postmark, Resend, SendGrid, Microsoft 365, Gmail with an app password). `email.from` is the sender. **Send me a test email** under Settings, Email, or `POST /security/email-test` (`{"to"?}`, your own address by default), checks the settings; errors never show the URL.
 
 #### Alert channels
 
-Besides email, flagged reviews can go to any of these, each set up on the Security Reviews page (**Alert channels**) or with `hexdb config set`. Credentials are secrets: write-only, and never shown in errors. The hex that ran the review sends to each channel in turn (15 seconds each); one that fails doesn't stop the others, and the review records what each did.
+Besides email, flagged reviews can go to any of these, each set up under Settings, Alerts and reports or with `hexdb config set`. Credentials are secrets: write-only, and never shown in errors. The hex that ran the review sends to each channel in turn (15 seconds each); one that fails doesn't stop the others, and the review records what each did.
 
 | Channel | Settings | What arrives |
 |---|---|---|
@@ -2968,7 +3014,7 @@ hexdb config set cors.allowed_origins "https://app.example.com, http://localhost
 - A listed origin gets `Access-Control-Allow-Origin` with its own value (and `Vary: Origin`); with `*`, the literal `*`. Responses also expose `ETag`, `Location`, `Retry-After`, `Content-Disposition`, `Content-Range`, `Last-Modified`, `Idempotent-Replayed`, `Upload-Offset` and the `X-HexDB-*` headers to the page.
 - Preflights (`OPTIONS` with `Access-Control-Request-Method`) are answered before authentication: 204 with the allowed methods (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`), the requested headers, and `Access-Control-Max-Age: 600`. From an origin that isn't allowed, they get 403 `cross_origin`.
 - Credentials are never allowed across origins (no `Access-Control-Allow-Credentials`), so the visitor's session cookie can't be used by another site, and cookie-authenticated changes still have to come from HexDB's own pages. A cross-origin app sends an API key or a session token as `Authorization: Bearer <token>`. An origin listed by name (not through `*`) may also call `POST /auth/login` with `"return_token": true` to sign a user in and get a token.
-- The setting is lattice-wide and takes effect on every hex within a second; change it on the Configuration page (Cross-origin access) too.
+- The setting is lattice-wide and takes effect on every hex within a second; change it under Settings, Apps and connections too.
 
 ### Transport
 
@@ -3457,7 +3503,7 @@ Changes are saved, encrypted, in the data directory and apply on top of the conf
 
 ### Lattice configuration
 
-Settings that belong to the whole lattice rather than one machine are kept in the lattice configuration: the AI provider and AI features (`ai.*`). Administrators change them on the Configuration page, with `hexdb config`, or through the API. `hexdb.toml` keeps what belongs to one hex (addresses, data directory, keys), and the runtime settings above stay per hex.
+Settings that belong to the whole lattice rather than one machine are kept in the lattice configuration: the AI provider and AI features (`ai.*`). Administrators change them on the Settings page, with `hexdb config`, or through the API. `hexdb.toml` keeps what belongs to one hex (addresses, data directory, keys), and the runtime settings above stay per hex.
 
 ```bash
 curl http://localhost:7700/config                                # newest version, schema, each hex's state
@@ -3487,7 +3533,7 @@ hexdb config rollback 3 -m "bad key"
 - **Distribution.** Versions are documents in the `_config` system tessellation, so they replicate like other data: every hex has them, hexes that join later get them in their first sync, and a new Overseer after a failover already holds them. Each hex checks a version's checksum, its settings against the schema and that every secret opens before applying it, within a second of receiving it. A version that fails is rejected on that hex, which keeps the previous one and reports `"state": "rejected"` with the reason. `/status` has `config` (version, checksum, state) and the lattice view shows every hex's version.
 - **Every setting is lattice-wide.** Versions saved by 1.6 preview builds may hold remote file storage settings (`file_storage.*`) and per-hex overrides; those features were removed before release, so such settings are ignored and left out of the next version saved.
 - **Audit.** Changes are recorded as `config.update` (with the keys changed, cleared and the secrets set or cleared, never values) and `config.rollback`. Only administrators can read the configuration, its history, or roll back.
-- **Demo mode.** For public demos, `security.demo_mode = true` in a hex's `hexdb.toml` (or `HEXDB_SECURITY__DEMO_MODE=true`) lets every signed-in user view the configuration, its history, AI usage and the token estimates, on the Configuration page (read-only, with a notice) and through the `GET` routes. Secret values are never shown to anyone. Contact details are shown to administrators only, in old versions too: visitors get `[hidden]` for the email sender, the review and digest recipients, the Twilio account and numbers, the alert webhook's URL, and any email address in the rest of these views (comments, authors) and in the logs. Saving, rolling back, the AI test and tagging existing files stay with administrators. Viewers see token estimates only for files tessellations they can read, and in the logs (with the `logs` permission) client addresses are masked (`66.177.x.x`), so visitors don't see each other's. Since visitors share one account, only administrators can change an account's password or MFA (setting up, turning off, new backup codes), so no visitor can lock the others out. It's off by default and set per hex, so set it on every hex of a demo lattice; `GET /auth/me` reports it.
+- **Demo mode.** For public demos, `security.demo_mode = true` in a hex's `hexdb.toml` (or `HEXDB_SECURITY__DEMO_MODE=true`) lets every signed-in user view the configuration, its history, AI usage and the token estimates, on the Settings page (read-only, with a notice) and through the `GET` routes. Secret values are never shown to anyone. Contact details are shown to administrators only, in old versions too: visitors get `[hidden]` for the email sender, the review and digest recipients, the Twilio account and numbers, the alert webhook's URL, and any email address in the rest of these views (comments, authors) and in the logs. Saving, rolling back, the AI test and tagging existing files stay with administrators. Viewers see token estimates only for files tessellations they can read, and in the logs (with the `logs` permission) client addresses are masked (`66.177.x.x`), so visitors don't see each other's. Since visitors share one account, only administrators can change an account's password or MFA (setting up, turning off, new backup codes), so no visitor can lock the others out. It's off by default and set per hex, so set it on every hex of a demo lattice; `GET /auth/me` reports it.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -3565,7 +3611,7 @@ curl -X POST http://localhost:7700/media/_ai_tag        # tag files not tagged f
 curl -X POST http://localhost:7700/media/_ai_thumbnails # let the AI choose existing videos' thumbnails
 ```
 
-Estimates are rough: about 450 tokens of instructions and answer per file, plus metadata and text at about 4 characters per token, plus image tokens (width x height / 750 after scaling to fit 1568 px, at most 1,600); for `video`, each frame as an image; for `pdf`, about 2,000 tokens a page; per AI thumbnail pick, about 300 tokens plus each frame. Providers count differently. Work runs on the Overseer, one file at a time, through the same budget; the requests are audited as `ai.tag` and `ai.thumbnails`. The CLI has `hexdb config ai-estimate`, `ai-tag <tessellation>` and `ai-thumbnails <tessellation>`; the Configuration page shows the estimates with buttons, and the Files page shows a file's AI tags.
+Estimates are rough: about 450 tokens of instructions and answer per file, plus metadata and text at about 4 characters per token, plus image tokens (width x height / 750 after scaling to fit 1568 px, at most 1,600); for `video`, each frame as an image; for `pdf`, about 2,000 tokens a page; per AI thumbnail pick, about 300 tokens plus each frame. Providers count differently. Work runs on the Overseer, one file at a time, through the same budget; the requests are audited as `ai.tag` and `ai.thumbnails`. The CLI has `hexdb config ai-estimate`, `ai-tag <tessellation>` and `ai-thumbnails <tessellation>`; Settings, AI and Tess shows the estimates with buttons, and the Files page shows a file's AI tags.
 
 ### The AI chat
 
@@ -3635,7 +3681,7 @@ An Oracle is a hex that does the lattice's AI work: give one hex `identity.role 
 role = "oracle"
 ```
 
-`POST /ai/complete` lets plugins and scripts use the lattice's provider without a key of their own; it needs the `ai` permission (the built-in `ai` role) and its usage is recorded as `api:<login>`. A plugin gets it with `ai = true` in its manifest's `[access]` section. The Configuration page has a "Test" button and shows the month's usage; the CLI has `hexdb config ai-test` and `hexdb config ai-usage`.
+`POST /ai/complete` lets plugins and scripts use the lattice's provider without a key of their own; it needs the `ai` permission (the built-in `ai` role) and its usage is recorded as `api:<login>`. A plugin gets it with `ai = true` in its manifest's `[access]` section. Settings, AI and Tess has a "Test" button and shows the month's usage; the CLI has `hexdb config ai-test` and `hexdb config ai-usage`.
 
 ### Configuration reference
 
@@ -3678,6 +3724,7 @@ role = "oracle"
 | `files.extract` | `true` | Read metadata from uploaded files |
 | `files.extract_max_mb`, `extract_timeout_seconds` | 64, 30 | What extraction may read and how long it may take, per file |
 | `quotas.default_mb`, `default_files` | 0, 0 | Upload quota per user (lattice configuration; 0: none; see [Upload quotas](#upload-quotas)) |
+| `files.clamav_address` | empty | Where ClamAV runs, for the whole lattice: `host` or `host:port` (3310 unless given), used at once by every hex in place of `files.scan.clamd` (lattice configuration; see [Malware scanning](#malware-scanning)) |
 | `files.scanning` | true | Malware scanning for the whole lattice (lattice configuration; see [Malware scanning](#malware-scanning)) |
 | `sharing.enabled`, `default_days`, `max_days`, `require_password` | true, 7, 30, false | Sharing links (lattice configuration; see [Sharing links](#sharing-links)) |
 | `files.sandbox`, `sandbox_memory_mb` | true, 1024 | Parse files in a restricted worker process, and its memory limit (see [the parser sandbox](#metadata-extraction)) |
@@ -3756,7 +3803,7 @@ Restoring: stop the hex (or start a new one), point `storage.path` at the backup
 
 Hard-linked backups share disk blocks with the live data, so they don't protect against losing the disk: copy backup folders to other storage. Back up `storage.encryption_key` separately too; the data is useless without it. A Replicant is another option: a live copy you can back up while it's stopped.
 
-**Point-in-time restore.** A backup is a copy at the moment it runs, on the lattice's own machines. With continuous shipping on, the Overseer also keeps a copy off the lattice, in any S3-compatible store (AWS S3, Cloudflare R2, Backblaze B2, Google Cloud Storage's interoperability API, MinIO, RustFS, Tigris), from which the lattice can be rebuilt as it was at any moment within the retention window. Set it in the lattice configuration (the Configuration page or `hexdb config set`; the secret is write-only):
+**Point-in-time restore.** A backup is a copy at the moment it runs, on the lattice's own machines. With continuous shipping on, the Overseer also keeps a copy off the lattice, in any S3-compatible store (AWS S3, Cloudflare R2, Backblaze B2, Google Cloud Storage's interoperability API, MinIO, RustFS, Tigris), from which the lattice can be rebuilt as it was at any moment within the retention window. Set it in the lattice configuration (Settings, Backups or `hexdb config set`; the secret is write-only):
 
 ```bash
 hexdb config set backup.continuous.endpoint https://s3.us-east-1.amazonaws.com
@@ -3794,7 +3841,7 @@ HexDB checks each base file's length and SHA-256 against the sealed index, the c
 
 **The restore drill.** Every `backup.drill.every_days` (7; 0 turns it off), each hex that holds backups runs that check on its newest one by itself: as a separate process of its own binary, at low priority, with the hex's configuration passed on a pipe. A backup that doesn't restore is audited (`backup.verify_failed`), sent to the alert channels and emailed to administrators. The copy needs free space for everything but the SSTables (they're linked); without it the drill is skipped and audited (`backup.drill_skipped`), tried again a day later, and three skips in a row are raised like a failure. `GET /backups/drill` shows the last drill and when the next is due; `POST /backups/drill` starts one now (both need the `maintenance` permission).
 
-**The history drill (opt-in).** With point-in-time restore set up, `backup.drill.history = true` also proves the shipped history restores, on the same schedule: one hex (the Replicant with the lowest ID, else a Harvester, else the Overseer) restores the newest moment into a scratch folder beside its backups, in a separate low-priority process, reads it back as `hexdb restore --check` does, and deletes it. Failures are raised like the backup drill's. It's off by default because it costs money: every drill downloads the whole history from the bucket, and the store bills its owner for that download (egress); the Configuration page and the dashboard say so while it's on. It needs free disk about the size of the data. `POST /backups/drill/history` runs one now on the hex you ask; `GET /backups/drill` shows the last one (`history`) and whether this hex is the one that runs them (`history_here`).
+**The history drill (opt-in).** With point-in-time restore set up, `backup.drill.history = true` also proves the shipped history restores, on the same schedule: one hex (the Replicant with the lowest ID, else a Harvester, else the Overseer) restores the newest moment into a scratch folder beside its backups, in a separate low-priority process, reads it back as `hexdb restore --check` does, and deletes it. Failures are raised like the backup drill's. It's off by default because it costs money: every drill downloads the whole history from the bucket, and the store bills its owner for that download (egress); Settings, Backups and the dashboard say so while it's on. It needs free disk about the size of the data. `POST /backups/drill/history` runs one now on the hex you ask; `GET /backups/drill` shows the last one (`history`) and whether this hex is the one that runs them (`history_here`).
 
 **Upgrades.** Stop the hex, replace the binaries and the UI, and start it. Data in older formats is read and rewritten by compaction. In a lattice, upgrade replicas first, then the Overseer. A failover moves the Overseer role while it's down.
 

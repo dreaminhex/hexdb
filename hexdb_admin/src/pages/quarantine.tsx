@@ -2,6 +2,8 @@ import { useState } from "react"
 import { IconAlertTriangle, IconLoader2, IconRefresh, IconRestore, IconShieldCheck, IconTrash } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
+import { SettingsLink } from "@/components/settings-link"
+import { HowItWorks } from "@/components/how-it-works"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -24,11 +26,11 @@ export function QuarantinePage() {
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <p className="text-muted-foreground min-w-0 flex-1 text-sm">
+        <HowItWorks className="flex-1">
           Every upload is scanned before it's stored, and stored files are scanned again when the signatures change. A file that matches is kept here
           instead, on the Overseer only: it isn't in its tessellation, can't be downloaded, and never reaches another hex. Release a false positive to
           store it as a normal file, or delete it.
-        </p>
+        </HowItWorks>
         {scan && scan.enabled !== false && (
           <Button
             variant="outline"
@@ -61,12 +63,12 @@ export function QuarantinePage() {
       )}
       {scan?.enabled === false && (
         <p className="text-destructive flex items-center gap-2 text-sm">
-          <IconAlertTriangle className="size-4" /> Malware scanning is turned off in Settings (files.scanning): uploads are stored unscanned.
+          <IconAlertTriangle className="size-4" /> Malware scanning is off: uploads are stored unscanned. <SettingsLink topic="files">Turn it on</SettingsLink>
         </p>
       )}
       {scan?.warning && (
         <p className="flex items-center gap-2 text-sm text-amber-600 dark:text-amber-400">
-          <IconAlertTriangle className="size-4 shrink-0" /> {scan.warning}
+          <IconAlertTriangle className="size-4 shrink-0" /> <span>{scan.engines.some((e) => e.engine === "ClamAV") ? scan.warning : "Only basic checks are running, because ClamAV isn't set up."} <SettingsLink topic="files">Set it up</SettingsLink></span>
         </p>
       )}
       {files.error && <p className="text-destructive text-sm">{files.error.message}</p>}

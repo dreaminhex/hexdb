@@ -1,5 +1,6 @@
 import { IconLoader2, IconRefresh } from "@tabler/icons-react"
 
+import { HowItWorks } from "@/components/how-it-works"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -27,11 +28,11 @@ export function QueryPerformancePage() {
   const total = list.reduce((sum, s) => sum + s.total_millis, 0)
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
-      <p className="text-muted-foreground text-sm">
+      <HowItWorks>
         Every query is recorded by its shape: the fields it filters and sorts on, without the values. The costliest shapes are first. A shape that
         reads many documents per match usually wants an index (the Tessellations page suggests them); to see where a single statement spends its
-        time, use Explain on the Queries page.
-      </p>
+        time, use Explain under Run a query.
+      </HowItWorks>
       <Card>
         <CardHeader className="flex flex-row items-start justify-between gap-4">
           <div>

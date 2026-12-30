@@ -2466,7 +2466,7 @@ pub async fn audit_archive_status(State(engine): Engine, Auth(principal): Auth) 
 }
 
 /// Check the configured archive bucket now: Object Lock in compliance mode, long enough,
-/// and a test write. Then ship what's new (administrators; the Configuration page calls
+/// and a test write. Then ship what's new (administrators; the Settings page calls
 /// it after saving).
 pub async fn audit_archive_check(State(engine): Engine, Auth(principal): Auth) -> ApiResult {
     principal.require_admin()?;

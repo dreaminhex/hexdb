@@ -358,6 +358,8 @@ pub struct HexDBEngine {
     pub(crate) replica_position: std::sync::Mutex<Option<crate::replication::Continuation>>,
     /// Malware scanning of uploads (`files.scan`; None when it's off).
     pub(crate) scanner: Option<Arc<crate::scan::Scanner>>,
+    /// The scanner with the lattice's shared ClamAV, by its address (`files.clamav_address`).
+    pub(crate) shared_scanner: std::sync::Mutex<Option<(String, Arc<crate::scan::Scanner>)>>,
     /// Rescans of stored files (see `files::spawn_rescan_task`).
     pub(crate) rescan: std::sync::Mutex<files::RescanProgress>,
     pub(crate) rescan_now: tokio::sync::Notify,
@@ -713,6 +715,7 @@ impl HexDBEngine {
             continuation: std::sync::RwLock::new(None),
             replica_position: std::sync::Mutex::new(None),
             scanner: scanner.clone(),
+            shared_scanner: std::sync::Mutex::new(None),
             rescan: Default::default(),
             rescan_now: tokio::sync::Notify::new(),
             recent_changes: std::sync::Mutex::new(crate::replication::RecentChanges::default()),

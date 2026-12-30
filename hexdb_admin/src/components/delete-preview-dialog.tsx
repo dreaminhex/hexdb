@@ -119,7 +119,7 @@ export function DeletePreviewDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Delete {what.charAt(0).toLowerCase() + what.slice(1)}?</DialogTitle>
-          <DialogDescription>Deleted documents and files go to the trash, and the whole delete can be undone from the Deletes page.</DialogDescription>
+          <DialogDescription>Deleted documents and files go to the trash, and the whole delete can be undone from Data, Trash.</DialogDescription>
         </DialogHeader>
         {!preview && !error && (
           <p className="text-muted-foreground flex items-center gap-2 text-sm">

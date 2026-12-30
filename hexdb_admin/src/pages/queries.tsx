@@ -540,7 +540,7 @@ export function QueriesPage() {
                 </p>
                 <p className="text-xs">
                   {lang === "sql"
-                    ? "SQL is one SELECT, or a DELETE ... WHERE (restorable from the Deletes page), with ? or $1 placeholders filled from the Parameters tab."
+                    ? "SQL is one SELECT, or a DELETE ... WHERE (restorable from the Trash), with ? or $1 placeholders filled from the Parameters tab."
                     : "GraphQL reads and writes, with variables from the Variables tab."}
                 </p>
               </div>

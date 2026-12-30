@@ -2,6 +2,8 @@ import { useEffect, useState } from "react"
 import { IconArrowBackUp, IconCheck, IconDownload, IconLoader2, IconMessage, IconX } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
+import { SettingsLink } from "@/components/settings-link"
+import { HowItWorks } from "@/components/how-it-works"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -65,10 +67,10 @@ export function ReviewsPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
-      <p className="text-muted-foreground text-sm">
-        With approvals on for a files tessellation (Configuration, File approvals), every upload waits here until its reviewers approve it and every
+      <HowItWorks>
+        With approvals on for a files tessellation (<SettingsLink topic="files">turn them on in Settings</SettingsLink>), every upload waits here until its reviewers approve it and every
         thread on it is resolved. Until then it isn't in its tessellation: nobody can find, query or download it there. One decline declines it.
-      </p>
+      </HowItWorks>
       <div className="flex flex-wrap gap-1.5">
         {VIEWS.map((v) => (
           <Button key={v.id} variant={view === v.id ? "default" : "outline"} size="sm" onClick={() => setView(v.id)}>

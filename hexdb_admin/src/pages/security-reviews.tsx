@@ -1,14 +1,12 @@
-import { useEffect, useState } from "react"
-import { IconAlertTriangle, IconLoader2, IconMail, IconPlayerPlay, IconShieldCheck } from "@tabler/icons-react"
+import { useState } from "react"
+import { IconAlertTriangle, IconLoader2, IconPlayerPlay, IconShieldCheck } from "@tabler/icons-react"
 import { toast } from "@/lib/toast"
 
-import { AlertChannelsCard } from "@/components/alert-channels-card"
+import { SettingsLink } from "@/components/settings-link"
+import { HowItWorks } from "@/components/how-it-works"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Card } from "@/components/ui/card"
 import { usePoll } from "@/hooks/use-poll"
 import { api, errorMessage, type SecurityReview } from "@/lib/api"
 import { cn } from "@/lib/utils"
@@ -25,50 +23,11 @@ function when(ms: number): string {
   return new Date(ms).toLocaleString()
 }
 
-/** The AI's reviews of the audit trail, and their settings (administrators). */
+/** The AI's reviews of the audit trail, and running one now (administrators). */
 export function SecurityReviewsPage() {
   const reviews = usePoll(() => api.securityReviews(), 30_000, [])
-  const [enabled, setEnabled] = useState(false)
-  const [hours, setHours] = useState(24)
-  const [recipients, setRecipients] = useState("")
-  const [loaded, setLoaded] = useState(false)
-  const [saving, setSaving] = useState(false)
   const [running, setRunning] = useState(false)
-  const [testing, setTesting] = useState(false)
   const [open, setOpen] = useState<string | null>(null)
-
-  useEffect(() => {
-    api.config().then(
-      (config) => {
-        const value = (key: string) => config.lattice[key]
-        setEnabled(value("security.review.enabled") === true)
-        setHours(typeof value("security.review.interval_hours") === "number" ? (value("security.review.interval_hours") as number) : 24)
-        setRecipients(typeof value("security.review.recipients") === "string" ? (value("security.review.recipients") as string) : "")
-        setLoaded(true)
-      },
-      (e) => toast.error(errorMessage(e)),
-    )
-  }, [])
-
-  const save = async () => {
-    if (!(hours >= 1 && hours <= 24)) {
-      toast.error("Review every 1 to 24 hours.")
-      return
-    }
-    setSaving(true)
-    try {
-      await api.saveConfig(
-        { "security.review.enabled": enabled, "security.review.interval_hours": hours, "security.review.recipients": recipients.trim() },
-        { comment: "Security review settings" },
-      )
-      toast.success(enabled ? `Reviews every ${hours} hour${hours === 1 ? "" : "s"}.` : "Security reviews are off.")
-      await reviews.refresh()
-    } catch (e) {
-      toast.error(errorMessage(e))
-    } finally {
-      setSaving(false)
-    }
-  }
 
   const runNow = async () => {
     setRunning(true)
@@ -84,84 +43,34 @@ export function SecurityReviewsPage() {
     }
   }
 
-  const testEmail = async () => {
-    setTesting(true)
-    try {
-      const sent = await api.testEmail()
-      toast.success(`Sent a test email to ${sent.sent_to}.`)
-    } catch (e) {
-      toast.error(errorMessage(e))
-    } finally {
-      setTesting(false)
-    }
-  }
-
   const data = reviews.data
   return (
     <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
-      <p className="text-muted-foreground min-w-0 flex-1 text-sm">
+      <HowItWorks>
         The AI reads a summary of the audit trail (failed sign-ins, refused requests, users on new addresses, activity by hour, administrative changes) and
-        says what looks like an attack or misuse, with the evidence. Findings of medium severity or worse (adjustable below) are emailed and sent to the alert
+        says what looks like an attack or misuse, with the evidence. Findings of medium severity or worse are emailed and sent to the alert
         channels. It sees counts, logins and addresses,
         never your documents, and the review runs on the Oracle when the lattice has one.
-      </p>
+      </HowItWorks>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Settings</CardTitle>
-          <CardDescription>
-            {data && !data.ai && "Set up an AI provider on the Configuration page first. "}
-            {data && !data.email && data.alert_channels.length === 0 && "Neither email (email.smtp_url and email.from on the Configuration page) nor an alert channel is set up: reviews are kept here but not sent."}
-            {data && !data.email && data.alert_channels.length > 0 && "Email isn't set up (email.smtp_url and email.from on the Configuration page); flagged reviews go to the alert channels."}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <div className="flex items-center gap-2">
-            <Checkbox id="review-enabled" checked={enabled} onCheckedChange={(v) => setEnabled(v === true)} disabled={!loaded} />
-            <Label htmlFor="review-enabled">Review the audit trail on a schedule</Label>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Label htmlFor="review-hours">Every</Label>
-            <Input
-              id="review-hours"
-              type="number"
-              min={1}
-              max={24}
-              step={1}
-              className="h-8 w-20"
-              value={hours}
-              onChange={(e) => setHours(Math.round(Number(e.target.value)))}
-              disabled={!loaded}
-            />
-            <span className="text-sm">hour{hours === 1 ? "" : "s"} (1 to 24)</span>
-          </div>
-          <div className="flex flex-col gap-1">
-            <Label htmlFor="review-recipients">Email findings to</Label>
-            <Input
-              id="review-recipients"
-              className="h-8 max-w-xl text-xs"
-              placeholder="Every administrator with an email address"
-              value={recipients}
-              onChange={(e) => setRecipients(e.target.value)}
-              disabled={!loaded}
-            />
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" onClick={() => void save()} disabled={!loaded || saving}>
-              {saving && <IconLoader2 className="animate-spin" />} Save
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => void runNow()} disabled={running || data?.ai === false}>
-              {running ? <IconLoader2 className="animate-spin" /> : <IconPlayerPlay />} Review now
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => void testEmail()} disabled={testing || !data?.email}>
-              {testing ? <IconLoader2 className="animate-spin" /> : <IconMail />} Send me a test email
-            </Button>
-          </div>
-          {data?.next_due && <p className="text-muted-foreground text-xs">Next review around {when(data.next_due)}.</p>}
-        </CardContent>
-      </Card>
-
-      <AlertChannelsCard configured={data?.alert_channels ?? []} onSaved={() => void reviews.refresh()} />
+      <div className="flex flex-wrap items-center gap-3">
+        <Button size="sm" onClick={() => void runNow()} disabled={running || data?.ai === false}>
+          {running ? <IconLoader2 className="animate-spin" /> : <IconPlayerPlay />} Review now
+        </Button>
+        <p className="text-muted-foreground text-sm">
+          {data && !data.ai ? (
+            <>
+              This needs an AI provider. <SettingsLink topic="ai">Choose one</SettingsLink>
+            </>
+          ) : (
+            <>
+              {data?.next_due ? `Next one around ${when(data.next_due)}.` : "It doesn't run by itself yet."}{" "}
+              {data && !data.email && data.alert_channels.length === 0 && "Nobody is told about findings. "}
+              <SettingsLink topic="alerts">Change how often, and who is told</SettingsLink>
+            </>
+          )}
+        </p>
+      </div>
 
       {reviews.error && <p className="text-destructive text-sm">{reviews.error.message}</p>}
       {data?.reviews.length === 0 && (

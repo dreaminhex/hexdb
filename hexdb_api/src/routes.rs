@@ -94,6 +94,7 @@ pub fn app_router(
         .route("/ai/chat", get(crate::agent::chat_status).post(crate::agent::chat))
         .route("/quarantine", get(crate::quarantine::list))
         .route("/quarantine/rescan", post(crate::quarantine::rescan))
+        .route("/quarantine/test-scanner", post(crate::quarantine::test_scanner))
         .route("/quarantine/{id}", axum::routing::delete(crate::quarantine::delete))
         .route("/quarantine/{id}/release", post(crate::quarantine::release))
         .route("/approvals", get(crate::approvals::list))

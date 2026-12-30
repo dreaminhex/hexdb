@@ -153,7 +153,7 @@ pub fn page(lattice: &str, title: &str, preheader: &str, content_html: &str) -> 
 <tr><td style="padding:22px 28px 6px 28px"><img src="{LOGO}" width="148" height="40" alt="HexDB" style="display:block;border:0;width:148px;height:auto;font-family:{FONT};font-size:22px;font-weight:800;color:{BRAND}"></td></tr>
 <tr><td style="padding:6px 28px 4px 28px;font-family:{FONT}"><div style="font-size:12px;color:{MUTED}">Lattice <strong style="color:{INK}">{lattice}</strong></div><h1 style="font-size:20px;line-height:1.3;color:{INK};margin:6px 0 18px 0">{title}</h1></td></tr>
 <tr><td style="padding:0 28px 18px 28px">{content_html}</td></tr>
-<tr><td style="border-top:1px solid {LINE};padding:14px 28px;font-family:{FONT};font-size:11px;line-height:1.5;color:{MUTED}">Sent by HexDB for the lattice {lattice}. Administrators change who gets these emails in the admin UI's Configuration page.</td></tr>
+<tr><td style="border-top:1px solid {LINE};padding:14px 28px;font-family:{FONT};font-size:11px;line-height:1.5;color:{MUTED}">Sent by HexDB for the lattice {lattice}. Administrators change who gets these emails in the admin UI's Settings.</td></tr>
 </table></td></tr></table></body></html>"#,
         title = esc(title),
         preheader = esc(preheader),
