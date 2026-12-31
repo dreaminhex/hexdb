@@ -9,70 +9,70 @@
  "rows": [
   [
    "GitHub: Windows installer and zip",
-   69,
+   38,
    "-",
-   1372
+   1410
   ],
   [
    "GitHub: macOS",
-   21,
+   5,
    "-",
-   239
+   244
   ],
   [
    "GitHub: Linux (tar.gz, deb)",
-   32,
+   9,
    "-",
-   414
+   423
   ],
   [
    "Docker Hub pulls",
-   617,
+   408,
    "-",
-   13670
+   14078
   ],
   [
    "npm",
-   999,
-   2192,
-   14361
+   447,
+   2632,
+   14808
   ],
   [
    "PyPI (without mirrors)",
-   452,
-   1104,
+   187,
+   1261,
    "-"
   ],
   [
    "NuGet: HexDB.Client",
-   465,
+   98,
    "-",
-   7519
+   7617
   ],
   [
    "NuGet: HexDB.EntityFrameworkCore",
-   415,
+   91,
    "-",
-   6554
+   6645
   ],
   [
    "Open VSX",
-   6,
+   2,
    "-",
-   970
+   972
   ],
   [
    "VS Code Marketplace",
-   3,
+   1,
    "-",
-   165
+   166
   ],
   [
    "All places",
-   3079,
-   3296,
-   45264
+   1286,
+   3893,
+   46363
   ]
  ],
- "note": "Counted 2026-12-30 (UTC) by each registry. They include mirrors, scanners and CI, most of all on release days. The last row adds up the numbers shown; places with a dash aren't in it."
+ "note": "Counted 2026-12-31 (UTC) by each registry. They include mirrors, scanners and CI, most of all on release days. The last row adds up the numbers shown; places with a dash aren't in it."
 }
