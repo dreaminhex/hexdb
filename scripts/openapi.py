@@ -33,7 +33,7 @@ STRINGS = {"type": "array", "items": STRING}
 MCP_ROOT = "/integrations/mcp/connections"
 MCP_ONE = MCP_ROOT + "/{id}"
 MCP_ID = param("id", description="External MCP connection ID")
-MCP_FIELDS = {"label": STRING, "endpoint": {"type": "string", "description": "HTTPS address for Custom only"}, "roles": STRINGS, "resources": STRINGS}
+MCP_FIELDS = {"label": STRING, "endpoint": {"type": "string", "description": "HTTPS address for Custom or a provider with requires_endpoint. Omit for fixed addresses."}, "roles": STRINGS, "resources": STRINGS}
 
 TESS = param("tessellation", description="Tessellation name")
 NAME = param("name", description="Name")
@@ -91,7 +91,7 @@ ROUTES = [
         "requestBody": body({"type": "object", "additionalProperties": False, "properties": {
             "question": {"type": "string"}, "stream": {"type": "boolean", "default": False},
             "mcp_connection_id": {"type": "string", "description": "One of the caller's connections from GET /ai/chat"},
-            "preview_operation": {"type": "string", "description": "Preview one authorized preset read without a model call. Supply the approved resource identifier or Learn search terms as question. Omit history and stream."},
+            "preview_operation": {"type": "string", "description": "Preview one authorized preset read without a model call. Supply the approved resource identifier or AWS or Microsoft Learn search terms as question. Omit history and stream."},
             "history": {"type": "array", "items": {"type": "object", "properties": {"role": {"type": "string", "enum": ["user", "assistant"]}, "content": {"type": "string"}}}},
         }, "required": ["question"]}),
         "responses": {"200": {"description": "Answer with optional sources and completeness when a connection was selected", "content": {
@@ -103,7 +103,7 @@ ROUTES = [
     ("get", MCP_ROOT, "External MCP", "List configured connections", {"responses": ok()}),
     ("post", MCP_ROOT, "External MCP", "Create a disabled connection", {"requestBody": body({
         "type": "object", "additionalProperties": False, "required": ["id", "provider", "label", "auth"],
-        "properties": {**MCP_FIELDS, "id": STRING, "provider": STRING, "auth": {"enum": ["none", "bearer", "client_credentials", "oauth"]}},
+        "properties": {**MCP_FIELDS, "id": STRING, "provider": STRING, "auth": {"enum": ["none", "bearer", "basic", "client_credentials", "oauth"]}},
     })}),
     ("get", MCP_ONE, "External MCP", "Inspect one connection", {"parameters": [MCP_ID]}),
     ("patch", MCP_ONE, "External MCP", "Review, enable or disable a connection at its current revision", {"parameters": [MCP_ID], "requestBody": body({
@@ -119,7 +119,7 @@ ROUTES = [
     ("get", MCP_ONE + "/credential", "External MCP", "Credential metadata visible to this caller", {"parameters": [MCP_ID]}),
     ("put", MCP_ONE + "/credential", "External MCP", "Store or rotate a credential", {"parameters": [MCP_ID], "requestBody": body({
         "type": "object", "additionalProperties": False, "required": ["kind"], "properties": {
-            "kind": {"enum": ["bearer", "client_credentials", "oauth"]}, "shared": {"type": "boolean", "default": False},
+            "kind": {"enum": ["bearer", "basic", "client_credentials", "oauth"]}, "shared": {"type": "boolean", "default": False},
             **{key: {"type": "string", "writeOnly": True} for key in ("token", "client_id", "client_secret")},
         },
     })}),
@@ -151,6 +151,12 @@ ROUTES = [
     ("get", "/quarantine", "Files", "Uploads the malware scan flagged, with what matched (administrators)", {"responses": ok("{\"files\": [{\"id\", \"tessellation\", \"path\", \"name\", \"size\", \"scan\", \"uploaded_by\", \"uploaded_at\"}]}")}),
     ("post", "/quarantine/{id}/release", "Files", "Store a quarantined file in its tessellation as a normal file: a false positive (administrators; audited)", {"parameters": [param("id")], "responses": ok("{\"document\", \"created\"}")}),
     ("post", "/quarantine/rescan", "Files", "Scan every stored file again now (administrators; audited)", {"responses": ok("{\"rescan\": \"started\"}", status="202")}),
+    ("post", "/quarantine/test-scanner", "Files", "Whether a ClamAV answers at an address, before saving it as files.clamav_address (administrators)", {
+        "operationId": "post_quarantine_test_scanner",
+        "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": False, "properties": {
+            "address": {"type": "string", "description": "host or host:port (3310 unless given); empty: the ClamAV in use"},
+        }}}}}, "responses": ok('{"ok": true, "version"} or {"ok": false, "error"}'),
+    }),
     ("delete", "/quarantine/{id}", "Files", "Delete a quarantined file for good (administrators; audited)", {"parameters": [param("id")], "responses": no_content()}),
     ("get", "/approvals", "Files", "File approval submissions you take part in, newest first (all of them for administrators)", {"parameters": [param("status", "query", "pending, approved, declined, withdrawn or rolled_back"), param("tessellation", "query"), param("waiting", "query", "true: only those waiting for your decision", {"type": "boolean"})], "responses": ok("{\"submissions\": [...]}")}),
     ("get", "/approvals/rules", "Files", "The approval rules, and whether outbound email is set up (administrators)", {"responses": ok("{\"rules\": {\"default\": {\"reviewers\", \"required\"}, \"tessellations\": {}}, \"email\"}")}),
@@ -318,7 +324,7 @@ def build():
         "openapi": "3.1.0",
         "info": {
             "title": "HexDB REST API",
-            "version": "3.3.6",
+            "version": "3.3.7",
             "description": "HexDB's REST API. Authenticate with `Authorization: Bearer <API key or session token>` or the `hexdb_session` cookie (admin UI). Errors are `{\"error\": {\"code\", \"message\"}}`. See MANUAL.md for filters, aggregations, permissions and everything else.",
         },
         "servers": [{"url": "http://127.0.0.1:7700"}],

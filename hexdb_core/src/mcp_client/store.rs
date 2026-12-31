@@ -23,7 +23,7 @@
 mod delegation;
 
 use super::read::{check_approvals, check_resources, Approval, USAGE_TESSELLATION};
-use super::{token, Failure, Limits, Target};
+use super::{cloud, token, Failure, Limits, Target};
 use crate::auth::{Action, Principal};
 use crate::document::{infer_fields_from_json, Document};
 use crate::engine::{EngineError, HexDBEngine};
@@ -61,6 +61,8 @@ pub enum AuthKind {
     None,
     /// A token, sent as it is.
     Bearer,
+    /// An API key and secret sent over HTTPS using HTTP Basic authentication.
+    Basic,
     /// A service account's ID and secret, exchanged for short-lived tokens.
     ClientCredentials,
     /// Per-user delegated authorization via a registered OAuth client.
@@ -72,14 +74,30 @@ pub enum AuthKind {
 pub struct Provider {
     pub id: &'static str,
     pub name: &'static str,
+    /// Empty for a tenant endpoint restricted to this provider's domains and paths.
     pub endpoint: &'static str,
     pub auth: &'static [AuthKind],
     /// Where a service account's ID and secret go.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_url: Option<&'static str>,
     pub docs: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
     pub demo: &'static str,
     pub scopes: &'static [&'static str],
+}
+
+impl Provider {
+    pub fn tenant_domains(&self) -> &'static [&'static str] {
+        cloud::tenant_domains(self.id)
+    }
+
+    fn accepts(&self, endpoint: &str) -> bool {
+        if self.endpoint.is_empty() {
+            cloud::tenant_endpoint(self.id, endpoint)
+        } else {
+            self.endpoint == endpoint
+        }
+    }
 }
 
 /// Versioned preset policy. Public catalog metadata never contains grants.
@@ -165,6 +183,86 @@ pub const PROVIDERS: &[Provider] = &[
         demo: "linear-issue",
         scopes: &["read"],
     },
+    Provider {
+        id: "aws",
+        name: "AWS",
+        endpoint: "https://knowledge-mcp.global.api.aws/",
+        auth: &[AuthKind::None],
+        token_url: None,
+        docs: "https://awslabs.github.io/mcp/servers/aws-knowledge-mcp-server",
+        demo: "",
+        scopes: &[],
+    },
+    Provider {
+        id: "azure-cosmos-db",
+        name: "Azure Cosmos DB",
+        endpoint: "",
+        auth: &[AuthKind::Bearer],
+        token_url: None,
+        docs: "https://learn.microsoft.com/azure/cosmos-db/gen-ai/hosted-mcp-server-setup",
+        demo: "",
+        scopes: &[],
+    },
+    Provider {
+        id: "google-bigquery",
+        name: "Google BigQuery",
+        endpoint: "https://bigquery.googleapis.com/mcp",
+        auth: &[AuthKind::Bearer],
+        token_url: None,
+        docs: "https://docs.cloud.google.com/bigquery/docs/use-bigquery-mcp",
+        demo: "",
+        scopes: &[],
+    },
+    Provider {
+        id: "snowflake",
+        name: "Snowflake",
+        endpoint: "",
+        auth: &[AuthKind::Bearer],
+        token_url: None,
+        docs: "https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp",
+        demo: "",
+        scopes: &[],
+    },
+    Provider {
+        id: "databricks",
+        name: "Databricks",
+        endpoint: "",
+        auth: &[AuthKind::Bearer],
+        token_url: None,
+        docs: "https://docs.databricks.com/aws/en/agents/mcp-tools/built-in-mcp-services",
+        demo: "",
+        scopes: &[],
+    },
+    Provider {
+        id: "mongodb-atlas",
+        name: "MongoDB Atlas",
+        endpoint: "https://mcp.mongodb.com/",
+        auth: &[AuthKind::ClientCredentials],
+        token_url: Some("https://cloud.mongodb.com/api/oauth/token"),
+        docs: "https://www.mongodb.com/docs/mcp-server/get-started/",
+        demo: "",
+        scopes: &[],
+    },
+    Provider {
+        id: "neon",
+        name: "Neon",
+        endpoint: "https://mcp.neon.tech/mcp",
+        auth: &[AuthKind::Bearer],
+        token_url: None,
+        docs: "https://neon.com/docs/ai/neon-mcp-server",
+        demo: "",
+        scopes: &[],
+    },
+    Provider {
+        id: "confluent-cloud",
+        name: "Confluent Cloud",
+        endpoint: "https://api.confluent.cloud/mcp/v1",
+        auth: &[AuthKind::Basic],
+        token_url: None,
+        docs: "https://docs.confluent.io/cloud/current/ai/ai-tools/managed-mcp-server.html",
+        demo: "",
+        scopes: &[],
+    },
 ];
 
 fn provider(id: &str) -> Option<&'static Provider> {
@@ -220,7 +318,7 @@ pub struct NewMcpConnection {
     pub id: String,
     pub provider: String,
     pub label: String,
-    /// For `custom` only; a catalog provider's address is fixed.
+    /// Required for Custom and tenant-specific presets. Omit for fixed providers.
     #[serde(default)]
     pub endpoint: Option<String>,
     pub auth: AuthKind,
@@ -477,12 +575,13 @@ fn secret_parts(new: NewMcpCredential) -> Result<SecretParts> {
         AuthKind::None => false,
         AuthKind::Oauth => token.is_none() && ok(&client_id) && (client_secret.is_none() || ok(&client_secret)),
         AuthKind::Bearer => ok(&token) && client_id.is_none() && client_secret.is_none(),
+        AuthKind::Basic => token.is_none() && ok(&client_id) && ok(&client_secret) && !client_id.as_ref().unwrap().contains(':'),
         AuthKind::ClientCredentials => token.is_none() && ok(&client_id) && ok(&client_secret),
     };
     if !fits {
         // Says nothing about which part, or what was in it.
         bail!(invalid(
-            "A bearer credential needs 'token'; a client_credentials one needs 'client_id' and 'client_secret'. Each is one word of printable characters."
+            "Bearer needs 'token'. Basic and client credentials need 'client_id' and 'client_secret'. Use one printable word per field."
         ));
     }
     Ok(SecretParts {
@@ -602,6 +701,13 @@ impl HexDBEngine {
         self.complete_resources(&new.provider, &mut new.resources).await?;
         check_resources(&new.provider, &new.resources)?;
         let (endpoint, kinds) = match (provider(&new.provider), new.endpoint) {
+            (Some(preset), endpoint) if preset.endpoint.is_empty() => {
+                let endpoint = endpoint.as_deref().unwrap_or_default().trim();
+                if !preset.accepts(endpoint) {
+                    bail!(invalid("Supply this provider's HTTPS MCP endpoint, including its tenant and tool path."));
+                }
+                (endpoint.to_owned(), preset.auth)
+            }
             (Some(provider), None) => (provider.endpoint.to_string(), provider.auth),
             (Some(_), Some(_)) => bail!(invalid("A catalog provider's address is fixed. Use the provider 'custom' for another server.")),
             (None, Some(endpoint)) if new.provider == CUSTOM => (
@@ -724,10 +830,11 @@ impl HexDBEngine {
         }
         let mut deletes = Vec::new();
         if let Some(endpoint) = change.endpoint {
-            if connection.provider != CUSTOM {
-                bail!(invalid("A catalog provider's address is fixed. Use the provider 'custom' for another server."));
-            }
-            let endpoint = check_endpoint(&endpoint, self.config.integrations.private_networks)?;
+            let endpoint = match provider(&connection.provider) {
+                Some(p) if p.endpoint.is_empty() && p.accepts(endpoint.trim()) => endpoint.trim().to_string(),
+                None if connection.provider == CUSTOM => check_endpoint(&endpoint, self.config.integrations.private_networks)?,
+                _ => bail!(invalid("This provider does not allow that MCP endpoint.")),
+            };
             if endpoint != connection.endpoint {
                 self.mcp_sign_ins.forget(id, None);
                 connection.endpoint = endpoint;
@@ -958,7 +1065,7 @@ impl HexDBEngine {
     fn mcp_addresses(&self, connection: &McpConnection) -> Result<(Url, Option<Url>)> {
         let parse = |url: &str| Url::parse(url).map_err(|_| invalid("The MCP server's address is unusable."));
         let known = provider(&connection.provider);
-        if known.is_some_and(|preset| preset.endpoint != connection.endpoint || !preset.auth.contains(&connection.auth)) {
+        if known.is_some_and(|preset| !preset.accepts(&connection.endpoint) || !preset.auth.contains(&connection.auth)) {
             bail!(invalid(
                 "The stored endpoint or authentication no longer matches this provider. Reconnect the server."
             ));
@@ -997,7 +1104,7 @@ impl HexDBEngine {
         let mut grant = match self.stored_mcp_grant(id, user).await? {
             Some(own) => own,
             None => match self.stored_mcp_grant(id, SHARED).await? {
-                Some(shared) if shared.kind == AuthKind::Bearer => shared,
+                Some(shared) if matches!(shared.kind, AuthKind::Bearer | AuthKind::Basic) => shared,
                 _ => return Ok(()),
             },
         };
@@ -1052,6 +1159,9 @@ impl HexDBEngine {
         };
         target.credential = match (grant.kind, parts, token_url) {
             (AuthKind::Bearer, SecretParts { token: Some(token), .. }, _) => Some(Secret::from_env(&token)),
+            (AuthKind::Basic, SecretParts { client_id: Some(key), client_secret: Some(secret), .. }, _) => {
+                Some(Secret::from_env(&STANDARD.encode(format!("{key}:{secret}"))))
+            }
             (
                 AuthKind::ClientCredentials,
                 SecretParts {
@@ -1071,7 +1181,7 @@ impl HexDBEngine {
                 }
                 match slot.as_ref() {
                     Some(held) if held.sealed == grant.sealed && Instant::now() < held.until => Some(held.token.clone()),
-                    _ => match token::client_credentials(&url, &Secret::from_env(&id), &Secret::from_env(&secret), private_networks, limits).await {
+                    _ => match token::client_credentials(&connection.provider, &url, &Secret::from_env(&id), &Secret::from_env(&secret), private_networks, limits).await {
                         Ok((token, lifetime)) => {
                             let until = Instant::now() + lifetime.saturating_sub(EXPIRY_MARGIN);
                             *slot = Some(AccessToken {

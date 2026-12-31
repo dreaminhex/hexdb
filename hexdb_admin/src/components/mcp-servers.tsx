@@ -29,12 +29,13 @@ const SWITCH = "integrations.mcp.enabled"
 const AUTH_LABELS: Record<McpAuth, string> = {
   none: "No sign-in",
   bearer: "Access token",
+  basic: "API key and secret",
   client_credentials: "Client ID and secret",
   oauth: "Each person signs in with their own account",
 }
 
 /** What each provider is for, and what to paste. Providers not listed here need nothing. */
-const SETUP: Record<string, { about: string; token?: string; tokenHelp?: string; items?: string; example?: string; help?: string }> = {
+const SETUP: Record<string, { about: string; token?: string; tokenHelp?: string; items?: string; example?: string; help?: string; endpoint?: string }> = {
   "microsoft-learn": { about: "Microsoft's public documentation" },
   github: {
     about: "The latest release",
@@ -50,11 +51,45 @@ const SETUP: Record<string, { about: string; token?: string; tokenHelp?: string;
   sentry: { about: "Issues", items: "Issues Tess may read", example: "your-org/your-project/WEB-12", help: "Organization, project and issue, one per line, all in one project." },
   supabase: { about: "Table and column names", items: "Development project Tess may read", example: "https://supabase.com/dashboard/project/abcdefghijklmnopqrst", help: "Paste the project's link. Only table and column names are read, never rows." },
   linear: { about: "Issues", items: "Issues Tess may read", example: "https://linear.app/your-team/issue/ENG-12", help: "Paste their links, one per line." },
+  aws: { about: "Public AWS documentation" },
+  "azure-cosmos-db": {
+    about: "Container names", token: "Microsoft Entra access token",
+    tokenHelp: "Use a token for the hosted MCP server. Replace it when it expires.",
+    endpoint: "https://account.region.dbinference.azure.com/mcp/cosmosdb",
+    items: "Databases", example: "inventory", help: "Enter one database name per line. Grant permission to list collections.",
+  },
+  "google-bigquery": {
+    about: "Table columns", token: "Google Cloud access token",
+    tokenHelp: "Use an account that can read metadata for these tables. Replace the token when it expires.",
+    items: "Tables", example: "demo-project.sales.orders", help: "Enter project.dataset.table, one per line.",
+  },
+  snowflake: {
+    about: "Table columns", token: "Programmatic access token",
+    endpoint: "https://org-account.snowflakecomputing.com/api/v2/databases/ANALYTICS/schemas/PUBLIC/mcp-servers/HEXDB",
+    items: "Tables", example: "ANALYTICS.PUBLIC.ORDERS", help: "Enter database.schema.table, one per line. The server must expose the read-only hexdb_table_schema function described in the manual.",
+  },
+  databricks: {
+    about: "Unity Catalog columns", token: "Workspace access token",
+    endpoint: "https://workspace.cloud.databricks.com/api/2.0/mcp/functions/main/hexdb/table_schema",
+    items: "Tables", example: "main.sales.orders", help: "Enter catalog.schema.table, one per line. Install the read-only main.hexdb.table_schema function described in the manual first.",
+  },
+  "mongodb-atlas": {
+    about: "Cluster status and version", items: "Clusters", example: "0123456789abcdef01234567/Cluster0",
+    help: "Use the client ID and secret of a read-only MCP configuration. Enter project ID/cluster name, one per line.",
+  },
+  neon: {
+    about: "Project name, region and version", token: "Neon API key",
+    items: "Project ID", example: "quiet-river-12345678", help: "Use one project per connection.",
+  },
+  "confluent-cloud": {
+    about: "Kafka cluster status and region", items: "Kafka clusters", example: "env-abc12/lkc-xyz34",
+    help: "Use a Cloud API key. Enter environment ID/cluster ID, one per line.",
+  },
   custom: { about: "Any server, by its address" },
 }
 const nothing = { about: "" }
 
-const secretName = (provider: string, auth: McpAuth) => (auth === "oauth" ? "OAuth application" : auth === "client_credentials" ? "client ID and secret" : (SETUP[provider]?.token ?? "access token").toLowerCase())
+const secretName = (provider: string, auth: McpAuth) => (auth === "oauth" ? "OAuth application" : auth === "basic" ? "API key and secret" : auth === "client_credentials" ? "client ID and secret" : (SETUP[provider]?.token ?? "access token").toLowerCase())
 
 const lines = (text: string) =>
   text
@@ -203,7 +238,7 @@ function scopeOf(provider: McpProvider, items: string, site: string, before: str
   if (!SETUP[provider.id]?.items) return { resources: provider.only_resources ?? [], missing: null }
   const read = readItems(provider.id, items)
   if (read.problems.length) return { resources: [], missing: read.problems[0] }
-  if (!read.resources.length) return { resources: [], missing: "Add at least one board, space, issue or page." }
+  if (!read.resources.length) return { resources: [], missing: "Add at least one resource for Tess to read." }
   if (provider.id !== "atlassian") return { resources: read.resources, missing: null }
   const host = site.trim() ? atlassianSite(site) : read.site
   if (!host) return { resources: [], missing: "Give your Atlassian site, such as yourcompany.atlassian.net." }
@@ -282,6 +317,7 @@ function ConnectForm({
 }) {
   const setup = SETUP[provider.id] ?? nothing
   const custom = provider.id === CUSTOM.id
+  const needsEndpoint = custom || provider.requires_endpoint
   const [auth, setAuth] = useState<McpAuth>(provider.auth[0])
   const [label, setLabel] = useState(custom ? "" : provider.name)
   const [endpoint, setEndpoint] = useState("")
@@ -296,13 +332,14 @@ function ConnectForm({
   const [signingIn, setSigningIn] = useState(false)
   const [doing, setDoing] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const account = auth === "client_credentials" || auth === "oauth"
+  const account = auth === "client_credentials" || auth === "oauth" || auth === "basic"
 
   const missing = () => {
     if (!label.trim()) return "Give it a name."
-    if (custom && !endpoint.trim()) return "Give the server's address."
+    if (needsEndpoint && !endpoint.trim()) return "Give the server's MCP address."
     if (auth === "bearer" && !token) return `Paste the ${secretName(provider.id, auth)}.`
     if (auth === "bearer" && provider.id === "github" && !/^(github_pat_|gh[a-z]_|[0-9a-f]{40}$)/.test(token)) return "That isn't a GitHub token. They start with github_pat_ or ghp_."
+    if (auth === "basic" && (!clientId || !clientSecret)) return "Paste the Cloud API key and secret."
     if (account && !clientId) return "Paste the client ID."
     if (auth === "client_credentials" && !clientSecret) return "Paste the client secret."
     return scopeOf(provider, items, site).missing
@@ -335,13 +372,13 @@ function ConnectForm({
     setError(problem)
     if (problem) return
     const { resources } = scopeOf(provider, items, site)
-    const scope = resources.length ? { resources } : {}
+    const scope = { ...(resources.length ? { resources } : {}), ...(needsEndpoint ? { endpoint: endpoint.trim() } : {}) }
     setDoing("Connecting")
     try {
       if (!on) await api.saveConfig({ [SWITCH]: true }, { comment: "Connected an MCP server" })
       const server = made
-        ? await api.updateMcpConnection(made.id, { revision: made.revision, label: label.trim(), roles, ...scope, ...(custom ? { endpoint: endpoint.trim() } : {}) })
-        : await api.createMcpConnection({ id: freeId(provider.id, label, taken), provider: provider.id, label: label.trim(), auth, roles, ...scope, ...(custom ? { endpoint: endpoint.trim() } : {}) })
+        ? await api.updateMcpConnection(made.id, { revision: made.revision, label: label.trim(), roles, ...scope })
+        : await api.createMcpConnection({ id: freeId(provider.id, label, taken), provider: provider.id, label: label.trim(), auth, roles, ...scope })
       setMade(server)
       if (auth !== "none")
         await api.putMcpCredential(server.id, { kind: auth, shared: true, ...(account ? { client_id: clientId, ...(clientSecret ? { client_secret: clientSecret } : {}) } : { token }) })
@@ -395,23 +432,23 @@ function ConnectForm({
             ? `Tess will be able to read the latest release of ${provider.only_resources.join(", ")}.`
             : auth === "none" && !custom
               ? "Nothing to fill in: it's public."
-              : "What you paste here is encrypted when saved, and never shown again."}
+              : "Credentials are encrypted and never shown again. Only allow resources these roles may see."}
         </DialogDescription>
       </DialogHeader>
       {custom && (
-        <>
-          <div className="grid gap-1.5">
-            <Label htmlFor="m-label">Name</Label>
-            <Input id="m-label" value={label} onChange={(e) => setLabel(e.target.value)} />
-          </div>
-          <div className="grid gap-1.5">
-            <Label htmlFor="m-endpoint">Address</Label>
-            <Input id="m-endpoint" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
-            <p className="text-muted-foreground text-xs">For example: https://mcp.example.com/mcp</p>
-          </div>
-        </>
+        <div className="grid gap-1.5">
+          <Label htmlFor="m-label">Name</Label>
+          <Input id="m-label" value={label} onChange={(e) => setLabel(e.target.value)} />
+        </div>
       )}
-      {!custom && <Endpoint url={provider.endpoint} />}
+      {needsEndpoint ? (
+        <div className="grid gap-1.5">
+          <Label htmlFor="m-endpoint">MCP endpoint</Label>
+          <Input id="m-endpoint" type="url" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
+          <p className="text-muted-foreground text-xs break-all">Enter your own server address. Example · {setup.endpoint ?? "https://mcp.example.com/mcp"}</p>
+        </div>
+      ) : <Endpoint url={provider.endpoint} />}
+      {provider.docs && <a href={provider.docs} target="_blank" rel="noreferrer" className="text-xs underline">{provider.name} setup guide</a>}
       {provider.id === "atlassian" && <SiteField value={site} onChange={setSite} />}
       {provider.auth.length > 1 && (custom || auth !== provider.auth[0]) && <AuthField provider={provider} value={auth} disabled={!!made} onChange={setAuth} />}
       {auth === "bearer" && (
@@ -421,7 +458,7 @@ function ConnectForm({
           {setup.tokenHelp && <p className="text-muted-foreground text-xs">{setup.tokenHelp}</p>}
         </div>
       )}
-      {account && <AccountFields app={auth === "oauth"} id={clientId} secret={clientSecret} onId={setClientId} onSecret={setClientSecret} />}
+      {account && <AccountFields app={auth === "oauth"} basic={auth === "basic"} id={clientId} secret={clientSecret} onId={setClientId} onSecret={setClientSecret} />}
       <ItemsField
         provider={provider.id}
         value={items}
@@ -484,7 +521,7 @@ function AuthField({ provider, value, disabled, onChange }: { provider: McpProvi
 }
 
 /** A client ID and secret; for an application people sign in through, also the address to register. */
-function AccountFields({ app, id, secret, onId, onSecret }: { app: boolean; id: string; secret: string; onId: (id: string) => void; onSecret: (secret: string) => void }) {
+function AccountFields({ app, basic, id, secret, onId, onSecret }: { app: boolean; basic: boolean; id: string; secret: string; onId: (id: string) => void; onSecret: (secret: string) => void }) {
   return (
     <>
       {app && (
@@ -497,11 +534,11 @@ function AccountFields({ app, id, secret, onId, onSecret }: { app: boolean; id: 
         </div>
       )}
       <div className="grid gap-1.5">
-        <Label htmlFor="k-id">Client ID</Label>
+        <Label htmlFor="k-id">{basic ? "Cloud API key" : "Client ID"}</Label>
         <Input id="k-id" autoComplete="off" value={id} onChange={(e) => onId(e.target.value.trim())} />
       </div>
       <div className="grid gap-1.5">
-        <Label htmlFor="k-secret">{app ? "Client secret (if the provider gave you one)" : "Client secret"}</Label>
+        <Label htmlFor="k-secret">{app ? "Client secret (if the provider gave you one)" : basic ? "API secret" : "Client secret"}</Label>
         <Input id="k-secret" type="password" autoComplete="off" value={secret} onChange={(e) => onSecret(e.target.value.trim())} />
       </div>
     </>
@@ -522,8 +559,8 @@ function EditDialog({ server, provider, onClose, onSaved, onReview }: { server: 
   const [perDay, setPerDay] = useState(server.calls_per_day === undefined ? "" : String(server.calls_per_day))
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const custom = server.provider === CUSTOM.id
-  const moved = custom && endpoint !== server.endpoint
+  const editableEndpoint = server.provider === CUSTOM.id || provider.requires_endpoint
+  const moved = editableEndpoint && endpoint.trim() !== server.endpoint
 
   const save = async () => {
     const { resources, missing } = scopeOf(provider, items, site, before)
@@ -562,14 +599,14 @@ function EditDialog({ server, provider, onClose, onSaved, onReview }: { server: 
             <Label htmlFor="m-label">Name</Label>
             <Input id="m-label" value={label} onChange={(e) => setLabel(e.target.value)} />
           </div>
-          {custom && (
+          {editableEndpoint && (
             <div className="grid gap-1.5">
               <Label htmlFor="m-endpoint">Address</Label>
               <Input id="m-endpoint" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
-              {moved && <p className="text-destructive text-xs">Changing the address turns the server off and deletes its stored credentials.</p>}
+              {moved && <p className="text-destructive text-xs">Changing the address disables this connection and removes its credentials and approved reads.</p>}
             </div>
           )}
-          {!custom && <details className="text-muted-foreground text-xs"><summary className="mb-2 cursor-pointer">MCP endpoint · set automatically</summary><span className="font-mono break-all">{server.endpoint}</span></details>}
+          {!editableEndpoint && <details className="text-muted-foreground text-xs"><summary className="mb-2 cursor-pointer">MCP endpoint · set automatically</summary><span className="font-mono break-all">{server.endpoint}</span></details>}
           {server.provider === "atlassian" && <SiteField value={site} onChange={setSite} />}
           <ItemsField provider={server.provider} value={items} onChange={setItems} />
           <WhoMayUse roles={roles} onChange={setRoles} />
@@ -589,7 +626,7 @@ function EditDialog({ server, provider, onClose, onSaved, onReview }: { server: 
           <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button disabled={busy || !label.trim() || (custom && !endpoint)} onClick={() => void save()}>
+          <Button disabled={busy || !label.trim() || (editableEndpoint && !endpoint.trim())} onClick={() => void save()}>
             {server.provider === "atlassian" ? "Save and review reads" : "Save"}
           </Button>
         </DialogFooter>
@@ -610,7 +647,7 @@ function CredentialDialog({ server, onClose }: { server: McpConnection; onClose:
   const personal = (stored.data ?? []).filter((c) => !c.shared).length
   // With OAuth, what's stored here is the registered application; each user then signs in through it.
   const app = server.auth === "oauth"
-  const account = app || server.auth === "client_credentials"
+  const account = app || server.auth === "client_credentials" || server.auth === "basic"
 
   const save = async () => {
     setBusy(true)
@@ -666,7 +703,7 @@ function CredentialDialog({ server, onClose }: { server: McpConnection; onClose:
             </p>
           )}
           {account ? (
-            <AccountFields app={app} id={clientId} secret={clientSecret} onId={setClientId} onSecret={setClientSecret} />
+            <AccountFields app={app} basic={server.auth === "basic"} id={clientId} secret={clientSecret} onId={setClientId} onSecret={setClientSecret} />
           ) : (
             <div className="grid gap-1.5">
               <Label htmlFor="k-token">{SETUP[server.provider]?.token ?? "Access token"}</Label>
@@ -802,7 +839,8 @@ function OperationsDialog({ server, onClose, onSaved }: { server: McpConnection;
                       <span className="font-medium">{o.title}</span>
                       {o.state !== "new" && <Badge variant={o.state === "approved" ? "default" : "destructive"}>{STATES[o.state].label}</Badge>}
                     </span>
-                    {custom && <span className="text-muted-foreground font-mono text-xs">{o.tool}</span>}
+                    <span className="text-muted-foreground font-mono text-xs break-all">{o.tool}</span>
+                    {(o.id === "snowflake.table" || o.id === "databricks.table") && <span className="text-xs">Review the deployed function and its permissions before allowing this read.</span>}
                     {STATES[o.state].note && <span className="text-xs">{STATES[o.state].note}</span>}
                     {o.says_read_only === false && <span className="text-xs">The server doesn't describe this tool as read-only. Check what the credential allows.</span>}
                   </span>
@@ -901,7 +939,7 @@ export function McpServersCard({ canAct, isAdmin }: { canAct: boolean; isAdmin: 
         )}
         {servers.data?.length === 0 && <div className="bg-muted/30 grid justify-items-center gap-3 rounded-xl border border-dashed px-6 py-10 text-center">
           <IconPlugConnected className="text-muted-foreground size-7" />
-          <p className="font-medium">Bring Jira, Confluence or GitHub into Ask Tess</p>
+          <p className="font-medium">Connect Ask Tess to an external source</p>
           <p className="text-muted-foreground max-w-md text-sm">Add a source, sign in and review its reads. Until then Tess can only answer from this lattice.</p>
         </div>}
         {(servers.data ?? []).map((s) => {

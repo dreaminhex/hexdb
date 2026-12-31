@@ -92,7 +92,7 @@ export const AREAS: Area[] = [
     id: "connections",
     title: "Connections",
     pages: [
-      { route: "/integrations", title: "Integrations", blurb: "Connect Slack, HubSpot, GitHub, Jira and other services.", requires: "integrations", words: "mcp slack hubspot github jira confluence atlassian import connect service" },
+      { route: "/integrations", title: "Integrations", blurb: "Connect Slack, HubSpot and external sources for Tess.", requires: "integrations", words: "mcp slack hubspot github jira confluence atlassian learn stripe notion sentry supabase linear aws azure cosmos db google bigquery snowflake databricks mongodb atlas neon confluent cloud kafka import connect service" },
       { route: "/plugins", title: "Plugins", blurb: "Add-ons running on this server.", requires: "plugins", words: "plugin extension add-on kafka postgres" },
     ],
   },

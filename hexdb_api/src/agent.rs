@@ -567,7 +567,7 @@ async fn preview(engine: &HexDBEngine, principal: &Principal, client: &str, inpu
     let (tool, _) = set.tools.iter().find(|(_, id)| id == operation).ok_or_else(invalid)?;
     let field = tool.input_schema["required"][0].as_str().ok_or_else(invalid)?;
     let resource = input.question.trim();
-    let search = operation == "learn.search";
+    let search = matches!(operation, "learn.search" | "aws.search");
     if !search
         && !tool.input_schema["properties"][field]["enum"]
             .as_array()
@@ -1301,7 +1301,10 @@ fn chat_error(e: anyhow::Error) -> ApiError {
 /// `GET /ai/chat`: whether the chat is on for the caller, and what's left today.
 pub async fn chat_status(axum::extract::State(engine): Engine, Auth(principal): Auth, crate::client::ClientIp(client): crate::client::ClientIp) -> ApiResult {
     let client = hexdb_core::auth::client_bucket(&client);
-    let enabled = engine.config_value("ai.chat.enabled") == json!(true) && principal.has(Action::Chat) && engine.ai_summary()["configured"] == json!(true);
+    // Preview accepts the same approved reads without a configured model.
+    // Keep the chat switch and chat permission in force for both paths.
+    let may_preview = engine.config_value("ai.chat.enabled") == json!(true) && principal.has(Action::Chat);
+    let enabled = may_preview && engine.ai_summary()["configured"] == json!(true);
     let limits = limits(&engine);
     let (user_left, client_left) = tokens_left(&principal.login, &client, &limits).unwrap_or((Some(0), Some(0)));
     let mut map = Map::new();
@@ -1310,11 +1313,12 @@ pub async fn chat_status(axum::extract::State(engine): Engine, Auth(principal): 
     map.insert("limits".into(), limits.public_limits());
     map.insert("left".into(), json!({ "user_today": user_left, "client_today": client_left }));
     // Shown only while there's something to choose, so a lattice without connections answers as before.
-    let connections = if enabled { engine.mcp_choices(&principal).await? } else { Vec::new() };
+    let connections = if may_preview { engine.mcp_choices(&principal).await? } else { Vec::new() };
     if !connections.is_empty() {
         map.insert("mcp_connections".into(), json!(connections));
-        // What's read goes to this provider too; the page says so.
-        map.insert("ai_provider".into(), engine.config_value("ai.provider"));
+        if enabled {
+            map.insert("ai_provider".into(), engine.config_value("ai.provider"));
+        }
     }
     Ok(Json(Value::Object(map)).into_response())
 }

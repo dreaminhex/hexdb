@@ -1657,13 +1657,14 @@ export interface ConnectionTest {
   recovery: string | null
 }
 
-export type McpAuth = "none" | "bearer" | "client_credentials" | "oauth"
+export type McpAuth = "none" | "bearer" | "basic" | "client_credentials" | "oauth"
 
 /** An external MCP server HexDB knows. */
 export interface McpProvider {
   id: string
   name: string
   endpoint: string
+  requires_endpoint?: boolean
   auth: McpAuth[]
   docs: string
   /** All its connections may read, when there is no choice (GitHub: one repository). */

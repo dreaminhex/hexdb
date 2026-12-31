@@ -7,7 +7,7 @@
 class Hexdb < Formula
   desc "Document database with REST, GraphQL, SQL, replication and an admin UI"
   homepage "https://hexdb.app"
-  version "3.3.6"
+  version "3.3.7"
   license "Apache-2.0"
 
   on_macos do

@@ -2,6 +2,22 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { accessText, atlassianResources, atlassianSite, itemLink, itemName, readItems } from "../src/lib/mcp-links.ts"
 
+test("cloud scopes accept only the intended resource format and round trip on edit", () => {
+  for (const [provider, id, invalid] of [
+    ["azure-cosmos-db", "inventory.v1", "account/inventory"],
+    ["google-bigquery", "demo-project.sales.orders", "sales.orders"],
+    ["snowflake", "ANALYTICS.PUBLIC.ORDERS", "ANALYTICS.PUBLIC.*"],
+    ["databricks", "main.sales.orders", "main.sales.orders;"],
+    ["mongodb-atlas", "0123456789abcdef01234567/Cluster0", "Cluster0"],
+    ["neon", "quiet-river-12345678", "project?readonly=false"],
+    ["confluent-cloud", "env-abc12/lkc-xyz34", "env-abc12/other"],
+  ]) {
+    assert.deepEqual(readItems(provider, itemLink(id, "")), {resources:[id], problems:[], site:null})
+    assert.equal(readItems(provider, invalid).problems.length, 1)
+  }
+  assert.equal(readItems("neon", "project-a,project-b").problems.length, 1)
+})
+
 test("an Atlassian site is understood however it's written", () => {
   for (const given of ["example.atlassian.net", "example.atlassian.com", "https://Example.atlassian.net/jira/your-work", "example", " example.atlassian.net/ "]) {
     assert.equal(atlassianSite(given), "example.atlassian.net", given)

@@ -443,7 +443,7 @@ export function AskPage() {
               {blocked ? (matches.length > 1 ? "More than one source matches. Choose one above for this question." : "This source needs a connection. Sign in or choose another source.") :
               chosen ? <>
                 <p className="text-foreground truncate font-medium" title={scopeSummary(chosen)}>{chosen.label} · {context ? `Confluence page ${context.id}` : scopeSummary(chosen)}</p>
-                <p>{chosen.provider === "atlassian" || chosen.provider === "github" ? "Only approved identifiers go to the source." : "Search terms may go to this source."} Results may go to {status?.ai_provider ? AI_NAMES[status.ai_provider] ?? status.ai_provider : "the lattice’s AI provider"}.</p>
+                <p>{chosen.provider === "microsoft-learn" || chosen.provider === "aws" ? "Search terms may go to this source." : "Only approved identifiers go to the source."} Results may go to {status?.ai_provider ? AI_NAMES[status.ai_provider] ?? status.ai_provider : "the lattice’s AI provider"}.</p>
               </> : connection === LOCAL ? "External reads are off." : "Auto selects a matching source as you type. Choose Lattice only to keep external reads off."}
             </div>
             {connections.filter((c) => c.state !== "ready" && c.auth === "oauth").map((c) => (

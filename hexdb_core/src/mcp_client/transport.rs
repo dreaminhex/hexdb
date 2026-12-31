@@ -145,7 +145,7 @@ pub struct Target {
     pub endpoint: Url,
     /// Hosts the endpoint may be on.
     pub hosts: Vec<String>,
-    /// Sent as a bearer token.
+    /// Bearer token, or encoded API key pair for HTTP Basic.
     pub credential: Option<Secret>,
     /// Allow private addresses and plain http (`integrations.private_networks`: a relay, or a test).
     pub private_networks: bool,
@@ -188,13 +188,27 @@ pub struct Connection {
 impl Connection {
     /// Reach the server and agree on a protocol revision.
     pub async fn open(target: &Target, limits: Limits) -> Result<Connection, Failure> {
-        let deadline = Instant::now() + limits.total;
-        in_time(deadline, Self::open_inner(target, limits, deadline)).await
+        Self::open_for(target, limits, super::store::AuthKind::Bearer).await
     }
 
-    async fn open_inner(target: &Target, limits: Limits, deadline: Instant) -> Result<Connection, Failure> {
+    pub(super) async fn open_for(target: &Target, limits: Limits, auth: super::store::AuthKind) -> Result<Connection, Failure> {
+        let deadline = Instant::now() + limits.total;
+        in_time(deadline, Self::open_inner(target, limits, deadline, auth == super::store::AuthKind::Basic)).await
+    }
+
+    async fn open_inner(target: &Target, limits: Limits, deadline: Instant, basic: bool) -> Result<Connection, Failure> {
         let (host, addrs) = check_destination(&target.endpoint, &target.hosts, target.private_networks).await?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        if basic {
+            let secret = target.credential.as_ref().ok_or(Failure::Reauthorize)?;
+            let mut value = HeaderValue::from_str(&format!("Basic {}", secret.expose())).map_err(|_| Failure::Reauthorize)?;
+            value.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
         let http = egress::pinned_builder(&host, &addrs, limits.total)
+            // Snowflake rejects requests without User-Agent. Match MCP clientInfo.
+            .user_agent(concat!("HexDB/", env!("CARGO_PKG_VERSION")))
+            .default_headers(headers)
             .connect_timeout(limits.connect)
             .retry(reqwest::retry::never())
             .build()
@@ -209,7 +223,9 @@ impl Connection {
         config.max_sse_event_size = limits.response;
         config.max_json_response_size = limits.response;
         config.max_error_response_size = MAX_ERROR_BODY;
-        config.auth_header = target.credential.as_ref().map(|secret| secret.expose().to_string());
+        if !basic {
+            config.auth_header = target.credential.as_ref().map(|secret| secret.expose().to_string());
+        }
 
         let transport = StreamableHttpClientTransport::with_client(gate.clone(), config);
         // No capabilities: servers may not ask us for anything.

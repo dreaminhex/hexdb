@@ -15,6 +15,7 @@
 // is kept of the answer. `read` checks a user's request against all of it and makes it.
 
 mod atlassian;
+mod cloud;
 pub mod custom;
 pub(crate) mod outbound;
 pub mod oauth;

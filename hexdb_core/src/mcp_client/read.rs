@@ -337,7 +337,7 @@ impl HexDBEngine {
                 };
                 let run = async {
                     authorized().await?;
-                    let mut session = Connection::open(&target, limits).await?;
+                    let mut session = Connection::open_for(&target, limits, connection.auth).await?;
                     let outcome = async {
                         let listing = session.tools().await?;
                         let tool = operation.find(&listing.tools).ok_or(Refusal::Changed)?;
@@ -522,7 +522,7 @@ impl HexDBEngine {
                     _ => "changed",
                 };
                 json!({
-                    "id": operation.id, "title": operation.title, "tool": operation.tool, "state": state, "fingerprint": print,
+                    "id": operation.id, "title": operation.title, "tool": tool.map_or(operation.tool, |t| t.name.as_str()), "state": state, "fingerprint": print,
                     "says_read_only": tool.map(|t| t.says_read_only),
                 })
             })
@@ -590,7 +590,7 @@ impl HexDBEngine {
                     Ok(())
                 };
                 verify().await?;
-                let mut connection = Connection::open(&target, limits).await?;
+                let mut connection = Connection::open_for(&target, limits, stored.connection.auth).await?;
                 let protocol = connection.protocol_version();
                 let listing = connection.tools().await;
                 connection.close().await;

@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { api, errorMessage, type McpChoice, type SourcePreview } from "@/lib/api"
-import { readChoices, type ReadChoice } from "@/lib/tess-sources"
+import { isDocumentationSearch, readChoices, type ReadChoice } from "@/lib/tess-sources"
 
 type Pick = { source: McpChoice; read: ReadChoice }
 type Props = {
@@ -44,6 +44,20 @@ function fieldValue(value: unknown) {
   }).join("\n")
 }
 
+function DocumentationSearch({ name, onSearch }: { name: string; onSearch: (terms: string) => void }) {
+  const [terms, setTerms] = useState("")
+  return (
+    <form className="flex gap-2 p-3" onSubmit={e => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (terms.trim()) onSearch(terms.trim())
+    }}>
+      <Input aria-label={name + " search"} placeholder={"Search " + name} value={terms} onChange={e => setTerms(e.target.value)} maxLength={300} />
+      <Button type="submit" disabled={!terms.trim()}>Search</Button>
+    </form>
+  )
+}
+
 function Results({ result }: { result: SourcePreview }) {
   const [filter, setFilter] = useState("")
   const [status, setStatus] = useState("")
@@ -56,13 +70,14 @@ function Results({ result }: { result: SourcePreview }) {
     return (
       <div className="grid gap-3 text-sm">
         <dl className="divide-y rounded-lg border px-4">
-          {Object.entries(content).map(([key, v]) => v != null && key !== "url" && (
+          {Object.entries(content).map(([key, v]) => v != null && key !== "url" && key !== "truncated" && (
             <div key={key} className="grid min-w-0 gap-1 py-3 sm:grid-cols-[7rem_1fr] sm:gap-3">
               <dt className="text-muted-foreground capitalize">{key.replaceAll("_", " ")}</dt>
               <dd className="min-w-0 break-words whitespace-pre-wrap">{fieldValue(v)}</dd>
             </div>
           ))}
         </dl>
+        {content.truncated === true && <p className="text-muted-foreground text-xs">Only the first 100 names are shown.</p>}
         {[...links].map(([title, url]) => <a className="inline-flex items-center gap-1 underline underline-offset-4" href={url} key={url} target="_blank" rel="noreferrer">{title}<IconExternalLink className="size-4" /></a>)}
       </div>
     )
@@ -86,7 +101,7 @@ function Results({ result }: { result: SourcePreview }) {
         <ul className="min-h-0 divide-y overflow-y-auto overscroll-contain rounded-lg border">
           {filtered.map((row,i) => {
             const key = row.key ?? row.id ?? row.title ?? ""
-            const href = result.operation === "learn.search" ? result.links.find(l => l.url === row.url && /^https:\/\//i.test(l.url))?.url : links.get(key)
+            const href = isDocumentationSearch(result.operation) ? result.links.find(l => l.url === row.url && /^https:\/\//i.test(l.url))?.url : links.get(key)
             const inner = <>
               <div className="min-w-0 flex-1">
                 {row.key && <span className="text-muted-foreground block pb-1 font-mono text-xs">{row.key}</span>}
@@ -112,6 +127,7 @@ function questionFor(read: ReadChoice) {
     case "confluence.space": return "List Confluence pages in space " + read.resource
     case "confluence.page": return "What’s on Confluence page " + read.resource + "?"
     case "github.latest_release": return "What's the latest GitHub release for " + read.resource + "?"
+    case "aws.search":
     case "learn.search": return read.resource
     default: return "Show " + read.label.toLowerCase() + " for " + read.resource
   }
@@ -125,7 +141,6 @@ export function SourceExplorer({ only, disabled, onAsk }: Props) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
   const [filter, setFilter] = useState("")
-  const [terms, setTerms] = useState("")
   const load = async () => {
     setSources([])
     setLoading(true)
@@ -133,7 +148,6 @@ export function SourceExplorer({ only, disabled, onAsk }: Props) {
     setPick(undefined)
     setResult(undefined)
     setFilter("")
-    setTerms("")
     try {
       const status = await api.chatStatus()
       setSources((status.mcp_connections ?? []).filter(s => !only || s.id === only))
@@ -178,10 +192,9 @@ export function SourceExplorer({ only, disabled, onAsk }: Props) {
                     <div className="divide-y rounded-xl border">
                       {reads.map(read => {
                         const Icon = glyph(read.operation)
-                        if (read.operation === "learn.search") return <form key={read.operation} className="flex gap-2 p-3" onSubmit={e => { e.preventDefault(); e.stopPropagation(); if(terms.trim()) void preview(source, {...read,resource:terms.trim()}) }}>
-                          <Input aria-label="Microsoft Learn search" placeholder="Search Microsoft Learn" value={terms} onChange={e=>setTerms(e.target.value)} maxLength={300} />
-                          <Button type="submit" disabled={!terms.trim()}>Search</Button>
-                        </form>
+                        if (isDocumentationSearch(read.operation)) return (
+                          <DocumentationSearch key={read.operation} name={read.detail} onSearch={resource => void preview(source, {...read, resource})} />
+                        )
                         return <button className="hover:bg-muted/60 focus-visible:bg-muted flex w-full items-center gap-3 rounded-lg p-3 text-left" key={read.operation+read.resource} type="button" onClick={() => void preview(source,read)}>
                           <span className="bg-muted flex size-9 shrink-0 items-center justify-center rounded-lg"><Icon className="size-5" /></span>
                           <span className="grid min-w-0 flex-1 gap-1"><span className="text-sm font-medium">{read.label}</span><span className="text-muted-foreground truncate text-xs">{read.detail}</span></span>

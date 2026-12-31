@@ -1,0 +1,88 @@
+[
+  {
+    "provider": "aws",
+    "auth": "none",
+    "operation": "aws.search",
+    "input": {"query": "S3 lifecycle rules"},
+    "tool": "aws___search_documentation",
+    "arguments": {"search_phrase": "S3 lifecycle rules"},
+    "response": {"content": {"result": [
+      {"title": "Lifecycle", "url": "https://docs.aws.amazon.com/s3/lifecycle?private=SECRETMARK", "context": "Transition and expiration"},
+      {"title": "Elsewhere", "url": "https://docs.aws.amazon.com.example.org/s3", "context": "SECRETMARK"}
+    ]}},
+    "expected": {"results": [{"title": "Lifecycle", "url": "https://docs.aws.amazon.com/s3/lifecycle", "text": "Transition and expiration"}]}
+  },
+  {
+    "provider": "azure-cosmos-db",
+    "endpoint": "https://orders.eastus.dbinference.azure.com/mcp/cosmosdb",
+    "auth": "bearer",
+    "operation": "cosmos.containers",
+    "input": {"database": "inventory"},
+    "tool": "listCollections",
+    "arguments": {"databaseName": "inventory"},
+    "response": {"databaseName": "inventory", "containers": [{"id": "orders", "items": ["SECRETMARK"]}]},
+    "expected": {"database": "inventory", "containers": ["orders"], "truncated": false}
+  },
+  {
+    "provider": "google-bigquery",
+    "auth": "bearer",
+    "operation": "bigquery.table",
+    "input": {"table": "demo-project.sales.orders"},
+    "tool": "get_table_info",
+    "arguments": {"projectId": "demo-project", "datasetId": "sales", "tableId": "orders"},
+    "response": {"tableReference": {"projectId": "demo-project", "datasetId": "sales", "tableId": "orders"}, "schema": {"fields": [{"name": "order_id", "description": "SECRETMARK"}]}, "view": {"query": "SECRETMARK"}},
+    "expected": {"table": "demo-project.sales.orders", "columns": ["order_id"], "truncated": false}
+  },
+  {
+    "provider": "snowflake",
+    "endpoint": "https://org-account.snowflakecomputing.com/api/v2/databases/ANALYTICS/schemas/PUBLIC/mcp-servers/HEXDB",
+    "auth": "bearer",
+    "operation": "snowflake.table",
+    "input": {"table": "ANALYTICS.PUBLIC.ORDERS"},
+    "tool": "hexdb_table_schema",
+    "arguments": {"table_id": "ANALYTICS.PUBLIC.ORDERS"},
+    "response": {"table_id": "ANALYTICS.PUBLIC.ORDERS", "columns": ["ORDER_ID", "CUSTOMER_ID", "TOTAL"], "comment": "SECRETMARK"},
+    "expected": {"table": "ANALYTICS.PUBLIC.ORDERS", "columns": ["ORDER_ID", "CUSTOMER_ID", "TOTAL"], "truncated": false}
+  },
+  {
+    "provider": "databricks",
+    "endpoint": "https://adb-123.4.azuredatabricks.net/api/2.0/mcp/functions/main/hexdb/table_schema",
+    "auth": "bearer",
+    "operation": "databricks.table",
+    "input": {"table": "main.sales.orders"},
+    "tool": "main__hexdb__table_schema",
+    "arguments": {"table_id": "main.sales.orders"},
+    "response": {"result": "{\"table_id\":\"main.sales.orders\",\"columns\":[\"order_id\",\"total\"]}", "other": "SECRETMARK"},
+    "expected": {"table": "main.sales.orders", "columns": ["order_id", "total"], "truncated": false}
+  },
+  {
+    "provider": "neon",
+    "auth": "bearer",
+    "operation": "neon.project",
+    "input": {"project": "quiet-river-12345678"},
+    "tool": "describe_project",
+    "arguments": {"project_id": "quiet-river-12345678"},
+    "response": {"project": {"id": "quiet-river-12345678", "name": "Development", "region_id": "aws-us-east-1", "pg_version": 17, "owner_id": "SECRETMARK"}},
+    "expected": {"project": "quiet-river-12345678", "name": "Development", "region": "aws-us-east-1", "postgres_version": 17}
+  },
+  {
+    "provider": "confluent-cloud",
+    "auth": "basic",
+    "operation": "confluent.cluster",
+    "input": {"cluster": "env-abc12/lkc-xyz34"},
+    "tool": "read_cluster",
+    "arguments": {"environment_id": "env-abc12", "cluster_id": "lkc-xyz34"},
+    "response": {"id": "lkc-xyz34", "spec": {"environment": {"id": "env-abc12"}, "cloud": "AWS", "region": "us-east-1", "kafka_bootstrap_endpoint": "SECRETMARK"}, "status": {"phase": "PROVISIONED"}},
+    "expected": {"cluster": "env-abc12/lkc-xyz34", "phase": "PROVISIONED", "cloud": "AWS", "region": "us-east-1"}
+  },
+  {
+    "provider": "mongodb-atlas",
+    "auth": "client_credentials",
+    "operation": "atlas.cluster",
+    "input": {"cluster": "0123456789abcdef01234567/Cluster0"},
+    "tool": "atlas-inspect-cluster",
+    "arguments": {"projectId": "0123456789abcdef01234567", "clusterName": "Cluster0"},
+    "response": {"name": "Cluster0", "state": "IDLE", "paused": false, "mongoDBVersion": "8.0.0", "connectionStrings": {"standard": "SECRETMARK"}},
+    "expected": {"cluster": "0123456789abcdef01234567/Cluster0", "state": "IDLE", "paused": false, "version": "8.0.0"}
+  }
+]

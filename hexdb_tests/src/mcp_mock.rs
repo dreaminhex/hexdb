@@ -276,7 +276,14 @@ impl State {
         let Some((id, secret, expires_in)) = access.account.clone() else {
             return http(out, "404 Not Found", "", "");
         };
-        if form != format!("grant_type=client_credentials&client_id={id}&client_secret={secret}") {
+        let valid = if request.path == "/mongodb-atlas/token" {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            let expected = format!("Basic {}", STANDARD.encode(format!("{id}:{secret}")));
+            form == "grant_type=client_credentials" && request.headers.get("authorization") == Some(&expected)
+        } else {
+            form == format!("grant_type=client_credentials&client_id={id}&client_secret={secret}")
+        };
+        if !valid {
             return http(
                 out,
                 "401 Unauthorized",

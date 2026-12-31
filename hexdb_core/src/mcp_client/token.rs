@@ -1,7 +1,7 @@
 // HexDB Core MCP client: access tokens for a service account
 //
 // OAuth 2.0 client credentials: the ID and secret go to the provider's token address in
-// a form, and a short-lived access token comes back. Only the token is sent to the MCP
+// a form or Basic header, and a short-lived access token comes back. Only the token is sent to the MCP
 // server. The address comes from the provider catalog, never from a request or from
 // anything a server says, and is called under the same rules as the server itself.
 
@@ -21,17 +21,18 @@ const MAX_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 
 /// Exchange a service account's ID and secret for an access token, and how long it lasts.
 pub async fn client_credentials(
+    provider: &str,
     token_url: &Url,
     client_id: &Secret,
     client_secret: &Secret,
     private_networks: bool,
     limits: &Limits,
 ) -> Result<(Secret, Duration), Failure> {
-    let work = exchange(token_url, client_id, client_secret, private_networks, limits);
+    let work = exchange(provider, token_url, client_id, client_secret, private_networks, limits);
     tokio::time::timeout(limits.total, work).await.unwrap_or(Err(Failure::Timeout))
 }
 
-async fn exchange(token_url: &Url, client_id: &Secret, client_secret: &Secret, private_networks: bool, limits: &Limits) -> Result<(Secret, Duration), Failure> {
+async fn exchange(provider: &str, token_url: &Url, client_id: &Secret, client_secret: &Secret, private_networks: bool, limits: &Limits) -> Result<(Secret, Duration), Failure> {
     let host = token_url.host_str().unwrap_or_default().to_string();
     let (host, addrs) = check_destination(token_url, &[host], private_networks).await?;
     let client = egress::pinned_builder(&host, &addrs, limits.total)
@@ -40,12 +41,17 @@ async fn exchange(token_url: &Url, client_id: &Secret, client_secret: &Secret, p
         .build()
         .map_err(|_| Failure::Unavailable("client"))?;
     let mut form = Url::parse("form:///").expect("a constant");
-    form.query_pairs_mut()
-        .append_pair("grant_type", "client_credentials")
-        .append_pair("client_id", client_id.expose())
-        .append_pair("client_secret", client_secret.expose());
-    let mut response = client
-        .post(token_url.clone())
+    form.query_pairs_mut().append_pair("grant_type", "client_credentials");
+    let request = client.post(token_url.clone());
+    let request = match provider {
+        "mongodb-atlas" => request.basic_auth(client_id.expose(), Some(client_secret.expose())),
+        "atlassian" => {
+            form.query_pairs_mut().append_pair("client_id", client_id.expose()).append_pair("client_secret", client_secret.expose());
+            request
+        }
+        _ => return Err(Failure::Denied),
+    };
+    let mut response = request
         .header("content-type", "application/x-www-form-urlencoded")
         .header("accept", "application/json")
         .body(form.query().unwrap_or_default().to_string())
@@ -73,17 +79,17 @@ async fn exchange(token_url: &Url, client_id: &Secret, client_secret: &Secret, p
         }
         body.extend_from_slice(&chunk);
     }
-    parse(&serde_json::from_slice(&body).map_err(|_| Failure::InvalidResponse)?)
+    parse(provider, &serde_json::from_slice(&body).map_err(|_| Failure::InvalidResponse)?)
 }
 
-fn parse(body: &Value) -> Result<(Secret, Duration), Failure> {
+fn parse(provider: &str, body: &Value) -> Result<(Secret, Duration), Failure> {
     let token = body["access_token"]
         .as_str()
         .filter(|t| !t.is_empty() && t.bytes().all(|c| c.is_ascii_graphic()))
         .ok_or(Failure::InvalidResponse)?;
     if let Some(scope) = body.get("scope") {
         let granted: std::collections::BTreeSet<_> = scope.as_str().ok_or(Failure::Denied)?.split_ascii_whitespace().collect();
-        let expected = super::store::PROVIDERS.iter().find(|p| p.id == "atlassian").ok_or(Failure::Denied)?.scopes;
+        let expected = super::store::PROVIDERS.iter().find(|p| p.id == provider).ok_or(Failure::Denied)?.scopes;
         if granted != expected.iter().copied().collect() {
             return Err(Failure::Denied);
         }
@@ -109,6 +115,7 @@ mod tests {
 
     #[test]
     fn token_answers_are_read_strictly() {
+        let parse = |body: &Value| super::parse("atlassian", body);
         let (token, lifetime) = parse(&json!({ "access_token": "abc", "expires_in": 3600, "token_type": "Bearer" })).unwrap();
         assert_eq!((token.expose(), lifetime), ("abc", Duration::from_secs(3600)));
         assert_eq!(parse(&json!({ "access_token": "abc" })).unwrap().1, DEFAULT_LIFETIME);

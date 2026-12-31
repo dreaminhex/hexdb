@@ -67,6 +67,13 @@ test("Explore preserves the full approved ID for each scoped preset", () => {
     ["sentry.issue", "org/demo/BUG-27"],
     ["supabase.tables", "development:abcdefghijklmnopqrst"],
     ["linear.issue", "BUG-27"],
+    ["cosmos.containers", "inventory"],
+    ["bigquery.table", "demo-project.sales.orders"],
+    ["snowflake.table", "ANALYTICS.PUBLIC.ORDERS"],
+    ["databricks.table", "main.sales.orders"],
+    ["atlas.cluster", "0123456789abcdef01234567/Cluster0"],
+    ["neon.project", "quiet-river-12345678"],
+    ["confluent.cluster", "env-abc12/lkc-xyz34"],
   ]) {
     const options = readChoices({ provider: operation.split(".")[0], operations: [operation], resources: [resource] })
     assert.equal(options.length, 1)
@@ -76,4 +83,7 @@ test("Explore preserves the full approved ID for each scoped preset", () => {
   const docs = readChoices({ provider: "microsoft-learn", operations: ["learn.search"] })
   assert.equal(docs[0].operation, "learn.search")
   assert.equal(docs[0].resource, "")
+  const aws = {provider:"aws", operations:["aws.search"]}
+  assert.equal(readChoices(aws)[0].operation, "aws.search")
+  assert.deepEqual(candidates("search AWS documentation", [aws]), [])
 })
