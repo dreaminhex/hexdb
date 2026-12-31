@@ -2455,13 +2455,18 @@ connection, stores a credential for it, tests it and approves what it may read.
 Nothing is sent anywhere until `integrations.mcp.enabled` is on, and a
 connection starts disabled.
 
-Open **Integrations → Tess sources** to set up a source.
+Open **Integrations → Tess sources** to set up a source. The
+[16 provider guides](docs/README.md) include example inputs and the
+results to check in **Explore**. If your installer omits the `docs`
+folder, use the [online guides](https://github.com/dreaminhex/hexdb/tree/main/docs).
 
-1. Select *Add source* and choose a provider. HexDB supplies preset endpoints.
+1. Select *Add source* and choose a provider. HexDB supplies fixed endpoints.
+   For Azure Cosmos DB, Snowflake and Databricks, enter the HTTPS MCP address
+   for your own account or workspace. See [Cloud sources](#cloud-sources).
 2. Use a read-only personal access token for GitHub. For Atlassian, enter your
    site and service account credentials. Paste links to boards and space homepages
    or enter board numbers and space keys. You can also grant individual issue
-   keys and page IDs. Microsoft Learn requires no credential.
+   keys and page IDs. Microsoft Learn and AWS require no credential.
 3. *Connect* saves it, turns `integrations.mcp.enabled` on if it was off, and
    tests it, calling none of the server's tools. If that fails, correct what you
    pasted and connect again; *Cancel* removes it.
@@ -2484,17 +2489,32 @@ belong to the approved space. Existing single-item grants stay in effect.
 
 | Provider | Credential |
 |---|---|
-| `microsoft-learn` | None |
+| `microsoft-learn`, `aws` | None |
 | `github` | `bearer`: a personal access token, or `oauth` |
 | `atlassian` | `client_credentials`: an OAuth 2.0 service account's ID and secret; `oauth`; or `bearer` |
 | `stripe`, `notion`, `sentry`, `supabase`, `linear` | `oauth` |
+| `azure-cosmos-db`, `google-bigquery` | `bearer` with a Microsoft Entra or Google Cloud access token |
+| `snowflake`, `databricks`, `neon` | `bearer` with a Snowflake programmatic access token, Databricks workspace token or Neon API key |
+| `mongodb-atlas` | `client_credentials` with the client ID and secret from a read-only Atlas MCP configuration |
+| `confluent-cloud` | `basic` with a Cloud API key as `client_id` and its secret as `client_secret` |
 | `custom` | None, `bearer` or `oauth`; you give the address (`endpoint`) |
 
-The five OAuth-only presets were tested against made-up answers, not the real
-services. If a provider's tools don't match, that read stays off and says so.
+Live checks passed for Microsoft Learn, AWS Knowledge, Neon, MongoDB Atlas,
+Google BigQuery, Snowflake and Azure Cosmos DB.
+The Neon preview and direct read matched the project ID, name, region and
+PostgreSQL version returned by Neon's project API. For Atlas, both reads
+returned the same cluster state, pause status and MongoDB version.
+For BigQuery and Snowflake, both reads matched all three column names in
+the source table. HexDB rejected a different table and an extra argument
+for each provider. In Azure Cosmos DB, both reads listed only `orders` in
+`inventory`. HexDB rejected another database and an unexpected field.
+The five OAuth-only presets, Confluent Cloud and Databricks have passed
+simulated tests. Check discovery and preview a read with your own
+account before granting roles. A missing or
+incompatible tool stays off.
 
 What a connection may read is a list, `resources`. A credential that can see
-more doesn't widen it, and an empty list allows none of these reads.
+more doesn't widen it. An empty list grants no resource-specific reads.
 
 | Provider | An entry | What it reads |
 |---|---|---|
@@ -2506,14 +2526,22 @@ more doesn't widen it, and an empty list allows none of these reads.
 | `sentry` | `organization/project/issue`, all in one project | An issue's status, title and event count |
 | `supabase` | `development:<project ID>`, one project | Table and column names, no rows |
 | `linear` | An issue, such as `ENG-12` | Its status |
+| `aws` | None | Searches public AWS documentation using words from the question |
+| `azure-cosmos-db` | `inventory` | Container names in that database |
+| `google-bigquery` | `demo-project.sales.orders` | Top-level column names in that table |
+| `snowflake` | `ANALYTICS.PUBLIC.ORDERS` | Column names in that table |
+| `databricks` | `main.sales.orders` | Unity Catalog column names in that table |
+| `mongodb-atlas` | `0123456789abcdef01234567/Cluster0` | Cluster state, pause status and MongoDB version |
+| `neon` | `quiet-river-12345678`, one project | Project name, region and PostgreSQL version |
+| `confluent-cloud` | `env-abc12/lkc-xyz34` | Kafka cluster phase, cloud and region |
 | `custom` | None: each tool has its own limits (below) | The fields you name |
 
 | Request | What it does | Who |
 |---|---|---|
 | `GET /integrations/mcp/providers` | The providers and their addresses | `integrations` |
 | `GET /integrations/mcp/connections`, `.../{id}` | Connections, with the last test's result | `integrations` |
-| `POST /integrations/mcp/connections` | Create: `id`, `provider`, `label`, `auth`, `roles` (whose users may use it) | admin |
-| `PATCH .../{id}` | Change `label`, `roles`, `resources`, `operations` (the approved reads, each `id` and `fingerprint`, and `policy` for a custom server), `calls_per_day`, `enabled` or a custom `endpoint`; needs the current `revision` | admin; `integrations` may only disable |
+| `POST /integrations/mcp/connections` | Create a connection with `id`, `provider`, `label`, `auth`, `roles`, `resources` and, for Custom or a provider with `requires_endpoint`, `endpoint` | admin |
+| `PATCH .../{id}` | Change `label`, `roles`, `resources`, `operations` (the approved reads, each `id` and `fingerprint`, and `policy` for a custom server), `calls_per_day`, `enabled` or a custom or tenant `endpoint`. Include the current `revision` | admin, or `integrations` to disable only |
 | `DELETE .../{id}` | Delete it and every credential stored for it | admin |
 | `PUT .../{id}/credential` | Store or replace a credential: `kind` with `token`, or with `client_id` and `client_secret`; `"shared": true` for everyone the connection allows | admin for a shared one; users with one of the connection's roles for their own |
 | `GET .../{id}/credential` | Kind, version, state and time of the stored credentials, never their contents | admin: all; others: their own |
@@ -2571,7 +2599,8 @@ links and the time of each read. If you scroll up while Tess is writing, choose
 its connection, user and address. No API returns it, and it isn't in errors,
 logs or the audit trail, which records who stored, replaced, deleted or tested
 one and its version. Replacing one takes effect on the next call. Changing a
-custom server's address deletes its credentials. Deleting a user deletes
+custom or tenant address disables the connection and deletes its credentials
+and approvals. Deleting a user deletes
 theirs. Deleting a credential in HexDB doesn't revoke it at the provider; do
 that there too.
 
@@ -2601,6 +2630,75 @@ credential again), `mcp_denied` (its scopes or access), `mcp_throttled`,
 `mcp_operation_not_approved`, `mcp_tool_changed` (approve it again),
 `mcp_argument_refused` (it asked for something outside the connection's limits,
 or used search words that aren't in the question) or `mcp_limit_reached`.
+
+#### Cloud sources
+
+Choose the source explicitly in **Ask Tess** or open **Explore** on its
+Integrations card. Explore needs `ai.chat.enabled` and the `chat` permission.
+It works without an AI provider. Select a resource from the list or type search terms for
+AWS. Only AWS uses words from the question. The other seven send approved
+identifiers. HexDB keeps at most 100 container or column names and sets
+`truncated` when it omits names. No read accepts SQL, document contents,
+cluster endpoints or connection strings as inputs.
+
+| Source | Setup | Example for `POST .../{id}/read` |
+|---|---|---|
+| [AWS Knowledge](https://awslabs.github.io/mcp/servers/aws-knowledge-mcp-server) | Use public documentation search. Only links on `docs.aws.amazon.com` are returned. | `{"operation":"aws.search","input":{"query":"S3 lifecycle rules"}}` |
+| [Azure Cosmos DB](https://learn.microsoft.com/en-us/azure/cosmos-db/gen-ai/hosted-mcp-server-setup) | For NoSQL, copy the endpoint from **AI Capabilities → Hosted MCP**. It looks like `https://<account>.<region>.dbinference.azure.com/mcp/cosmosdb`. | `{"operation":"cosmos.containers","input":{"database":"inventory"}}` |
+| [Google BigQuery](https://docs.cloud.google.com/bigquery/docs/reference/mcp/tools_list/get_table_info) | Grant access to table metadata. Use project, dataset and table IDs separated by dots. | `{"operation":"bigquery.table","input":{"table":"demo-project.sales.orders"}}` |
+| [Snowflake](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp) | Use the managed server address ending in `/api/v2/databases/<db>/schemas/<schema>/mcp-servers/<name>`. Configure the function below and grant the reader role `REFERENCES` on the approved table. | `{"operation":"snowflake.table","input":{"table":"ANALYTICS.PUBLIC.ORDERS"}}` |
+| [Databricks](https://docs.databricks.com/aws/en/agents/mcp-tools/built-in-mcp-services) | Use your workspace host and `/api/2.0/mcp/functions/main/hexdb/table_schema`. Configure the function below. | `{"operation":"databricks.table","input":{"table":"main.sales.orders"}}` |
+| [MongoDB Atlas](https://www.mongodb.com/docs/mcp-server/remote-mcp/access-models/) | Use the MCP configuration's inbound service account. Enter the 24-digit hexadecimal project ID, a slash and the cluster name. | `{"operation":"atlas.cluster","input":{"cluster":"0123456789abcdef01234567/Cluster0"}}` |
+| [Neon](https://neon.com/docs/ai/neon-mcp-server) | HexDB scopes the read-only endpoint to the selected project and the projects tool category. | `{"operation":"neon.project","input":{"project":"quiet-river-12345678"}}` |
+| [Confluent Cloud](https://docs.confluent.io/cloud/current/ai/ai-tools/managed-mcp-server.html) | Use the global endpoint and a Cloud API key with permission to read the cluster. | `{"operation":"confluent.cluster","input":{"cluster":"env-abc12/lkc-xyz34"}}` |
+
+Replace bearer tokens when they expire. HexDB obtains and renews the
+short-lived access token for the Atlas service account automatically.
+Never put tokens in addresses, resource lists or questions.
+
+For Azure Cosmos DB, use the same Microsoft Entra identity for all three
+permissions in the [hosted MCP setup guide](https://learn.microsoft.com/en-us/azure/cosmos-db/gen-ai/hosted-mcp-server-setup).
+Grant **Cosmos DB Built-in Data Reader** on the approved database. This
+permits document reads, so use an empty test database for verification.
+Find the companion inference account in the test resource group. Its name
+and region can differ from those of the database account. Check existing
+assignments before granting **Inference Account Operator**. This
+[management role](https://learn.microsoft.com/en-us/azure/cosmos-db/gen-ai/generate-embedding)
+can modify or delete an inference account. Scope it to the companion
+account. At that same scope, assign a custom role with only the
+[`Microsoft.InferenceService/inferenceAccounts/mcp/cosmosDb/tools/listCollections/read` action](https://learn.microsoft.com/en-us/azure/cosmos-db/gen-ai/hosted-mcp-server#tool-permissions).
+Approve only the container list operation for that database in HexDB.
+
+The [Azure Cosmos DB walkthrough](docs/azure-cosmos/README.md) covers
+the test account, empty container, permissions and cleanup. In **Explore**,
+select `inventory` and check that it returns just `orders`.
+
+For BigQuery, enable the BigQuery API and use a dedicated identity with
+[permission to call MCP tools](https://docs.cloud.google.com/bigquery/docs/use-bigquery-mcp)
+and [read the table's metadata](https://docs.cloud.google.com/bigquery/docs/reference/rest/v2/tables/get).
+The `bigquery` OAuth scope can permit writes, so restrict the identity's IAM
+permissions. Enter a short-lived access token and approve only `get_table_info`
+for the intended table. In **Explore**, compare the column names with the
+table's **Schema** tab. This check works on an empty table.
+
+For MongoDB Atlas, open **Security → Project Access Manager → Service
+Accounts**. Under **Atlas Managed MCP**, create a project configuration with
+**Project Read Only** and keep read-only mode enabled. Enter its client ID
+and client secret in HexDB. HexDB connects directly to Atlas, so you can
+skip the local `npx` helper. Approve only `atlas-inspect-cluster` for the
+intended cluster. Revoke temporary secrets in Atlas after testing.
+
+For Neon, choose a [project-scoped key](https://neon.com/docs/manage/api-keys)
+in your organization's **Settings → API keys**. The key has Editor access
+to that project. HexDB uses the read-only MCP endpoint and approves only
+`describe_project`. Revoke test keys in Neon when you finish.
+
+The [Snowflake](docs/snowflake/README.md) and
+[Databricks](docs/databricks/README.md) presets require a metadata function
+on the provider. Both take a single `table_id` string and return JSON
+with the same `table_id` and a `columns` array of names. Use a role limited
+to the intended tables. Verify the deployed function and its grants before
+approving the read. Discovery checks its interface and cannot inspect its body.
 
 ## 19. Security
 

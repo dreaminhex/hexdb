@@ -1,6 +1,5 @@
-//! The remaining five presets are contract-tested against synthetic exchanges.
-//! A provider's actual discovery must still match before an operation is enabled.
-use super::Tool;
+//! Resource-scoped reads. A provider's discovery must match before enabling a read.
+use super::{cloud, Tool};
 use serde_json::{json, Value};
 
 pub(super) fn part(s: &str) -> bool {
@@ -30,13 +29,20 @@ pub(super) fn valid(provider: &str, item: &str) -> bool {
         "supabase" => item
             .strip_prefix("development:")
             .is_some_and(|id| id.len() == 20 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())),
-        _ => false,
+        _ => cloud::valid(provider, item),
     }
 }
 
 /// A project-scoped provider has a single destination for OAuth and MCP.
 pub(super) fn endpoint(provider: &str, base: &str, resources: &[String]) -> Option<String> {
     match provider {
+        "neon" => {
+            let [project] = resources else { return None };
+            if !valid(provider, project) {
+                return None;
+            }
+            Some(format!("{base}?readonly=true&projectId={project}&category=projects"))
+        }
         "supabase" => {
             let [project] = resources else { return None };
             let project = project.strip_prefix("development:")?;
@@ -57,7 +63,10 @@ pub(super) fn input_name(provider: &str) -> &'static str {
     match provider {
         "stripe" => "invoice",
         "notion" => "page",
-        "supabase" => "project",
+        "supabase" | "neon" => "project",
+        "azure-cosmos-db" => "database",
+        "google-bigquery" | "snowflake" | "databricks" => "table",
+        "mongodb-atlas" | "confluent-cloud" => "cluster",
         _ => "issue",
     }
 }
@@ -75,7 +84,7 @@ pub(super) fn args(provider: &str, id: &str) -> Option<Value> {
             json!({"organizationSlug":org,"issueId":issue})
         }
         "supabase" => json!({"schemas":["public"],"verbose":true}),
-        _ => return None,
+        _ => return cloud::args(provider, id),
     })
 }
 
@@ -102,7 +111,7 @@ pub(super) fn fits(tool: &Tool, fields: &[&str]) -> bool {
     })
 }
 
-fn clean(value: &Value, limit: usize) -> Option<String> {
+pub(super) fn clean(value: &Value, limit: usize) -> Option<String> {
     let s = value.as_str()?.trim();
     if s.is_empty() || s.contains(['<', '>']) || s.chars().any(|c| c.is_control() && !c.is_whitespace()) {
         return None;
@@ -172,6 +181,6 @@ pub(super) fn project(provider: &str, id: &str, data: &Value) -> Option<Value> {
             }
             json!({"tables":tables})
         }
-        _ => return None,
+        _ => return cloud::project(provider, id, data),
     })
 }

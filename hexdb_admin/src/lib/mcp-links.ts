@@ -57,6 +57,18 @@ function item(provider: string, text: string): string | null {
   const url = link(text)
   const path = url?.pathname ?? ""
   switch (provider) {
+    case "azure-cosmos-db":
+      return text.length <= 96 && /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(text) ? text : null
+    case "google-bigquery":
+    case "snowflake":
+    case "databricks":
+      return /^[A-Za-z0-9_-]{1,96}(?:\.[A-Za-z0-9_-]{1,96}){2}$/.test(text) ? text : null
+    case "mongodb-atlas":
+      return /^[a-fA-F0-9]{24}\/[A-Za-z0-9_-]{1,96}$/.test(text) ? text : null
+    case "neon":
+      return /^[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/.test(text) ? text : null
+    case "confluent-cloud":
+      return /^env-[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\/lkc-[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(text) ? text : null
     case "stripe": {
       const id = /(?:^|\/|:)(in_[A-Za-z0-9_-]+)$/.exec(text.split(/[?#]/)[0])?.[1]
       // Stripe's own links say whether they're for test data.
@@ -97,6 +109,7 @@ export function readItems(provider: string, text: string): Items {
       else if (!found.resources.includes(resource)) found.resources.push(resource)
     }
   }
+  if (provider === "neon" && found.resources.length > 1) found.problems.push("Use a separate connection for each Neon project.")
   return found
 }
 

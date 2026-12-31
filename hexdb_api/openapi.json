@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "HexDB REST API",
-    "version": "3.3.6",
+    "version": "3.3.7",
     "description": "HexDB's REST API. Authenticate with `Authorization: Bearer <API key or session token>` or the `hexdb_session` cookie (admin UI). Errors are `{\"error\": {\"code\", \"message\"}}`. See MANUAL.md for filters, aggregations, permissions and everything else."
   },
   "servers": [
@@ -1892,7 +1892,7 @@
                   },
                   "preview_operation": {
                     "type": "string",
-                    "description": "Preview one authorized preset read without a model call. Supply the approved resource identifier or Learn search terms as question. Omit history and stream."
+                    "description": "Preview one authorized preset read without a model call. Supply the approved resource identifier or AWS or Microsoft Learn search terms as question. Omit history and stream."
                   },
                   "history": {
                     "type": "array",
@@ -2067,7 +2067,7 @@
                   },
                   "endpoint": {
                     "type": "string",
-                    "description": "HTTPS address for Custom only"
+                    "description": "HTTPS address for Custom or a provider with requires_endpoint. Omit for fixed addresses."
                   },
                   "roles": {
                     "type": "array",
@@ -2091,6 +2091,7 @@
                     "enum": [
                       "none",
                       "bearer",
+                      "basic",
                       "client_credentials",
                       "oauth"
                     ]
@@ -2201,7 +2202,7 @@
                   },
                   "endpoint": {
                     "type": "string",
-                    "description": "HTTPS address for Custom only"
+                    "description": "HTTPS address for Custom or a provider with requires_endpoint. Omit for fixed addresses."
                   },
                   "roles": {
                     "type": "array",
@@ -2410,6 +2411,7 @@
                   "kind": {
                     "enum": [
                       "bearer",
+                      "basic",
                       "client_credentials",
                       "oauth"
                     ]

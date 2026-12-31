@@ -64,7 +64,7 @@ pub struct Operation<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind<'a> {
     Custom(&'a super::custom::Policy),
-    LearnSearch,
+    Documentation,
     GithubLatestRelease,
     Atlassian,
     Scoped,
@@ -73,6 +73,39 @@ enum Kind<'a> {
 pub const GITHUB_REPOSITORY: &str = "dreaminhex/hexdb";
 
 pub const OPERATIONS: &[Operation<'static>] = &[
+    Operation {
+        id: "aws.search", provider: "aws", tool: "aws___search_documentation", title: "Search AWS documentation",
+        description: "Search public AWS documentation. Use only words in the user's current question.",
+        sends: &["search_phrase"], kind: Kind::Documentation,
+    },
+    Operation {
+        id: "cosmos.containers", provider: "azure-cosmos-db", tool: "list_collections", title: "List container names in an approved database",
+        description: "List Azure Cosmos DB container names for one approved database.", sends: &["database"], kind: Kind::Scoped,
+    },
+    Operation {
+        id: "bigquery.table", provider: "google-bigquery", tool: "get_table_info", title: "Read BigQuery column names",
+        description: "List top-level column names in an approved BigQuery table.", sends: &["projectId", "datasetId", "tableId"], kind: Kind::Scoped,
+    },
+    Operation {
+        id: "snowflake.table", provider: "snowflake", tool: "hexdb_table_schema", title: "Read Snowflake column names",
+        description: "List column names in an approved Snowflake table.", sends: &["table_id"], kind: Kind::Scoped,
+    },
+    Operation {
+        id: "databricks.table", provider: "databricks", tool: "main__hexdb__table_schema", title: "Read Unity Catalog column names",
+        description: "List column names in an approved Databricks table.", sends: &["table_id"], kind: Kind::Scoped,
+    },
+    Operation {
+        id: "atlas.cluster", provider: "mongodb-atlas", tool: "atlas-inspect-cluster", title: "Read an Atlas cluster's status",
+        description: "Read an approved MongoDB Atlas cluster's state, pause status and MongoDB version.", sends: &["projectId", "clusterName"], kind: Kind::Scoped,
+    },
+    Operation {
+        id: "neon.project", provider: "neon", tool: "describe_project", title: "Read Neon project metadata",
+        description: "Read an approved Neon project's name, region and PostgreSQL version.", sends: &["project_id"], kind: Kind::Scoped,
+    },
+    Operation {
+        id: "confluent.cluster", provider: "confluent-cloud", tool: "read_cluster", title: "Read a Kafka cluster's status",
+        description: "Read an approved Confluent Cloud Kafka cluster's phase, cloud and region.", sends: &["environment_id", "cluster_id"], kind: Kind::Scoped,
+    },
     Operation {
         id: "stripe.invoice", provider: "stripe", tool: "retrieve_invoice", title: "Read a sandbox invoice status",
         description: "Read a sandbox invoice status.", sends: &["invoice"], kind: Kind::Scoped,
@@ -116,7 +149,7 @@ pub const OPERATIONS: &[Operation<'static>] = &[
         title: "Search Microsoft's documentation",
         description: "Search Microsoft's official public documentation. Build 'query' only from words in the user's current question: other words, such as ones from this database, are refused.",
         sends: &["query"],
-        kind: Kind::LearnSearch,
+        kind: Kind::Documentation,
     },
     Operation {
         id: "github.latest_release",
@@ -248,7 +281,7 @@ impl<'a> Operation<'a> {
             Kind::GithubLatestRelease => resources.iter().any(|r| r == GITHUB_REPOSITORY),
             Kind::Atlassian => !atlassian::ids(self.tool, resources).is_empty(),
             Kind::Scoped => !resources.is_empty() && resources.iter().all(|s| presets::valid(self.provider, s)),
-            Kind::LearnSearch | Kind::Custom(_) => true,
+            Kind::Documentation | Kind::Custom(_) => true,
         }
     }
 
@@ -267,7 +300,7 @@ impl<'a> Operation<'a> {
                 let key = atlassian::parameter(self.tool);
                 (json!({(key): {"type":"string","enum":atlassian::ids(self.tool,resources)}}), json!([key]))
             }
-            Kind::LearnSearch => (
+            Kind::Documentation => (
                 json!({ "query": { "type": "string", "description": "Search words, all taken from the user's question." } }),
                 json!(["query"]),
             ),
@@ -283,7 +316,7 @@ impl<'a> Operation<'a> {
             Kind::Custom(policy) => return policy.prepare(input),
             Kind::Scoped => presets::input_name(self.provider),
             Kind::Atlassian => atlassian::parameter(self.tool),
-            Kind::LearnSearch => "query",
+            Kind::Documentation => "query",
             Kind::GithubLatestRelease => "repository",
         };
         let given = input.as_object().filter(|o| o.len() == 1).and_then(|o| o.get(name)).and_then(Value::as_str);
@@ -304,7 +337,7 @@ impl<'a> Operation<'a> {
                 }
                 (json!({}), Some(given.to_string()))
             }
-            Kind::LearnSearch => (json!({ "query": from_question(given, question)? }), None),
+            Kind::Documentation => (json!({ (self.sends[0]): from_question(given, question)? }), None),
             Kind::GithubLatestRelease => {
                 // The connection's own spelling is what's sent.
                 let allowed = resources
@@ -322,6 +355,9 @@ impl<'a> Operation<'a> {
     pub(super) fn find<'t>(&self, tools: &'t [Tool]) -> Option<&'t Tool> {
         if self.kind == Kind::Atlassian {
             return atlassian::select(self.tool, tools);
+        }
+        if self.provider == "azure-cosmos-db" {
+            return tools.iter().find(|t| matches!(t.name.as_str(), "list_collections" | "listCollections" | "list_containers"));
         }
         tools.iter().find(|t| t.name == self.tool)
     }
@@ -346,13 +382,34 @@ impl<'a> Operation<'a> {
         if self.kind == Kind::Atlassian {
             return atlassian::wire_arguments(self.tool, tool, "", "1").is_some();
         }
-        presets::fits(tool, self.sends)
+        self.fields(tool).is_some()
+    }
+
+    // Some hosted servers use camelCase and others use snake_case. Bind the
+    // exact spelling to discovery and the approved fingerprint on every read.
+    fn fields(&self, tool: &Tool) -> Option<&'static [&'static str]> {
+        if presets::fits(tool, self.sends) {
+            return Some(self.sends);
+        }
+        let variants: &[&'static [&'static str]] = match self.provider {
+            "azure-cosmos-db" => &[&["databaseName"], &["database_name"], &["databaseId"]],
+            "confluent-cloud" => &[&["environment_id", "id"], &["environmentId", "clusterId"]],
+            "snowflake" => &[&["TABLE_ID"]],
+            _ => &[],
+        };
+        variants.iter().copied().find(|keys| presets::fits(tool, keys))
     }
 
     pub(super) fn arguments(&self, tool: &Tool, prepared: &Prepared, resources: &[String]) -> Option<Map<String, Value>> {
         if self.kind == Kind::Atlassian {
             let (_, cloud) = atlassian::scope(resources)?;
             return atlassian::wire_arguments(self.tool, tool, cloud, prepared.resource.as_deref()?);
+        }
+        if matches!(self.kind, Kind::Scoped) {
+            let fields = self.fields(tool)?;
+            return self.sends.iter().zip(fields).map(|(key, wire)| {
+                Some((wire.to_string(), prepared.arguments.get(*key)?.clone()))
+            }).collect();
         }
         Some(prepared.arguments.clone())
     }
@@ -376,7 +433,20 @@ impl<'a> Operation<'a> {
                 let content = atlassian::project(self.tool, prepared.resource.as_deref()?, resources, &parsed)?;
                 Some(Projected { content, links: vec![] })
             }
-            Kind::LearnSearch => {
+            Kind::Documentation if self.provider == "aws" => {
+                let mut results = Vec::new();
+                let mut links = Vec::new();
+                let items = parsed["content"]["result"].as_array()?;
+                for item in items.iter().take(MAX_RESULTS) {
+                    let Some(url) = item["url"].as_str().and_then(|s| link(s, "docs.aws.amazon.com")) else { continue };
+                    let title = cut(item["title"].as_str()?, 200);
+                    let text = cut(item["context"].as_str()?, MAX_TEXT);
+                    results.push(json!({"title":title, "url":url, "text":text}));
+                    links.push(Link { title, url });
+                }
+                Some(Projected { content: json!({"results":results}), links })
+            }
+            Kind::Documentation => {
                 let (mut results, mut links) = (Vec::new(), Vec::new());
                 for item in parsed["results"].as_array()?.iter().take(MAX_RESULTS) {
                     let title = cut(item["title"].as_str()?, 200);

@@ -708,6 +708,161 @@ fn reviewed(server: &TestServer, path: &str) -> Result<Value> {
     Ok(json!(approved))
 }
 
+/// Exercise the management API and the same no-model preview used by Explore.
+/// A simulated server offers an unrelated SQL tool alongside each preset.
+#[test]
+fn cloud_presets_only_send_reviewed_reads_and_return_selected_metadata() -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../fixtures/mcp/cloud-reads.json"))?;
+    assert_eq!(cases.len(), 8);
+    for case in cases {
+        let provider = case["provider"].as_str().unwrap();
+        let args: Vec<_> = case["arguments"].as_object().unwrap().keys().map(String::as_str).collect();
+        let read = read_tool(case["tool"].as_str().unwrap(), &args);
+        let mock = SimulatedMcp::start(CURRENT, vec![tool("execute_sql"), read], 1)?;
+        let server = TestServer::start_with(TestOptions {
+            extra_toml: toml(&mock),
+            ..Default::default()
+        })?;
+        let catalog = ok(&server, Method::GET, "/integrations/mcp/providers", None)?;
+        let presets = catalog["providers"].as_array().unwrap();
+        assert_eq!(presets.len(), 16);
+        let preset = presets.iter().find(|p| p["id"] == provider).unwrap();
+        assert_eq!(preset["operations"][0]["id"], case["operation"]);
+        assert_eq!(preset["requires_endpoint"] == true, case.get("endpoint").is_some());
+        assert_eq!(preset["auth"][0], case["auth"]);
+        let (field, resource) = case["input"].as_object().unwrap().iter().next().unwrap();
+        let mut new = json!({"id":provider,"label":provider,"provider":provider,"auth":case["auth"]});
+        if field != "query" {
+            new["resources"] = json!([resource]);
+        }
+        if let Some(endpoint) = case.get("endpoint") {
+            assert_eq!(call(&server, None, Method::POST, CONNECTIONS, Some(new.clone()))?.status, 400);
+            new["endpoint"] = endpoint.clone();
+        }
+        let path = format!("{CONNECTIONS}/{provider}");
+        let created = ok(&server, Method::POST, CONNECTIONS, Some(new))?;
+        assert_eq!(created["enabled"], false);
+        let (credential, auth) = match case["auth"].as_str().unwrap() {
+            "none" => (None, None),
+            "basic" => (
+                Some(json!({"kind":"basic","shared":true,"client_id":"key","client_secret":MARK})),
+                Some(format!("Basic {}", STANDARD.encode(format!("key:{MARK}")))),
+            ),
+            "client_credentials" => {
+                mock.require_account("service", MARK, 3600);
+                // Approval invalidates the token used for discovery.
+                (Some(account("service", MARK)), Some("Bearer access-token-2".to_owned()))
+            }
+            "bearer" => {
+                mock.require_token(MARK);
+                (Some(json!({"kind":"bearer","shared":true,"token":MARK})), Some(format!("Bearer {MARK}")))
+            }
+            _ => unreachable!(),
+        };
+        if credential.is_some() {
+            ok(&server, Method::PUT, &format!("{path}/credential"), credential)?;
+        }
+        ok(&server, Method::PUT, "/config", Some(json!({"changes":{"integrations.mcp.enabled":true,"ai.chat.enabled":true}})))?;
+        let approvals = reviewed(&server, &path)?;
+        assert_eq!(approvals.as_array().unwrap().len(), 1);
+        assert_eq!(approvals[0]["id"], case["operation"]);
+        let patch = json!({"revision":1,"operations":approvals,"enabled":true});
+        ok(&server, Method::PATCH, &path, Some(patch))?;
+        let status = ok(&server, Method::GET, "/ai/chat", None)?;
+        assert_eq!(status["enabled"], false, "these previews require no AI provider");
+        assert!(status.get("ai_provider").is_none());
+        assert_eq!(status["mcp_connections"][0]["operations"], json!([case["operation"]]));
+        assert_eq!(status["mcp_connections"][0]["state"], "ready");
+        let mut body = json!({"operation":case["operation"],"input":case["input"]});
+        let run = |body| ok(&server, Method::POST, &format!("{path}/read"), Some(body));
+        let mut outside = body.clone();
+        if field == "query" {
+            outside["question"] = json!("unrelated question");
+        } else {
+            outside["input"][field] = json!("other");
+        }
+        assert_eq!(run(outside)?["code"], "mcp_argument_refused");
+        body["input"]["sql"] = json!("SELECT 1");
+        assert_eq!(run(body)?["code"], "mcp_argument_refused");
+        assert_eq!(mock.count("tools/call"), 0);
+        let mut result = text_result(&case["response"].to_string());
+        if provider == "mongodb-atlas" {
+            result = text_result(MARK);
+            result["structuredContent"] = case["response"].clone();
+        }
+        if provider == "snowflake" {
+            result.as_object_mut().unwrap().remove("resultType");
+            mock.queue(McpReply::Sse(result));
+        } else {
+            mock.queue(McpReply::Json(result));
+        }
+        let preview = json!({"mcp_connection_id":provider,"preview_operation":case["operation"],"question":resource});
+        let answer = ok(&server, Method::POST, "/ai/chat", Some(preview))?;
+        assert_eq!(answer["preview"]["content"], case["expected"], "{provider}: {answer}");
+        assert!(!answer.to_string().contains(MARK));
+        assert_eq!(mock.count("tools/call"), 1);
+        let received = mock.received();
+        let sent = received.iter().find(|r| r.method() == "tools/call").unwrap();
+        assert_eq!(sent.body["params"]["name"], case["tool"]);
+        assert_eq!(sent.body["params"]["arguments"], case["arguments"]);
+        assert_eq!(sent.headers.get("authorization"), auth.as_ref());
+        for request in received.iter().filter(|r| !r.method().is_empty()) {
+            assert_eq!(request.headers["user-agent"], concat!("HexDB/", env!("CARGO_PKG_VERSION")), "{provider} {}", request.method());
+        }
+        if provider == "snowflake" {
+            // A successful HTTP response can carry no metadata. It must not
+            // appear as a verified table with an empty column list.
+            mock.queue(McpReply::Sse(json!({"content":[{"type":"text","text":""}],"isError":false})));
+            let empty = run(json!({"operation":case["operation"],"input":case["input"]}))?;
+            assert_eq!(empty["code"], "mcp_invalid_response");
+            assert!(empty["content"].is_null());
+            assert_eq!(mock.count("tools/call"), 2);
+        }
+        if provider == "mongodb-atlas" {
+            mock.queue(McpReply::Json(text_result(&case["response"].to_string())));
+            let again = run(json!({"operation":case["operation"],"input":case["input"]}))?;
+            assert_eq!(again["content"], case["expected"]);
+            assert_eq!(mock.token_requests(), 2, "the two reads should share the post-approval token");
+        } else {
+            assert_eq!(mock.token_requests(), 0);
+        }
+        if provider == "azure-cosmos-db" {
+            let change = json!({"revision":2, "endpoint":"https://alternate.eastus.dbinference.azure.com/mcp/cosmosdb"});
+            let updated = ok(&server, Method::PATCH, &path, Some(change))?;
+            assert_eq!(updated["enabled"], false);
+            assert_eq!(updated["operations"], json!([]));
+            assert_eq!(probe(&server, provider)?["code"], "mcp_reauthorization_required");
+        }
+        if provider == "aws" {
+            ok(&server, Method::PUT, "/config", Some(json!({"changes":{"ai.chat.enabled":false}})))?;
+            assert!(ok(&server, Method::GET, "/ai/chat", None)?.get("mcp_connections").is_none());
+        }
+        assert_no_secret(&server)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "contacts the public AWS Knowledge MCP endpoint anonymously"]
+fn anonymous_aws_smoke() -> Result<()> {
+    let server = TestServer::start()?;
+    allow(&server)?;
+    let path = format!("{CONNECTIONS}/aws");
+    let new = json!({"id":"aws", "provider":"aws", "label":"AWS", "auth":"none"});
+    ok(&server, Method::POST, CONNECTIONS, Some(new))?;
+    let test = probe(&server, "aws")?;
+    anyhow::ensure!(test["ok"] == true, "AWS probe failed: {}", test["code"]);
+    let ops = reviewed(&server, &path)?;
+    ok(&server, Method::PATCH, &path, Some(json!({"revision":1,"enabled":true,"calls_per_day":1,"operations":ops})))?;
+    let read = json!({"operation":"aws.search","input":{"query":"S3 lifecycle rules"}});
+    let result = ok(&server, Method::POST, &format!("{path}/read"), Some(read))?;
+    let count = result["links"].as_array().map_or(0, Vec::len);
+    println!("AWS protocol={} code={} official_links={count}", test["protocol_version"], result["code"]);
+    anyhow::ensure!(result["code"].is_null() && count > 0);
+    Ok(())
+}
+
 #[test]
 fn the_incident_has_exactly_two_reads_and_no_browser_overrides() -> Result<()> {
     let mock = SimulatedMcp::start(

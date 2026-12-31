@@ -47,7 +47,11 @@ export function candidates(question: string, sources: McpChoice[]): McpChoice[] 
 
 export function scopeSummary(source: McpChoice): string {
   if (source.provider === "github") return source.resources?.length ? "Latest release · " + source.resources.join(", ") : "Latest GitHub release"
-  if (source.provider !== "atlassian") return source.provider_name
+  if (source.provider !== "atlassian") {
+    const resources = source.resources ?? []
+    const extra = resources.length > 3 ? " +" + (resources.length - 3) + " more" : ""
+    return [source.provider_name, ...resources.slice(0, 3)].join(" · ") + extra
+  }
   const list = source.resources ?? []
   const parts = list.slice(0, 6).map((r) => r.replace("board:", "Jira board ").replace("space:", "Confluence space ").replace("issue:", "").replace("page:", "page "))
   if (list.length > parts.length) parts.push(`+${list.length - parts.length} more`)
@@ -68,13 +72,24 @@ const presets: Record<string, [string, string]> = {
   "sentry.issue": ["Issue summary", "Sentry"],
   "supabase.tables": ["Table names", "Supabase"],
   "linear.issue": ["Issue status", "Linear"],
+  "cosmos.containers": ["Container names", "Azure Cosmos DB"],
+  "bigquery.table": ["Table columns", "Google BigQuery"],
+  "snowflake.table": ["Table columns", "Snowflake"],
+  "databricks.table": ["Unity Catalog columns", "Databricks"],
+  "atlas.cluster": ["Cluster status", "MongoDB Atlas"],
+  "neon.project": ["Project details", "Neon"],
+  "confluent.cluster": ["Kafka cluster status", "Confluent Cloud"],
 }
+
+export const isDocumentationSearch = (operation: string) => operation === "learn.search" || operation === "aws.search"
 
 export function readChoices(c: McpChoice): ReadChoice[] {
   const choices: ReadChoice[] = []
   const allowed = new Set(c.operations)
-  if (allowed.has("learn.search")) {
-    choices.push({ operation: "learn.search", resource: "", label: "Search documentation", detail: "Microsoft Learn" })
+  for (const operation of allowed) {
+    if (isDocumentationSearch(operation)) {
+      choices.push({ operation, resource: "", label: "Search documentation", detail: operation === "aws.search" ? "AWS documentation" : "Microsoft Learn" })
+    }
   }
   for (const resource of c.resources ?? []) {
     if (c.provider === "atlassian") {
