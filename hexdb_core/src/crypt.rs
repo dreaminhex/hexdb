@@ -13,13 +13,11 @@ pub const ENCRYPTION_KEY_LEN: usize = 32;
 /// Length of an AES-GCM nonce.
 pub const NONCE_LEN: usize = 12;
 
-/// Make ring the process's TLS crypto provider (once). reqwest builds its
-/// TLS configuration from it and panics without one.
+/// Install AWS-LC once for rustls and reqwest, respecting an existing provider.
 pub fn install_tls_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // Already installed (by the server at startup, say): keep that one.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 

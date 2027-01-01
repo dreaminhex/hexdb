@@ -54,7 +54,11 @@ pub fn tls_acceptor(tls: &TlsConfig) -> Result<TlsAcceptor> {
     }
     let key = PrivateKeyDer::from_pem_file(&tls.key_file)
         .with_context(|| format!("Failed to read a private key from tls.key_file {}", tls.key_file))?;
-    let mut config = rustls::ServerConfig::builder()
+    // Library callers can construct an acceptor without running the server entry point.
+    hexdb_core::crypt::install_tls_provider();
+    let provider = rustls::crypto::CryptoProvider::get_default().context("No TLS crypto provider installed")?;
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::clone(provider))
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| anyhow!("tls.cert_file / tls.key_file: {}", e))?;

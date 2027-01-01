@@ -35,11 +35,11 @@ reed-solomon-simd = "3"
 toml = "1.1"
 hmac = "0.13"
 sha1 = "0.11"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-# Signature checks for OAuth access tokens (already in the build through rustls).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+# Signature checks for OAuth access tokens.
 ring = "0.17"
 # Outbound email (the security reviewer), over SMTP with TLS.
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder", "hostname"] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "builder", "hostname"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 # The MCP protocol for the outbound client (crate::mcp_client), pinned exactly: that module
 # relies on how this version reports errors and when it tries again. Not `chrono`, which HexDB
