@@ -26,11 +26,16 @@ try {
     ...(installed ? { vscodeExecutablePath: installed } : {}),
     extensionDevelopmentPath: resolve(here, "../.."),
     extensionTestsPath: resolve(here, "suite.cjs"),
-    launchArgs: ["--user-data-dir", join(profile, "user"), "--extensions-dir", join(profile, "extensions"), "--disable-workspace-trust", "--skip-welcome", "--new-window"],
+    // The Git extension creates a protected askpass directory on Windows.
+    // This suite only exercises HexDB and needs no Git integration.
+    launchArgs: [
+      "--user-data-dir", join(profile, "user"), "--extensions-dir", join(profile, "extensions"),
+      "--disable-extension", "vscode.git", "--disable-workspace-trust", "--skip-welcome", "--new-window",
+    ],
   })
 } catch (e) {
   console.error(e)
   process.exitCode = 1
 } finally {
-  rmSync(profile, { recursive: true, force: true })
+  rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
 }
