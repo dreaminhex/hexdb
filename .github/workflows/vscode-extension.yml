@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: |
             drivers/node/package-lock.json
@@ -52,7 +52,7 @@ jobs:
       # The extension bundles the JavaScript driver from drivers/node.
       - run: npm ci
         working-directory: drivers/node
-      - run: npm ci
+      - run: npm ci --engine-strict
         working-directory: extensions/vscode
       - name: Test and package
         working-directory: extensions/vscode

@@ -38,6 +38,9 @@ What you see and can change follows your HexDB permissions: tessellations you ca
 
 ## Development
 
+Use Node.js 24.5 or later for extension development. The Electron test
+runner requires it. This does not change the supported VS Code versions.
+
 ```sh
 npm install
 npm test                  # type checks, builds, unit tests
