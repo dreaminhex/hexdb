@@ -42,10 +42,11 @@ fn fit(w: f32, h: f32, max_px: u32) -> f32 {
 pub fn svg(source: &mut Source, max_px: u32) -> anyhow::Result<Option<RgbaImage>> {
     use resvg::{tiny_skia, usvg};
     let data = source.all(MAX_DOCUMENT)?;
-    let mut options = usvg::Options { resources_dir: None, ..Default::default() };
+    let options = usvg::Options::default();
+    let mut resolvers = usvg::Resolvers::default();
     // Only embedded images: a path or URL in an href is never followed.
-    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    let tree = usvg::Tree::from_data(&data, &options)?;
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    let tree = usvg::Tree::from_data(&data, &options, &resolvers)?;
     let size = tree.size();
     let scale = fit(size.width(), size.height(), max_px);
     let (w, h) = (((size.width() * scale).round() as u32).max(1), ((size.height() * scale).round() as u32).max(1));
@@ -281,6 +282,26 @@ mod tests {
         let mut out = Vec::new();
         image::RgbImage::from_pixel(40, 20, image::Rgb([0, 200, 0])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg).unwrap();
         out
+    }
+
+    #[test]
+    fn svg_draws_an_embedded_image_but_ignores_the_same_image_on_disk() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let bytes = jpeg();
+        let path = std::env::temp_dir().join(format!("hexdb-svg-{}.jpg", ulid::Ulid::generate()));
+        std::fs::write(&path, &bytes).unwrap();
+        let file = path.display().to_string().replace('&', "&amp;").replace('"', "&quot;");
+        let data = STANDARD.encode(bytes);
+        let drawing = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="80" height="20">
+            <image width="40" height="20" xlink:href="data:image/jpeg;base64,{data}"/>
+            <image x="40" width="40" height="20" xlink:href="{file}"/>
+        </svg>"#);
+        let result = svg(&mut source(drawing.into_bytes()), 80);
+        std::fs::remove_file(path).unwrap();
+        let picture = result.unwrap().unwrap();
+        assert!(picture.get_pixel(20, 10)[1] > 180, "embedded JPEG should be green");
+        assert_eq!(picture.get_pixel(60, 10)[3], 0, "file reference should be transparent");
     }
 
     /// A little-endian TIFF whose IFD0 names a JPEG with JPEGInterchangeFormat, as CR2/NEF/DNG do.
