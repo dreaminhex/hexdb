@@ -59,8 +59,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn server() -> anyhow::Result<()> {
     let started_at = jiff::Timestamp::now().as_millisecond();
-    // Several TLS crypto providers are compiled in; choose one explicitly.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    hexdb_core::crypt::install_tls_provider();
     let config_arg = parse_args()?;
 
     // Initialize logging
