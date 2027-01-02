@@ -9,38 +9,38 @@
  "rows": [
   [
    "GitHub: Windows installer and zip",
-   26,
+   21,
    "-",
-   1436
+   1457
   ],
   [
    "GitHub: macOS",
-   3,
+   0,
    "-",
    247
   ],
   [
    "GitHub: Linux (tar.gz, deb)",
-   6,
+   0,
    "-",
    429
   ],
   [
    "Docker Hub pulls",
-   382,
+   5,
    "-",
-   14460
+   14465
   ],
   [
    "npm",
-   182,
-   2795,
-   14990
+   64,
+   2855,
+   15054
   ],
   [
    "PyPI (without mirrors)",
-   112,
-   1320,
+   54,
+   1365,
    "-"
   ],
   [
@@ -57,22 +57,22 @@
   ],
   [
    "Open VSX",
-   8,
+   7,
    "-",
-   980
+   987
   ],
   [
    "VS Code Marketplace",
-   1,
+   3,
    "-",
-   167
+   170
   ],
   [
    "All places",
-   720,
-   4115,
-   46971
+   154,
+   4220,
+   47071
   ]
  ],
- "note": "Counted 2027-01-01 (UTC) by each registry. They include mirrors, scanners and CI, most of all on release days. The last row adds up the numbers shown; places with a dash aren't in it."
+ "note": "Counted 2027-01-02 (UTC) by each registry. They include mirrors, scanners and CI, most of all on release days. The last row adds up the numbers shown; places with a dash aren't in it."
 }
